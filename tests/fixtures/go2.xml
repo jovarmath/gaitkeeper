@@ -1,3 +1,4 @@
+<!-- Unitree Go2 from MuJoCo Menagerie (unitree_go2/go2.xml), meshes removed. BSD-3-Clause: see LICENSE-go2. -->
 <mujoco model="go2">
   <compiler angle="radian" autolimits="true" />
 
