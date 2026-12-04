@@ -90,6 +90,9 @@ pub struct Actuators {
     pub kp: Vec<f64>,
     pub kd: Vec<f64>,
     pub force_limit: Vec<f64>,
+    /// Transmission ratio, for reporting the force in the actuator's own units (MuJoCo's
+    /// `gear`; `gain` already includes it). 1 unless set.
+    pub gear: Vec<f64>,
 }
 
 /// A flat ground at `z = height`, with soft "penalty" contact.
@@ -199,6 +202,10 @@ pub struct Model {
     pub geoms: Geoms,
     /// What the viewer draws for each body.
     pub visuals: Visuals,
+    /// Named frames on bodies, for sensors (see `sensor`).
+    pub sites: crate::sensor::Sites,
+    /// What gets measured into `Data::sensordata` (see `sensor`).
+    pub sensors: crate::sensor::Sensors,
     /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
     pub limit_timeconst: f64,
     /// Let one robot's collision spheres touch each other (never a parent and its child).
@@ -236,6 +243,8 @@ impl Model {
             ground: None,
             geoms: Geoms::default(),
             visuals: Visuals::default(),
+            sites: Default::default(),
+            sensors: Default::default(),
             limit_timeconst: 0.02,
             self_collision: false,
             qpos0: Vec::new(),
@@ -435,6 +444,7 @@ impl Model {
         a.kp.push(kp);
         a.kd.push(kd);
         a.force_limit.push(limit);
+        a.gear.push(1.0);
         a.joint.len() - 1
     }
 

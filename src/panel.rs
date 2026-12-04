@@ -46,6 +46,7 @@ struct Panel {
     kinds: Vec<Kind>,
     selected: usize,
     throw_speed: f64,
+    walk_speed: f64,
     throw_radius: f64,
     throw_mass: f64,
     file: String,
@@ -86,6 +87,7 @@ impl Panel {
             kinds,
             selected,
             throw_speed: 5.0,
+            walk_speed: 1.0,
             throw_radius: 0.1,
             throw_mass: 1.0,
             file: "my.scene".into(),
@@ -160,6 +162,29 @@ impl eframe::App for Panel {
                         .clicked()
                     {
                         self.send("clear".into());
+                    }
+                });
+                ui.separator();
+
+                // ---- Driving the robot (its controller decides how; see `sandbox::Drive`) ----
+                ui.heading("Robot");
+                ui.horizontal(|ui| {
+                    for (label, cmd) in [
+                        ("🚶 Walk", "walk"),
+                        ("✋ Stop", "stop"),
+                        ("⬅ Left", "left"),
+                        ("⬆ Straight", "straight"),
+                        ("Right ➡", "right"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.send(cmd.into());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut self.walk_speed, 0.2..=1.5).text("speed"));
+                    if ui.button("set").clicked() {
+                        self.send(format!("walk {}", short(self.walk_speed)));
                     }
                 });
                 ui.separator();

@@ -23,14 +23,16 @@
 //!
 //! A URDF robot gets a position servo on every joint; an MJCF robot keeps the file's own
 //! actuators (torque motors get a PD loop here, like a real robot's low-level controller).
-//! It starts in the MJCF's "home" keyframe if there is one. Unitree robots stand and do a
-//! slow squat and sway; others hold their starting pose.
+//! It starts in the MJCF's "home" keyframe if there is one. Four-legged robots with Unitree
+//! joint names trot when told to (`walk`, `stop`, `left`, `right`, `straight`, or `--walk`
+//! to start walking); others hold their starting pose.
 
 use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
-use gaitkeeper::sandbox::{COMMANDS, Sandbox, SharedStatus, Status, is_object_joint};
+use gaitkeeper::sandbox::{COMMANDS, Drive, Sandbox, SharedStatus, Status, is_object_joint};
 use gaitkeeper::urdf::{Actuation, UrdfOptions, load_urdf_file};
 use gaitkeeper::viz::Viewer;
 use gaitkeeper::{ActuatorKind, GroundContact, Model, forward, scene};
+use std::f64::consts::PI;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -87,7 +89,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // ---- The world: a scene file (default: the playground), then any --add items ----
+    let mut model = model;
+    add_imu(&mut model);
     let mut sb = Sandbox::new(model);
+    if args.iter().any(|a| a == "--walk") {
+        sb.drive.walking = true;
+    }
+    // Commands at set times: --at "3 left" --at "6 straight"
+    let mut script: Vec<(f64, String)> = Vec::new();
+    for (k, a) in args.iter().enumerate() {
+        if a == "--at" {
+            let v = args.get(k + 1).map(String::as_str).unwrap_or("");
+            let (t, cmd) = v
+                .split_once(' ')
+                .and_then(|(t, c)| Some((t.parse::<f64>().ok()?, c.to_string())))
+                .ok_or("--at needs a time and a command, e.g. --at \"3 left\"")?;
+            script.push((t, cmd));
+        }
+    }
+    script.sort_by(|a, b| b.0.total_cmp(&a.0)); // soonest last, to pop
     match get("--world").as_deref() {
         Some("empty") => {}
         Some(file) => {
@@ -111,7 +131,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(file) = &save {
         let mut viewer = Viewer::save(&sb.model, file)?;
         println!("recording...");
-        simulate(&mut sb, &mut viewer, None, None, Some(seconds))?;
+        simulate(&mut sb, &mut viewer, None, None, Some(seconds), script)?;
         return Ok(());
     }
 
@@ -140,7 +160,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let st = status.clone();
             std::thread::spawn(move || {
                 let (mut sb, mut viewer) = (sb, viewer);
-                if let Err(e) = simulate(&mut sb, &mut viewer, Some(rx), Some(st), None) {
+                if let Err(e) = simulate(&mut sb, &mut viewer, Some(rx), Some(st), None, script) {
                     eprintln!("error: {e}");
                 }
                 std::process::exit(0);
@@ -152,7 +172,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--gui needs the panel built in: run with `--features gui`".into());
     }
     let mut viewer = viewer;
-    simulate(&mut sb, &mut viewer, Some(rx), Some(status), None)
+    simulate(&mut sb, &mut viewer, Some(rx), Some(status), None, script)
 }
 
 /// Run the robot's controller and the physics, show it, and handle commands. Real time when
@@ -163,6 +183,7 @@ fn simulate(
     commands: Option<Receiver<String>>,
     status: Option<SharedStatus>,
     until: Option<f64>,
+    mut script: Vec<(f64, String)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The robot's actuators (the base model's) never change, whatever is added.
     let act = sb.model.actuators.clone();
@@ -176,6 +197,7 @@ fn simulate(
         .collect();
 
     let dt = sb.model.timestep;
+    let mut trot = Trot::default();
     let log_every = (1.0 / 60.0 / dt).round().max(1.0) as usize;
     // Real-time pacing: sim time `anchor.1` was at wall time `anchor.0`.
     let mut anchor = (Instant::now(), sb.data.time);
@@ -186,8 +208,15 @@ fn simulate(
             break;
         }
         // ---- Commands ----
+        let mut due = Vec::new();
+        while script.last().is_some_and(|(t, _)| *t <= sb.data.time) {
+            due.push(script.pop().unwrap().1);
+        }
         if let Some(rx) = &commands {
-            while let Ok(cmd) = rx.try_recv() {
+            due.extend(rx.try_iter());
+        }
+        {
+            for cmd in due {
                 let reply = match sb.command(&cmd) {
                     Ok(r) => r,
                     Err(e) => format!("error: {e}"),
@@ -218,23 +247,10 @@ fn simulate(
             continue;
         }
 
-        // ---- The robot's controller: after 1.5 s, squat and sway ----
-        let t = (sb.data.time - 1.5).max(0.0);
-        let ramp_in = t.min(1.0);
-        let squat = ramp_in * 0.25 * (2.0 * std::f64::consts::PI * 0.4 * t).sin();
-        let sway = ramp_in * 0.15 * (2.0 * std::f64::consts::PI * 0.25 * t).sin();
+        // ---- The robot's controller: stand, or trot as the operator asks ----
+        let offsets = trot.targets(&sb.drive, &sb.model, &sb.data, &names, dt);
         for k in 0..act.joint.len() {
-            let n = &names[k];
-            let target = stand[k]
-                + if n.ends_with("thigh_joint") {
-                    squat
-                } else if n.ends_with("calf_joint") {
-                    -2.0 * squat
-                } else if n.ends_with("hip_joint") {
-                    sway
-                } else {
-                    0.0
-                };
+            let target = stand[k] + offsets[k];
             sb.data.ctrl[k] = match act.kind[k] {
                 ActuatorKind::Position => target,
                 // A torque motor: PD control towards the target, in torque units / gear.
@@ -262,9 +278,14 @@ fn simulate(
         sb.step();
         i += 1;
         if until.is_some() && i.is_multiple_of((5.0 / dt) as usize) {
+            let q = &sb.data.qpos;
             println!(
-                "t = {:.0} s, robot height {:.2} m",
-                sb.data.time, sb.data.qpos[2]
+                "t = {:.0} s, robot at ({:.2}, {:.2}), height {:.2} m, heading {:.0}°",
+                sb.data.time,
+                q[0],
+                q[1],
+                q[2],
+                heading(&sb.model, &sb.data).to_degrees()
             );
         }
     }
@@ -272,12 +293,123 @@ fn simulate(
     Ok(())
 }
 
+/// An IMU on the robot's base, like a real robot's: orientation, rate gyro, and velocity
+/// in the base frame (a real robot estimates that last one; here it is exact).
+fn add_imu(model: &mut Model) {
+    use gaitkeeper::sensor::{Frame, SensorKind, SiteShape};
+    if model.nbody() < 2 || model.site_id("imu").is_some() {
+        return;
+    }
+    let one = [1.0, 0.0, 0.0, 0.0];
+    let imu = model.add_site("imu", 1, [0.0; 3], one, SiteShape::Box, [0.01; 3]);
+    model.add_sensor("imu_quat", SensorKind::FrameQuat(Frame::Site(imu)));
+    model.add_sensor("imu_gyro", SensorKind::Gyro(imu));
+    model.add_sensor("imu_vel", SensorKind::Velocimeter(imu));
+}
+
+/// Which way the robot faces (rad, 0 = +x), from its IMU.
+fn heading(model: &Model, data: &gaitkeeper::Data) -> f64 {
+    match data.sensor(model, "imu_quat") {
+        Some(&[w, x, y, z]) => (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)),
+        _ => 0.0,
+    }
+}
+
+/// A trot for four-legged robots with Unitree joint names (`FL_`, `FR_`, `RL_`, `RR_` +
+/// `hip`/`thigh`/`calf`): diagonal legs move together. Each leg swings its thigh back and
+/// forth around the standing pose, and bends its knee to lift the foot while it swings
+/// forward. Steering makes the strides on one side longer; going straight, the IMU's heading
+/// keeps it on course.
+#[derive(Default)]
+struct Trot {
+    /// Gait clock (rad).
+    phase: f64,
+    /// 0 = standing … 1 = full gait (faded in and out, so starting and stopping are smooth).
+    amount: f64,
+    /// The heading to keep while going straight.
+    hold: Option<f64>,
+}
+
+impl Trot {
+    /// Steps per second, thigh swing (rad) and knee bend to lift the foot (rad), at speed 1.
+    /// Chosen by trying many on flat ground, a ramp and stairs: this one walks straight and
+    /// climbs an 11° ramp. No open-loop setting climbed 6 cm stairs reliably (that takes
+    /// feedback or a trained policy).
+    const FREQ: f64 = 2.0;
+    const SWING: f64 = 0.3;
+    const LIFT: f64 = 0.6;
+
+    /// Offsets from the standing pose for each actuator.
+    fn targets(
+        &mut self,
+        drive: &Drive,
+        model: &Model,
+        data: &gaitkeeper::Data,
+        names: &[String],
+        dt: f64,
+    ) -> Vec<f64> {
+        let goal = if drive.walking { 1.0 } else { 0.0 };
+        self.amount += (goal - self.amount).clamp(-2.0 * dt, 2.0 * dt);
+        let mut out = vec![0.0; names.len()];
+        if self.amount <= 0.0 {
+            self.hold = None;
+            return out;
+        }
+        self.phase = (self.phase + 2.0 * PI * Self::FREQ * dt) % (2.0 * PI);
+
+        // Steering: as asked, or hold the heading when going straight.
+        let yaw = heading(model, data);
+        let turn = if drive.turn != 0.0 {
+            self.hold = None;
+            drive.turn
+        } else {
+            let hold = *self.hold.get_or_insert(yaw);
+            let err = (hold - yaw + PI).rem_euclid(2.0 * PI) - PI;
+            let rate = data.sensor(model, "imu_gyro").map_or(0.0, |g| g[2]);
+            (1.0 * err - 0.2 * rate).clamp(-0.3, 0.3)
+        };
+
+        for (k, n) in names.iter().enumerate() {
+            let (leg, joint) = n.split_once('_').unwrap_or(("", ""));
+            let offset = match leg {
+                "FL" | "RR" => 0.0,
+                "FR" | "RL" => PI,
+                _ => continue, // not a Unitree-style leg
+            };
+            let left = leg.ends_with('L');
+            let a = self.phase + offset;
+            // Longer strides on the outside of the turn.
+            let side = if left {
+                1.0 - 0.6 * turn
+            } else {
+                1.0 + 0.6 * turn
+            };
+            let stride = Self::SWING * drive.speed * side;
+            // Thigh angle going up = foot moving back = pushing the body forward.
+            // While the thigh angle decreases the foot swings forward: bend the knee to lift it.
+            let swinging = (-a.cos()).max(0.0);
+            out[k] = self.amount
+                * match joint {
+                    "thigh_joint" => stride * a.sin(),
+                    "calf_joint" => -Self::LIFT * swinging,
+                    _ => 0.0,
+                };
+        }
+        out
+    }
+}
+
 fn update_status(status: &Option<SharedStatus>, sb: &Sandbox) {
     if let Some(st) = status {
         let mut st = st.lock().unwrap();
         st.time = sb.data.time;
         st.paused = sb.paused;
-        st.info = format!("robot height {:.2} m", sb.data.qpos[2]);
+        let speed = sb.data.sensor(&sb.model, "imu_vel").map_or(0.0, |v| v[0]);
+        st.info = format!(
+            "robot height {:.2} m, speed {speed:.2} m/s{}",
+            sb.data.qpos[2],
+            if sb.drive.walking { ", walking" } else { "" }
+        );
         if st.items.as_slice() != sb.items() {
             st.items = sb.items().to_vec();
         }
@@ -357,6 +489,21 @@ fn report(sb: &Sandbox) {
     println!(
         "done at t = {:.1} s, robot height {:.2} m",
         data.time, data.qpos[2]
+    );
+    // What the robot is touching (body: what), e.g. to see why it got stuck.
+    let mut touching = std::collections::BTreeSet::new();
+    for c in &data.contacts {
+        let b = model.spheres.body[c.contact.sphere];
+        let what = match (c.contact.geom, c.contact.other_sphere) {
+            (Some(g), _) => format!("geom {g}"),
+            (_, Some(_)) => model.bodies.name[c.contact.body].clone(),
+            _ => "floor".into(),
+        };
+        touching.insert(format!("{}: {what}", model.bodies.name[b]));
+    }
+    println!(
+        "  touching: {}",
+        touching.into_iter().collect::<Vec<_>>().join(", ")
     );
     for jnt in (0..model.njoints()).filter(|&j| is_object_joint(sb, j)) {
         let qa = model.joints.qpos_adr[jnt];

@@ -85,6 +85,8 @@ pub struct Data {
     pub sphere_damping: Vec<[f64; 2]>,
     /// Every contact this step, with its force (for the solver and the viewer).
     pub contacts: Vec<ContactForce>,
+    /// Every sensor's readings (see `sensor`; read one with `data.sensor(&model, name)`).
+    pub sensordata: Vec<f64>,
 }
 
 impl Data {
@@ -131,6 +133,7 @@ impl Data {
             sphere_damping: vec![[0.0; 2]; ns],
             contacts: Vec::new(),
             limit_damping: vec![0.0; nv],
+            sensordata: vec![0.0; model.sensors.ndata()],
         }
     }
 }

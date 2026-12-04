@@ -16,6 +16,7 @@ pub mod panel;
 pub mod rl;
 pub mod sandbox;
 pub mod scene;
+pub mod sensor;
 pub mod tasks;
 pub mod urdf;
 #[cfg(feature = "viz")]

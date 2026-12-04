@@ -14,6 +14,7 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/collision.rs` | Where spheres touch the ground plane, boxes and heightfields. |
 | `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
 | `src/scene.rs` | The same as text, one item per line (`ball pos=1,0,0.5 radius=0.1`): scene files and `--add`. |
+| `src/sensor.rs` | Sites and sensors (IMU gyro/accelerometer, joint, actuator, frame, touch) into `data.sensordata`. |
 | `src/sandbox.rs` | A running world you change while it runs: add, remove, throw, pause, reset, save. |
 | `src/panel.rs` | A control window for the sandbox, beside the Rerun viewer (`--features gui`). |
 | `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
@@ -179,6 +180,32 @@ Underneath it is `sandbox::Sandbox` (no extra dependencies): the robot plus a li
 items. A change rebuilds the model and carries every body's position and velocity over by
 name, so nothing jumps; the viewer re-sends only what changed. Drive it from your own code
 with `sb.command("...")`.
+
+### Walking
+
+```bash
+cargo run --release --example robot --features gui -- --gui --walk
+cargo run --release --example robot --features viz -- --walk --at "5 left" --at "9 straight" --save tour.rrd
+```
+
+Four-legged robots with Unitree joint names (the Go2) trot: `walk [speed]`, `stop`, `left`,
+`right`, `straight` (or the Robot buttons in the panel; `--at "TIME COMMAND"` runs a command at
+a set simulated time). It is a hand-made open-loop trot (diagonal legs together, knee bent to
+lift the swinging foot) that holds its heading with the IMU. About 0.4 m/s on flat ground and
+it steers; it does **not** reliably handle obstacles: 6 cm stairs and walking into crates trip
+it, and whether it gets up an 11° ramp depends on small details. That needs feedback from the
+legs or a trained policy (see the RL section).
+
+## Sensors
+
+`model.add_site(name, body, pos, quat, shape, size)` puts a named frame on a body;
+`model.add_sensor(name, SensorKind::...)` measures something into `data.sensordata` every
+`forward`/`step`; read it with `data.sensor(&model, name)`. Kinds follow MuJoCo: joint
+position/velocity, ball joints, actuator forces, frame position/orientation/axes/velocity/
+acceleration (sites, body frames, centres of mass), `Gyro`, `Velocimeter`, `Accelerometer`
+(feels +9.81 up at rest, 0 in free fall), `Touch` (normal contact force through a site's volume),
+subtree centre of mass, clock. The robot example adds an IMU on the base (`imu_quat`,
+`imu_gyro`, `imu_vel`). CPU only; readings are exact (add your own noise for sim-to-real).
 
 ## Scenes: describing an environment in text
 

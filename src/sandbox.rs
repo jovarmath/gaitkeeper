@@ -59,9 +59,33 @@ commands:
   throw [speed=5] [radius=0.1] [mass=1]   throw a ball at the robot
   reset                   back to the start (keeps what was added)
   pause | play            stop / restart time
+  walk [speed]            the robot walks (speed 0.2-1.5, default 1)
+  stop                    the robot stands still
+  left | right | straight steer while walking
   save <file>             write what was added as a scene file
   load <file>             add everything from a scene file
   help                    this text";
+
+/// What the operator asks the robot to do (`walk`, `stop`, `left`...). The sandbox only
+/// keeps it: the robot's own controller reads it and decides how to move the joints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Drive {
+    pub walking: bool,
+    /// Stride scale: 1 is a normal walk.
+    pub speed: f64,
+    /// −1 (hard right) … 0 (straight) … 1 (hard left).
+    pub turn: f64,
+}
+
+impl Default for Drive {
+    fn default() -> Self {
+        Self {
+            walking: false,
+            speed: 1.0,
+            turn: 0.0,
+        }
+    }
+}
 
 pub struct Sandbox {
     base: Model,
@@ -71,6 +95,7 @@ pub struct Sandbox {
     pub model: Model,
     pub data: Data,
     pub paused: bool,
+    pub drive: Drive,
     /// Goes up every time `model` is rebuilt (so a viewer knows to redraw the world).
     pub version: u64,
     throws: usize,
@@ -86,6 +111,7 @@ impl Sandbox {
             items: Vec::new(),
             data,
             paused: false,
+            drive: Drive::default(),
             version: 0,
             throws: 0,
         }
@@ -137,6 +163,29 @@ impl Sandbox {
             "play" | "resume" => {
                 self.paused = false;
                 Ok("playing".into())
+            }
+            "walk" => {
+                if !rest.is_empty() {
+                    let v: f64 = rest
+                        .trim_start_matches("speed=")
+                        .parse()
+                        .map_err(|_| format!("walk: '{rest}' is not a number"))?;
+                    self.drive.speed = v.clamp(0.2, 1.5);
+                }
+                self.drive.walking = true;
+                Ok(format!("walking (speed {})", self.drive.speed))
+            }
+            "stop" => {
+                self.drive.walking = false;
+                Ok("standing".into())
+            }
+            "left" | "right" | "straight" => {
+                self.drive.turn = match word {
+                    "left" => (self.drive.turn + 0.5).min(1.0),
+                    "right" => (self.drive.turn - 0.5).max(-1.0),
+                    _ => 0.0,
+                };
+                Ok(format!("turn {:+.1}", self.drive.turn))
             }
             "save" => self.save(rest),
             "load" => {

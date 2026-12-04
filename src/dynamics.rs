@@ -375,6 +375,7 @@ pub fn forward(model: &Model, data: &mut Data) {
     factor_mass_matrix(model, data);
     solve_mass_matrix(model, &data.qld, &mut data.qacc);
     couple_contacts(model, data);
+    crate::sensor::compute_sensors(model, data);
 }
 
 /// Correction passes for contacts between two moving bodies (see `couple_contacts`).
