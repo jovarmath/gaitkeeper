@@ -196,6 +196,9 @@ it steers; it does **not** reliably handle obstacles: 6 cm stairs and walking in
 it, and whether it gets up an 11° ramp depends on small details. That needs feedback from the
 legs or a trained policy (see the RL section).
 
+If it falls over, the example notices (its IMU's up axis tips past ~70°), stops walking and,
+after 1.5 s, puts it back on its feet where it lies (`upright`, or 🙃 Stand up in the panel).
+
 ## Sensors
 
 `model.add_site(name, body, pos, quat, shape, size)` puts a named frame on a body;

@@ -198,6 +198,7 @@ fn simulate(
 
     let dt = sb.model.timestep;
     let mut trot = Trot::default();
+    let mut fallen: Option<f64> = None; // when it tipped over
     let log_every = (1.0 / 60.0 / dt).round().max(1.0) as usize;
     // Real-time pacing: sim time `anchor.1` was at wall time `anchor.0`.
     let mut anchor = (Instant::now(), sb.data.time);
@@ -277,6 +278,30 @@ fn simulate(
         }
         sb.step();
         i += 1;
+
+        // ---- Fallen over? Stop, and after a moment stand it back up where it is ----
+        let up = match sb.data.sensor(&sb.model, "imu_quat") {
+            Some(&[_, x, y, _]) => 1.0 - 2.0 * (x * x + y * y), // z of the body's up axis
+            _ => 1.0,
+        };
+        if up < 0.3 {
+            let since = *fallen.get_or_insert(sb.data.time);
+            if sb.data.time - since > 1.5 && sb.upright().is_ok() {
+                let was = sb.drive.walking;
+                sb.drive.walking = false;
+                let msg = format!(
+                    "it fell over: back on its feet{}",
+                    if was { " (send walk to go on)" } else { "" }
+                );
+                println!("{msg}");
+                if let Some(st) = &status {
+                    st.lock().unwrap().say(msg);
+                }
+                fallen = None;
+            }
+        } else {
+            fallen = None;
+        }
         if until.is_some() && i.is_multiple_of((5.0 / dt) as usize) {
             let q = &sb.data.qpos;
             println!(

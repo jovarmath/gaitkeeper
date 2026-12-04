@@ -62,6 +62,7 @@ commands:
   walk [speed]            the robot walks (speed 0.2-1.5, default 1)
   stop                    the robot stands still
   left | right | straight steer while walking
+  upright                 put a fallen robot back on its feet, where it is
   save <file>             write what was added as a scene file
   load <file>             add everything from a scene file
   help                    this text";
@@ -127,6 +128,25 @@ impl Sandbox {
         self.base.nbody()
     }
 
+    /// Put the robot back on its feet where it lies: same place on the floor and heading,
+    /// upright, joints in the starting pose, still. Needs a free-floating robot.
+    pub fn upright(&mut self) -> Result<String, String> {
+        let m = &self.base;
+        if m.njoints() == 0 || m.joints.kind[0] != JointKind::Free {
+            return Err("upright: the robot is fixed to the world".into());
+        }
+        let q = &mut self.data.qpos;
+        let [w, x, y, z] = [q[3], q[4], q[5], q[6]];
+        let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
+        // Lifted to its starting height (above where it is now, if that is higher: terrain).
+        q[2] = m.qpos0[2].max(q[2] + 0.1);
+        q[3..7].copy_from_slice(&[(0.5 * yaw).cos(), 0.0, 0.0, (0.5 * yaw).sin()]);
+        let rest = m.joints.qpos_adr.get(1).copied().unwrap_or(m.nq());
+        q[rest..m.nq()].copy_from_slice(&m.qpos0[rest..]);
+        self.data.qvel[..m.nv()].fill(0.0);
+        Ok("back on its feet".into())
+    }
+
     /// One step of simulation (nothing while paused).
     pub fn step(&mut self) {
         if !self.paused {
@@ -175,6 +195,7 @@ impl Sandbox {
                 self.drive.walking = true;
                 Ok(format!("walking (speed {})", self.drive.speed))
             }
+            "upright" | "getup" => self.upright(),
             "stop" => {
                 self.drive.walking = false;
                 Ok("standing".into())
@@ -412,6 +433,42 @@ mod tests {
         assert_eq!(sb.items().len(), 2);
         sb.command("clear").unwrap();
         assert_eq!((sb.model.nbody(), sb.items().len()), (2, 0));
+    }
+
+    #[test]
+    fn upright_puts_a_fallen_robot_back_on_its_feet() {
+        let mut model = Model::new(1e-3);
+        let b = model.add_body(
+            "torso",
+            crate::WORLD,
+            crate::BodyDesc {
+                mass: 1.0,
+                inertia: [0.1; 3],
+                ..Default::default()
+            },
+        );
+        model.add_joint(b, JointKind::Free, [0.0, 0.0, 1.0]);
+        model.qpos0[2] = 0.4;
+        let mut sb = Sandbox::new(model);
+        // Lying on its back at (2, 1), facing 90°, sliding.
+        let roll = crate::math::quat_from_axis_angle([1.0, 0.0, 0.0], 3.0);
+        let yaw = crate::math::quat_from_axis_angle([0.0, 0.0, 1.0], 1.0);
+        let q = crate::math::quat_mul(yaw, roll);
+        sb.data
+            .qpos
+            .copy_from_slice(&[2.0, 1.0, 0.1, q[0], q[1], q[2], q[3]]);
+        sb.data.qvel[0] = 1.0;
+        sb.command("upright").unwrap();
+        let q = &sb.data.qpos;
+        assert_eq!((q[0], q[1], q[2]), (2.0, 1.0, 0.4));
+        // Upright (no roll or pitch) and still facing the same way.
+        assert!(q[4].abs() < 1e-12 && q[5].abs() < 1e-12);
+        let heading = 2.0 * q[6].atan2(q[3]);
+        assert!(
+            (heading - 1.0).abs() < 1e-9 || (heading + 1.0).abs() < 1e-9,
+            "{heading}"
+        );
+        assert!(sb.data.qvel.iter().all(|&v| v == 0.0));
     }
 
     #[test]

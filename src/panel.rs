@@ -175,6 +175,7 @@ impl eframe::App for Panel {
                         ("⬅ Left", "left"),
                         ("⬆ Straight", "straight"),
                         ("Right ➡", "right"),
+                        ("🙃 Stand up", "upright"),
                     ] {
                         if ui.button(label).clicked() {
                             self.send(cmd.into());
