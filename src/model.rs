@@ -54,12 +54,56 @@ pub struct Joints {
     pub axis: Vec<[f64; 3]>,
 }
 
+/// Spheres attached to bodies: what touches the ground (e.g. feet).
+#[derive(Debug, PartialEq, Clone, Default)]
+pub struct Spheres {
+    pub body: Vec<usize>,
+    /// Centre in the body's frame.
+    pub pos: Vec<[f64; 3]>,
+    pub radius: Vec<f64>,
+}
+
+/// A flat ground at `z = height`, with soft "penalty" contact.
+/// A sphere sinking in by depth `d` at downward speed `v` gets pushed up with
+/// `stiffness * d + damping * v` (never pulling down), plus friction of at most `friction` × that.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundContact {
+    pub height: f64,
+    /// N/m. Higher = harder ground, but needs a smaller timestep.
+    pub stiffness: f64,
+    /// N·s/m. Stops bouncing.
+    pub damping: f64,
+    /// Coulomb friction coefficient μ.
+    pub friction: f64,
+    /// Below this sliding speed (m/s) friction fades smoothly to zero, which keeps it stable.
+    pub slip_velocity: f64,
+}
+
+impl Default for GroundContact {
+    fn default() -> Self {
+        Self {
+            height: 0.0,
+            stiffness: 2e4,
+            damping: 300.0,
+            friction: 1.0,
+            slip_velocity: 0.01,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub timestep: f64,
     pub gravity: [f64; 3],
     pub bodies: Bodies,
     pub joints: Joints,
+    pub spheres: Spheres,
+    /// Ground plane, if any.
+    pub ground: Option<GroundContact>,
+    /// Starting joint positions used by `Data::new` (length `nq`). Edit to change the initial pose.
+    pub qpos0: Vec<f64>,
+    /// Damping per DOF: adds a force `-dof_damping * qvel` (length `nv`).
+    pub dof_damping: Vec<f64>,
     /// For each velocity DOF, the body it moves (length `nv`).
     pub dof_body: Vec<usize>,
     /// For each DOF, the next DOF up the tree towards the root (`None` at the root).
@@ -78,6 +122,10 @@ impl Model {
             gravity: [0.0, 0.0, -9.81],
             bodies: Bodies::default(),
             joints: Joints::default(),
+            spheres: Spheres::default(),
+            ground: None,
+            qpos0: Vec::new(),
+            dof_damping: Vec::new(),
             dof_body: Vec::new(),
             dof_parent: Vec::new(),
             nq: 0,
@@ -152,15 +200,7 @@ impl Model {
 
         // Where this joint's DOFs hang in the tree: below the last DOF of this body,
         // or else below the last DOF of the nearest ancestor that has any.
-        let mut above = None;
-        let mut b = Some(body);
-        while let Some(cur) = b {
-            if self.bodies.dof_num[cur] > 0 {
-                above = Some(self.bodies.dof_adr[cur] + self.bodies.dof_num[cur] - 1);
-                break;
-            }
-            b = self.bodies.parent[cur];
-        }
+        let above = self.body_last_dof(body);
         for k in 0..kind.nv() {
             self.dof_parent
                 .push(if k == 0 { above } else { Some(self.nv + k - 1) });
@@ -181,11 +221,47 @@ impl Model {
         self.joints.dof_adr.push(self.nv);
         self.joints.axis.push(normalize(axis));
 
+        // Default pose: zero, except quaternions start at identity.
+        match kind {
+            JointKind::Free => self.qpos0.extend([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            JointKind::Ball => self.qpos0.extend([1.0, 0.0, 0.0, 0.0]),
+            JointKind::Hinge | JointKind::Slide => self.qpos0.push(0.0),
+        }
         self.nq += kind.nq();
         self.nv += kind.nv();
         self.dof_body.extend(std::iter::repeat_n(body, kind.nv()));
+        self.dof_damping.extend(std::iter::repeat_n(0.0, kind.nv()));
 
         self.njoints() - 1
+    }
+
+    /// Set the damping of all DOFs of joint `jnt` (N·m·s/rad for hinges).
+    pub fn set_joint_damping(&mut self, jnt: usize, damping: f64) {
+        assert!(damping >= 0.0, "damping must not be negative");
+        let adr = self.joints.dof_adr[jnt];
+        self.dof_damping[adr..adr + self.joints.kind[jnt].nv()].fill(damping);
+    }
+
+    /// Attach a collision sphere to `body`, centred at `pos` in the body's frame.
+    pub fn add_sphere(&mut self, body: usize, pos: [f64; 3], radius: f64) -> usize {
+        assert!(body < self.nbody(), "body {body} does not exist");
+        assert!(radius > 0.0, "radius must be positive");
+        self.spheres.body.push(body);
+        self.spheres.pos.push(pos);
+        self.spheres.radius.push(radius);
+        self.spheres.body.len() - 1
+    }
+
+    /// The last DOF that moves `body` (its own, or the nearest ancestor's).
+    /// Following `dof_parent` from here visits every DOF that moves the body.
+    /// `None` if the body is welded to the world.
+    pub fn body_last_dof(&self, mut body: usize) -> Option<usize> {
+        loop {
+            if self.bodies.dof_num[body] > 0 {
+                return Some(self.bodies.dof_adr[body] + self.bodies.dof_num[body] - 1);
+            }
+            body = self.bodies.parent[body]?;
+        }
     }
 
     fn push_body(&mut self, name: &str, parent: Option<usize>, desc: BodyDesc) {

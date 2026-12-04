@@ -1,5 +1,5 @@
 use crate::math::{Mat6, Quat, Spatial, Vec3};
-use crate::model::{JointKind, Model};
+use crate::model::Model;
 
 /// Everything that changes while a simulation runs.
 /// Create one with `Data::new(&model)`; all memory is allocated here, once,
@@ -44,30 +44,30 @@ pub struct Data {
     pub cfrc: Vec<Spatial>,
     /// Joint-space mass matrix, `nv * nv`, row-major.
     pub qm: Vec<f64>,
-    /// Sparse `Lᵀ D L` factor of `qm`, `nv * nv` (see `dynamics::factor_mass_matrix`).
+    /// Sparse `Lᵀ D L` factor of `qm + dt·C`, `nv * nv` (see `dynamics::factor_mass_matrix`).
     pub qld: Vec<f64>,
     /// Coriolis, centrifugal and gravity forces, length `nv`.
     pub qfrc_bias: Vec<f64>,
+    /// Joint damping forces, length `nv`.
+    pub qfrc_passive: Vec<f64>,
+    /// Ground contact forces mapped onto the joints, length `nv`.
+    pub qfrc_contact: Vec<f64>,
+    /// World position of each sphere's centre.
+    pub sphere_xpos: Vec<Vec3>,
+    /// Ground force on each sphere (zero when not touching), applied at its lowest point.
+    pub sphere_force: Vec<Vec3>,
+    /// Contact damping `[tangential, normal]` per sphere, for the implicit solve.
+    pub sphere_damping: Vec<[f64; 2]>,
 }
 
 impl Data {
     pub fn new(model: &Model) -> Self {
         let (nq, nv, nb) = (model.nq(), model.nv(), model.nbody());
-        let mut qpos = vec![0.0; nq];
-
-        // A zero quaternion is invalid: start ball and free joints at identity.
-        for (j, kind) in model.joints.kind.iter().enumerate() {
-            let adr = model.joints.qpos_adr[j];
-            match kind {
-                JointKind::Free => qpos[adr + 3] = 1.0,
-                JointKind::Ball => qpos[adr] = 1.0,
-                JointKind::Hinge | JointKind::Slide => {}
-            }
-        }
-
+        let ns = model.spheres.body.len();
+        assert_eq!(model.qpos0.len(), nq, "model.qpos0 must have length nq");
         Self {
             time: 0.0,
-            qpos,
+            qpos: model.qpos0.clone(),
             qvel: vec![0.0; nv],
             qfrc_applied: vec![0.0; nv],
             qacc: vec![0.0; nv],
@@ -84,6 +84,11 @@ impl Data {
             qm: vec![0.0; nv * nv],
             qld: vec![0.0; nv * nv],
             qfrc_bias: vec![0.0; nv],
+            qfrc_passive: vec![0.0; nv],
+            qfrc_contact: vec![0.0; nv],
+            sphere_xpos: vec![[0.0; 3]; ns],
+            sphere_force: vec![[0.0; 3]; ns],
+            sphere_damping: vec![[0.0; 2]; ns],
         }
     }
 }

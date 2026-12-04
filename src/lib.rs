@@ -13,4 +13,4 @@ pub mod viz;
 pub use batch::{BatchSim, CpuBatch};
 pub use data::Data;
 pub use dynamics::{energy, forward, step};
-pub use model::{BodyDesc, JointKind, Model, WORLD};
+pub use model::{BodyDesc, GroundContact, JointKind, Model, WORLD};

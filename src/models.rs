@@ -1,5 +1,6 @@
 //! Ready-made test models, shared by tests, benchmarks and examples.
 
+use crate::model::GroundContact;
 use crate::{BodyDesc, JointKind, Model, WORLD};
 
 /// A chain of `n` 1 m links hanging from hinges about y (n = 2 is a double pendulum).
@@ -28,7 +29,8 @@ pub fn pendulum_chain(n: usize, timestep: f64) -> Model {
     model
 }
 
-/// A quadruped: free-floating torso plus 4 legs × (hip roll, hip pitch, knee). nv = 18.
+/// A quadruped: free-floating torso plus 4 legs × (hip roll, hip pitch, knee), nv = 18,
+/// with sphere feet, a ground plane, and `qpos0` set to a standing pose slightly in the air.
 pub fn quadruped(timestep: f64) -> Model {
     let mut model = Model::new(timestep);
     let torso = model.add_body(
@@ -82,6 +84,24 @@ pub fn quadruped(timestep: f64) -> Model {
             },
         );
         model.add_joint(calf, JointKind::Hinge, [0.0, 1.0, 0.0]);
+        model.add_sphere(calf, [0.0, 0.0, -0.2], 0.02); // foot
     }
+
+    // Ground, a little joint damping, and a crouched standing start pose.
+    model.ground = Some(GroundContact::default());
+    for jnt in 1..model.njoints() {
+        model.set_joint_damping(jnt, 0.1);
+    }
+    model.qpos0[2] = QUADRUPED_START_HEIGHT;
+    model.qpos0[7..].copy_from_slice(&QUADRUPED_STAND);
     model
 }
+
+/// Leg joint angles for standing: per leg (hip roll, hip pitch, knee).
+/// Pitch θ with knee -2θ keeps each foot under its hip at height 0.4·cos θ.
+pub const QUADRUPED_STAND: [f64; 12] = [
+    0.0, 0.6, -1.2, 0.0, 0.6, -1.2, 0.0, 0.6, -1.2, 0.0, 0.6, -1.2,
+];
+
+/// Torso start height: a few cm above where the feet touch, so it drops onto the ground.
+pub const QUADRUPED_START_HEIGHT: f64 = 0.4;

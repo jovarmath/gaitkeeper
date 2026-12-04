@@ -3,11 +3,13 @@
 //! What gets logged:
 //! - `world/bodies/<name>`: each body's pose, with a sphere at its centre of mass.
 //! - `world/skeleton`: lines joining parent → child → centre of mass.
+//! - `world/ground`, `world/contact_forces`: the ground and the force arrows on it.
 //! - `plots/qpos/<i>`, `plots/qvel/<i>`, `plots/energy/*`: time series.
 
 use crate::{Data, Model, WORLD, energy};
 use rerun::{
-    Color, Ellipsoids3D, FillMode, LineStrips3D, Quaternion, RecordingStream, Scalars, Transform3D,
+    Arrows3D, Boxes3D, Color, Ellipsoids3D, FillMode, LineStrips3D, Quaternion, RecordingStream,
+    Scalars, Transform3D,
 };
 
 pub use rerun::RecordingStreamResult;
@@ -42,13 +44,44 @@ impl Viewer {
         let b = &model.bodies;
         for body in 1..model.nbody() {
             // Sphere volume ∝ mass, so heavier bodies look bigger.
-            let radius = 0.06 * b.mass[body].max(0.01).cbrt();
+            let radius = 0.04 * b.mass[body].max(0.01).cbrt();
             let ipos = b.ipos[body].map(|x| x as f32);
             rec.log_static(
                 format!("world/bodies/{}/com", b.name[body]),
                 &Ellipsoids3D::from_centers_and_radii([ipos], [radius as f32])
                     .with_colors([Color::from_u32(PALETTE[body % PALETTE.len()])])
                     .with_fill_mode(FillMode::Solid),
+            )?;
+        }
+
+        // Collision spheres (e.g. feet), grouped per body so they move with it.
+        let sp = &model.spheres;
+        for (body, name) in b.name.iter().enumerate().skip(1) {
+            let mine: Vec<usize> = (0..sp.body.len()).filter(|&s| sp.body[s] == body).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            rec.log_static(
+                format!("world/bodies/{name}/spheres"),
+                &Ellipsoids3D::from_centers_and_radii(
+                    mine.iter().map(|&s| sp.pos[s].map(|x| x as f32)),
+                    mine.iter().map(|&s| sp.radius[s] as f32),
+                )
+                .with_colors([Color::from_u32(0x333333FF)])
+                .with_fill_mode(FillMode::Solid),
+            )?;
+        }
+
+        // Ground: a thin 10 m × 10 m slab with its top at the ground height.
+        if let Some(g) = model.ground {
+            rec.log_static(
+                "world/ground",
+                &Boxes3D::from_centers_and_half_sizes(
+                    [[0.0, 0.0, g.height as f32 - 0.005]],
+                    [[5.0, 5.0, 0.005]],
+                )
+                .with_colors([Color::from_u32(0x8A9A7BFF)])
+                .with_fill_mode(FillMode::Solid),
             )?;
         }
         Ok(Self { rec })
@@ -83,6 +116,23 @@ impl Viewer {
                 .with_radii([0.01])
                 .with_colors([Color::from_u32(0xCCCCCCFF)]),
         )?;
+
+        // Contact forces as arrows from the contact point (1 cm per 5 N).
+        if let Some(g) = model.ground {
+            let (mut origins, mut vectors) = (Vec::new(), Vec::new());
+            for (x, force) in data.sphere_xpos.iter().zip(&data.sphere_force) {
+                if force.iter().any(|&c| c != 0.0) {
+                    origins.push([x[0] as f32, x[1] as f32, g.height as f32]);
+                    vectors.push(force.map(|c| (c * 0.002) as f32));
+                }
+            }
+            rec.log(
+                "world/contact_forces",
+                &Arrows3D::from_vectors(vectors)
+                    .with_origins(origins)
+                    .with_colors([Color::from_u32(0xE45756FF)]),
+            )?;
+        }
 
         for (i, q) in data.qpos.iter().enumerate() {
             rec.log(format!("plots/qpos/{i}"), &Scalars::new([*q]))?;

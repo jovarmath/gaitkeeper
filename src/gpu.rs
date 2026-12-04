@@ -459,7 +459,68 @@ fn generate_wgsl(model: &Model) -> String {
         line!("var x{d} = tau[{d}] - spdot(s{d}, f{});", model.dof_body[d]);
     }
 
-    // -- Sparse LᵀDL factor and solve: x = M⁻¹ (tau - bias) --
+    // -- Joint damping, implicit: force -c·v, and c·dt added to the matrix --
+    let dt = num(model.timestep);
+    for d in 0..nv {
+        let c = model.dof_damping[d];
+        if c != 0.0 {
+            line!(
+                "x{d} -= {} * v[{d}]; m{d}_{d} += {};",
+                num(c),
+                num(c * model.timestep)
+            );
+        }
+    }
+
+    // -- Ground contact: same model as `dynamics::contact_forces`, with implicit damping --
+    if let Some(g) = model.ground {
+        let sp = &model.spheres;
+        for s in 0..sp.body.len() {
+            let body = sp.body[s];
+            let Some(last) = model.body_last_dof(body) else {
+                continue;
+            };
+            let h = num(g.height);
+            line!("{{ let c0 = p{body} + qrot(r{body}, {});", v3(sp.pos[s]));
+            line!("  let depth = {h} - (c0.z - {});", num(sp.radius[s]));
+            line!("  if (depth > 0.0) {{");
+            line!("    let c = vec3f(c0.x, c0.y, {h});");
+            line!("    let vel = cv{body}.v + cross(cv{body}.w, c);");
+            line!(
+                "    let fnorm = max(0.0, {} * depth - {} * vel.z);",
+                num(g.stiffness),
+                num(g.damping)
+            );
+            line!(
+                "    let slip = sqrt(dot(vel.xy, vel.xy) + {});",
+                num(g.slip_velocity * g.slip_velocity)
+            );
+            line!(
+                "    let force = vec3f(-{} * fnorm * vel.xy / slip, fnorm);",
+                num(g.friction)
+            );
+            line!("    let fs = Sp(cross(c, force), force);");
+            line!("    let ct = {dt} * {} * fnorm / slip;", num(g.friction));
+            line!(
+                "    let cn = select(0.0, {}, fnorm > 0.0);",
+                num(g.damping * model.timestep)
+            );
+            for d in chain(model, last) {
+                line!("    let j{d} = s{d}.v + cross(s{d}.w, c); x{d} += spdot(s{d}, fs);");
+            }
+            for i in chain(model, last) {
+                for jj in chain(model, i) {
+                    line!(
+                        "    m{i}_{jj} += ct * (j{i}.x * j{jj}.x + j{i}.y * j{jj}.y) + cn * j{i}.z * j{jj}.z;"
+                    );
+                }
+            }
+            line!("  }}");
+            line!("}}");
+        }
+    }
+
+    // -- Sparse LᵀDL factor and solve: x = (M + dt·C)⁻¹ (tau + passive + contact - bias) --
     for k in (0..nv).rev() {
         for i in chain(model, k).skip(1) {
             let mut s = format!("{{ let a = m{k}_{i} / m{k}_{k};");
@@ -484,7 +545,6 @@ fn generate_wgsl(model: &Model) -> String {
     }
 
     // -- Integrate (semi-implicit Euler) --
-    let dt = num(model.timestep);
     for d in 0..nv {
         line!("v[{d}] += {dt} * x{d};");
     }
@@ -552,14 +612,16 @@ mod tests {
     use crate::models::{pendulum_chain, quadruped};
 
     /// Run the same scenario on CPU (f64) and GPU (f32) and compare.
-    fn compare(model: Model, steps: usize, tol: f64) {
+    /// `warmup` steps run on the CPU first; both then start from that state.
+    /// Returns the CPU batch so callers can check what state it was in.
+    fn compare(model: Model, warmup: usize, steps: usize, tol: f64) -> Option<CpuBatch> {
         let n = 8;
         let (nq, nv) = (model.nq(), model.nv());
         let mut gpu = match GpuBatch::new(model.clone(), n) {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("skipping GPU test: {e}");
-                return;
+                return None;
             }
         };
         eprintln!("GPU test on: {:?}", gpu.adapter_info());
@@ -570,6 +632,13 @@ mod tests {
         cpu.get_state(&mut qpos, &mut vec![0.0; n * nv]);
         let qvel: Vec<f64> = (0..n * nv).map(|i| (i as f64 * 0.37).sin()).collect();
         let qfrc: Vec<f64> = (0..n * nv).map(|i| 0.5 * (i as f64 * 0.11).cos()).collect();
+        let mut qvel = qvel;
+        if warmup > 0 {
+            cpu.set_state(&qpos, &qvel);
+            cpu.set_qfrc_applied(&qfrc);
+            cpu.step(warmup);
+            cpu.get_state(&mut qpos, &mut qvel);
+        }
         for b in [&mut cpu as &mut dyn BatchSim, &mut gpu] {
             b.set_state(&qpos, &qvel);
             b.set_qfrc_applied(&qfrc);
@@ -591,15 +660,38 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
         assert!(err < tol, "GPU and CPU disagree by {err}");
+        Some(cpu)
     }
 
     #[test]
     fn gpu_matches_cpu_double_pendulum() {
-        compare(pendulum_chain(2, 1e-3), 300, 1e-3);
+        compare(pendulum_chain(2, 1e-3), 0, 300, 1e-3);
     }
 
     #[test]
-    fn gpu_matches_cpu_quadruped() {
-        compare(quadruped(1e-3), 300, 1e-3);
+    fn gpu_matches_cpu_quadruped_in_the_air() {
+        let mut model = quadruped(1e-3);
+        model.ground = None;
+        compare(model, 0, 300, 1e-3);
+    }
+
+    #[test]
+    fn gpu_matches_cpu_quadruped_in_contact() {
+        // Contact with flailing legs is chaotic: f32 vs f64 differences grow fast over long
+        // runs. So start from a state that is already in contact and compare a few steps,
+        // which is where a wrong contact term would show up.
+        let Some(cpu) = compare(quadruped(1e-3), 80, 5, 1e-4) else {
+            return;
+        };
+        let touching = cpu
+            .envs
+            .iter()
+            .flat_map(|d| &d.sphere_force)
+            .filter(|f| f[2] > 0.0)
+            .count();
+        assert!(
+            touching > 0,
+            "test is meaningless: no foot touches the ground"
+        );
     }
 }

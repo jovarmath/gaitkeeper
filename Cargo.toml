@@ -20,6 +20,10 @@ gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 name = "double_pendulum"
 required-features = ["viz"]
 
+[[example]]
+name = "quadruped"
+required-features = ["viz"]
+
 [profile.dev.package."*"]
 # Optimize dependencies (rerun) even in debug builds.
 opt-level = 2

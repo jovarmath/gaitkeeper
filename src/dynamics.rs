@@ -1,4 +1,4 @@
-//! Dynamics: solve `M(q) qacc = qfrc_applied - qfrc_bias(q, qvel)` and step time forward.
+//! Dynamics: solve `M qacc = applied + passive + contact - bias` and step time forward.
 
 use crate::data::Data;
 use crate::kinematics::{fwd_position, fwd_velocity};
@@ -75,13 +75,60 @@ pub fn bias_forces(model: &Model, data: &mut Data) {
     }
 }
 
-/// Factor the mass matrix as `M = Lᵀ D L` into `data.qld`, following the tree's sparsity
+/// Velocity of contact point `c` caused by a unit velocity of DOF `d`: one column of `J`.
+fn point_jacobian(cdof: &Spatial, c: Vec3) -> Vec3 {
+    add(
+        [cdof[3], cdof[4], cdof[5]],
+        cross([cdof[0], cdof[1], cdof[2]], c),
+    )
+}
+
+/// Fill `data.qld` with `M + dt·C`, where `C` holds every damper (joints and contacts).
+///
+/// Why: a damper `F = -c·v` integrated explicitly blows up once `c·dt/m > 2`, and contact
+/// friction on a light foot easily gets there. Evaluating dampers at the *next* velocity
+/// (implicit) turns `M qacc = f` into `(M + dt·C) qacc = f`, which is stable for any `c`.
+/// A contact only couples the DOFs on its body's path to the root, which are already
+/// non-zero in `M`, so the sparse factorization works unchanged.
+pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
+    let nv = model.nv();
+    let dt = model.timestep;
+    data.qld.copy_from_slice(&data.qm);
+    for d in 0..nv {
+        data.qld[d * nv + d] += dt * model.dof_damping[d];
+    }
+
+    let Some(g) = model.ground else { return };
+    for s in 0..model.spheres.body.len() {
+        let [ct, cn] = data.sphere_damping[s];
+        if ct == 0.0 && cn == 0.0 {
+            continue;
+        }
+        let x = data.sphere_xpos[s];
+        let c = [x[0], x[1], g.height];
+        // C += Jᵀ diag(ct, ct, cn) J, only for DOF pairs on the path to the root.
+        let mut i = model.body_last_dof(model.spheres.body[s]);
+        while let Some(ii) = i {
+            let ji = point_jacobian(&data.cdof[ii], c);
+            let mut j = Some(ii);
+            while let Some(jj) = j {
+                let jj_vec = point_jacobian(&data.cdof[jj], c);
+                let cij = ct * (ji[0] * jj_vec[0] + ji[1] * jj_vec[1]) + cn * ji[2] * jj_vec[2];
+                data.qld[ii * nv + jj] += dt * cij;
+                j = model.dof_parent[jj];
+            }
+            i = model.dof_parent[ii];
+        }
+    }
+}
+
+/// Factor `data.qld` in place as `Lᵀ D L`, following the tree's sparsity
 /// (Featherstone, RBDA §6.5). `L` is unit lower-triangular (stored below the diagonal),
 /// `D` is stored on the diagonal. Cost is O(nv · depth²) rather than O(nv³).
+/// Only the lower triangle (DOF and its ancestors) is read.
 pub fn factor_mass_matrix(model: &Model, data: &mut Data) {
     let nv = model.nv();
     let (h, parent) = (&mut data.qld, &model.dof_parent);
-    h.copy_from_slice(&data.qm);
 
     // Eliminate from the leaves upward: each DOF only touches its ancestors.
     for k in (0..nv).rev() {
@@ -129,16 +176,78 @@ pub fn solve_mass_matrix(model: &Model, qld: &[f64], x: &mut [f64]) {
     }
 }
 
+/// Joint damping: `qfrc_passive = -damping * qvel`.
+pub fn passive_forces(model: &Model, data: &mut Data) {
+    for d in 0..model.nv() {
+        data.qfrc_passive[d] = -model.dof_damping[d] * data.qvel[d];
+    }
+}
+
+/// Ground contact: fill `sphere_xpos`, `sphere_force` and `qfrc_contact`.
+/// Requires `fwd_position` and `fwd_velocity`.
+pub fn contact_forces(model: &Model, data: &mut Data) {
+    data.qfrc_contact.fill(0.0);
+    let sp = &model.spheres;
+    for s in 0..sp.body.len() {
+        let body = sp.body[s];
+        let center = add(data.xpos[body], quat_rotate(data.xquat[body], sp.pos[s]));
+        data.sphere_xpos[s] = center;
+        data.sphere_force[s] = [0.0; 3];
+        data.sphere_damping[s] = [0.0; 2];
+
+        let Some(g) = model.ground else { continue };
+        let depth = g.height - (center[2] - sp.radius[s]);
+        if depth <= 0.0 {
+            continue; // not touching
+        }
+
+        // Contact point: where the sphere meets the ground. Its velocity: v0 + ω × c.
+        let c = [center[0], center[1], g.height];
+        let v = &data.cvel[body];
+        let vel = add([v[3], v[4], v[5]], cross([v[0], v[1], v[2]], c));
+
+        // Normal: spring + damper, but the ground can only push.
+        let normal = (g.stiffness * depth - g.damping * vel[2]).max(0.0);
+        // Friction: opposes sliding, magnitude → μ·normal once sliding faster than slip_velocity.
+        let slip = (vel[0] * vel[0] + vel[1] * vel[1] + g.slip_velocity * g.slip_velocity).sqrt();
+        let force = [
+            -g.friction * normal * vel[0] / slip,
+            -g.friction * normal * vel[1] / slip,
+            normal,
+        ];
+        data.sphere_force[s] = force;
+        // Damping coefficients for the implicit solve: force / velocity of each part.
+        data.sphere_damping[s] = [
+            g.friction * normal / slip,
+            if normal > 0.0 { g.damping } else { 0.0 },
+        ];
+
+        // A force F at point c is the spatial force [c × F; F]. Each DOF that moves
+        // the body feels its projection onto that DOF's axis.
+        let n = cross(c, force);
+        let f = [n[0], n[1], n[2], force[0], force[1], force[2]];
+        let mut d = model.body_last_dof(body);
+        while let Some(dd) = d {
+            data.qfrc_contact[dd] += sp_dot(&data.cdof[dd], &f);
+            d = model.dof_parent[dd];
+        }
+    }
+}
+
 /// Compute everything for the current state, ending with `qacc`.
 pub fn forward(model: &Model, data: &mut Data) {
     fwd_position(model, data);
     fwd_velocity(model, data);
     mass_matrix(model, data);
     bias_forces(model, data);
+    passive_forces(model, data);
+    contact_forces(model, data);
 
     for d in 0..model.nv() {
-        data.qacc[d] = data.qfrc_applied[d] - data.qfrc_bias[d];
+        data.qacc[d] =
+            data.qfrc_applied[d] + data.qfrc_passive[d] + data.qfrc_contact[d] - data.qfrc_bias[d];
     }
+    implicit_mass_matrix(model, data);
     factor_mass_matrix(model, data);
     solve_mass_matrix(model, &data.qld, &mut data.qacc);
 }
@@ -234,7 +343,10 @@ mod tests {
     #[test]
     fn sparse_solve_matches_equation_of_motion() {
         // Quadruped in a random-ish state: check M · qacc = applied - bias, entry by entry.
-        let model = crate::models::quadruped(0.001);
+        // No damping or ground here: those change the matrix to M + dt·C (tested separately).
+        let mut model = crate::models::quadruped(0.001);
+        model.ground = None;
+        model.dof_damping.fill(0.0);
         let mut data = Data::new(&model);
         let nv = model.nv();
         for i in 0..nv {
@@ -248,9 +360,129 @@ mod tests {
         forward(&model, &mut data);
         for i in 0..nv {
             let lhs: f64 = (0..nv).map(|j| data.qm[i * nv + j] * data.qacc[j]).sum();
-            let rhs = data.qfrc_applied[i] - data.qfrc_bias[i];
+            let rhs = data.qfrc_applied[i] + data.qfrc_passive[i] + data.qfrc_contact[i]
+                - data.qfrc_bias[i];
             assert!((lhs - rhs).abs() < 1e-9, "row {i}: {lhs} != {rhs}");
         }
+    }
+
+    /// A solid 1 kg ball of radius 0.1 on a free joint, above a ground plane.
+    fn ball(friction: f64) -> Model {
+        let mut model = Model::new(1e-4);
+        let (m, r) = (1.0, 0.1);
+        let i = 0.4 * m * r * r; // solid sphere: 2/5 m r²
+        let ball = model.add_body(
+            "ball",
+            WORLD,
+            BodyDesc {
+                mass: m,
+                inertia: [i; 3],
+                ..Default::default()
+            },
+        );
+        model.add_joint(ball, JointKind::Free, [0.0, 0.0, 1.0]);
+        model.add_sphere(ball, [0.0; 3], r);
+        model.ground = Some(crate::GroundContact {
+            friction,
+            ..Default::default()
+        });
+        model
+    }
+
+    #[test]
+    fn dropped_ball_comes_to_rest_on_the_ground() {
+        let model = ball(1.0);
+        let mut data = Data::new(&model);
+        data.qpos[2] = 0.5;
+        for _ in 0..30_000 {
+            step(&model, &mut data);
+        }
+        // Resting where the spring holds the weight: depth = m g / k.
+        let k = model.ground.unwrap().stiffness;
+        let expected = 0.1 - 9.81 / k;
+        assert!(
+            (data.qpos[2] - expected).abs() < 1e-5,
+            "z = {}, expected {expected}",
+            data.qpos[2]
+        );
+        assert!(
+            data.qvel.iter().all(|v| v.abs() < 1e-3),
+            "still moving: {:?}",
+            data.qvel
+        );
+    }
+
+    #[test]
+    fn sliding_ball_starts_rolling_at_five_sevenths_speed() {
+        // Friction turns sliding into rolling; momentum about the contact point is conserved,
+        // so a solid sphere ends up rolling at 5/7 of its starting speed.
+        let model = ball(0.5);
+        let mut data = Data::new(&model);
+        data.qpos[2] = 0.1 - 9.81 / model.ground.unwrap().stiffness;
+        data.qvel[0] = 2.0;
+        for _ in 0..20_000 {
+            step(&model, &mut data);
+        }
+        let expected = 2.0 * 5.0 / 7.0;
+        assert!(
+            (data.qvel[0] - expected).abs() < 0.02,
+            "vx = {}, expected {expected}",
+            data.qvel[0]
+        );
+        // Rolling without slipping: v = ω r (ω about +y for motion along +x, in local frame).
+        let spin = data.qvel[3..6].iter().map(|w| w * w).sum::<f64>().sqrt();
+        assert!(
+            (spin * 0.1 - data.qvel[0]).abs() < 0.02,
+            "not rolling: ω r = {}",
+            spin * 0.1
+        );
+    }
+
+    #[test]
+    fn frictionless_ball_keeps_sliding() {
+        let model = ball(0.0);
+        let mut data = Data::new(&model);
+        data.qpos[2] = 0.1 - 9.81 / model.ground.unwrap().stiffness;
+        data.qvel[0] = 2.0;
+        for _ in 0..20_000 {
+            step(&model, &mut data);
+        }
+        assert!((data.qvel[0] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn quadruped_stands_with_pd_control() {
+        // Drop the quadruped and hold the standing pose with PD control on every leg joint.
+        let model = crate::models::quadruped(2e-4);
+        let mut data = Data::new(&model);
+        for _ in 0..10_000 {
+            for i in 0..12 {
+                let (q, v) = (data.qpos[7 + i], data.qvel[6 + i]);
+                data.qfrc_applied[6 + i] = 80.0 * (crate::models::QUADRUPED_STAND[i] - q) - 2.0 * v;
+            }
+            step(&model, &mut data);
+        }
+        // After 2 s: resting on its feet, level, not moving.
+        let height = data.qpos[2];
+        let tilt = data.qpos[4].hypot(data.qpos[5]); // quaternion x, y parts
+        assert!((0.28..0.36).contains(&height), "torso height {height}");
+        assert!(tilt < 0.05, "torso tilted: {tilt}");
+        assert!(
+            data.qvel.iter().all(|v| v.abs() < 0.05),
+            "still moving: {:?}",
+            data.qvel
+        );
+        assert!(
+            data.sphere_force.iter().all(|f| f[2] > 10.0),
+            "a foot is not carrying weight"
+        );
+        // Standing still, the feet carry exactly the robot's weight.
+        let weight: f64 = model.bodies.mass.iter().sum::<f64>() * 9.81;
+        let support: f64 = data.sphere_force.iter().map(|f| f[2]).sum();
+        assert!(
+            (support - weight).abs() < 0.01 * weight,
+            "feet carry {support} N, weight {weight} N"
+        );
     }
 
     #[test]

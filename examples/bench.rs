@@ -1,7 +1,10 @@
 //! Step-time benchmark.   cargo run --release --example bench
 //! Add `-- --phases` for a per-phase breakdown, `--features gpu` for the GPU backend.
 
-use gaitkeeper::dynamics::{bias_forces, factor_mass_matrix, mass_matrix, solve_mass_matrix};
+use gaitkeeper::dynamics::{
+    bias_forces, contact_forces, factor_mass_matrix, implicit_mass_matrix, mass_matrix,
+    solve_mass_matrix,
+};
 use gaitkeeper::kinematics::{fwd_position, fwd_velocity};
 use gaitkeeper::models::{pendulum_chain, quadruped};
 use gaitkeeper::{BatchSim, CpuBatch, Data, Model, step};
@@ -52,8 +55,15 @@ fn bench(name: &str, model: &Model, phases: bool) {
                 time_per_call(n, || bias_forces(model, black_box(d))),
             ),
             (
-                "factor",
-                time_per_call(n, || factor_mass_matrix(model, black_box(d))),
+                "contact",
+                time_per_call(n, || contact_forces(model, black_box(d))),
+            ),
+            (
+                "M + dt·C, factor",
+                time_per_call(n, || {
+                    implicit_mass_matrix(model, black_box(d));
+                    factor_mass_matrix(model, d)
+                }),
             ),
             ("solve", {
                 let (qld, mut x) = (d.qld.clone(), d.qacc.clone());
