@@ -6,6 +6,12 @@
 //!   cargo run --release --example robot --features viz -- --urdf path/to/robot.urdf
 //!   cargo run --release --example robot --features viz -- --save robot.rrd --seconds 15
 //!
+//!   # Change the world: a scene file, an empty floor, and/or extra items
+//!   cargo run --release --example robot --features viz -- --world my.scene
+//!   cargo run --release --example robot --features viz -- --world empty \
+//!       --add "stairs at=1,0 steps=8 rise=0.05" --add "ball pos=0.5,0,1 radius=0.15"
+//!   cargo run --release --example robot --features viz -- --items   # what you can add
+//!
 //!   # MuJoCo models (MJCF), e.g. from MuJoCo Menagerie:
 //!   ./scripts/fetch_menagerie.sh unitree_go2
 //!   cargo run --release --example robot --features viz -- --mjcf assets/menagerie/unitree_go2/scene.xml
@@ -19,16 +25,32 @@
 use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
 use gaitkeeper::urdf::{Actuation, UrdfOptions, load_urdf_file};
 use gaitkeeper::viz::Viewer;
-use gaitkeeper::{ActuatorKind, GroundContact, Model, forward, step, world};
+use gaitkeeper::{ActuatorKind, GroundContact, JointKind, Model, forward, scene, step};
 use std::time::{Duration, Instant};
 
+const PLAYGROUND: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/scenes/playground.scene"
+);
 const GO2: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/robots/go2_description/urdf/go2_description.urdf"
 );
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() {
+    // Print errors as plain text (returning them from main would show them escaped).
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--items") {
+        print!("{}", scene::help());
+        return Ok(());
+    }
     let get = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -57,18 +79,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model.visuals.body.len()
     );
 
-    // ---- The world ----
-    world::stairs(&mut model, [1.2, -0.6], 0.0, 5, 0.06, 0.3, 1.2);
-    world::ramp(&mut model, [-1.0, 1.2], std::f64::consts::PI, 0.2, 2.0, 1.0);
-    world::rough_ground(&mut model, [-3.5, -2.5], [2.5, 2.0], 0.1, 3);
-    world::wall(&mut model, [0.0, -2.0], 0.0, 4.0, 0.1, 0.4);
-    world::add_crate(&mut model, "crate_a", [0.7, 1.0, 0.15], [0.15; 3], 2.0);
-    world::add_crate(&mut model, "crate_b", [0.7, 1.0, 0.5], [0.12; 3], 1.0); // stacked
-    world::add_crate(&mut model, "crate_c", [1.65, -0.4, 0.6], [0.1; 3], 0.5); // on the stairs
-    world::add_ball(&mut model, "ball_a", [-1.2, 1.2, 0.5], 0.08, 0.5); // rolls down the ramp
-    world::add_ball(&mut model, "ball_b", [-0.5, 0.4, 0.1], 0.1, 1.0); // thrown at t = 3 s
-    let ball_b = model.joint_id("ball_b").unwrap();
-    let (ball_b_q, ball_b_v) = (model.joints.qpos_adr[ball_b], model.joints.dof_adr[ball_b]);
+    // ---- The world: a scene file (default: the playground), then any --add items ----
+    match get("--world").as_deref() {
+        Some("empty") => {}
+        Some(file) => scene::load_file(&mut model, file)?,
+        None => scene::load_file(&mut model, PLAYGROUND)?,
+    }
+    for (k, a) in args.iter().enumerate() {
+        if a == "--add" {
+            let item = args
+                .get(k + 1)
+                .ok_or("--add needs an item, e.g. --add \"ball pos=1,0,1\"")?;
+            scene::add(&mut model, item).map_err(|e| format!("--add: {e}\n\n{}", scene::help()))?;
+        }
+    }
 
     // ---- Simulate and show ----
     let viewer = match &save {
@@ -79,7 +103,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     };
     let mut data = gaitkeeper::Data::new(&model);
-    let mut thrown = false;
     let act = &model.actuators;
     let joint_name = |i: usize| model.joints.name[act.joint[i]].clone();
     let qpos_of = |i: usize| model.joints.qpos_adr[act.joint[i]];
@@ -128,12 +151,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
         }
-        // At 3 s, throw ball_b at the top crate of the stack.
-        if !thrown && data.time >= 3.0 {
-            thrown = true;
-            data.qpos[ball_b_q..ball_b_q + 3].copy_from_slice(&[0.15, 1.0, 0.47]);
-            data.qvel[ball_b_v..ball_b_v + 6].copy_from_slice(&[4.0, 0.0, 0.6, 0.0, 0.0, 0.0]);
-        }
         if i.is_multiple_of(log_every) {
             forward(&model, &mut data);
             viewer.log(&model, &data)?;
@@ -150,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("t = {:.0} s, robot height {:.2} m", data.time, data.qpos[2]);
         }
     }
-    report(&model, &data);
+    report(&model, &data, robot_bodies);
     Ok(())
 }
 
@@ -221,14 +238,19 @@ fn load_mjcf_robot(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
     Ok(model)
 }
 
-fn report(model: &Model, data: &gaitkeeper::Data) {
+/// Where the robot and every object (free body added after it) ended up.
+fn report(model: &Model, data: &gaitkeeper::Data, robot_bodies: usize) {
     println!(
         "done at t = {:.1} s, robot height {:.2} m",
         data.time, data.qpos[2]
     );
-    for name in ["crate_a", "crate_b", "crate_c", "ball_a", "ball_b"] {
-        let qa = model.joints.qpos_adr[model.joint_id(name).unwrap()];
-        let p = &data.qpos[qa..qa + 3];
-        println!("  {name}: ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]);
+    for jnt in 0..model.njoints() {
+        let body = model.joints.body[jnt];
+        if body >= robot_bodies && model.joints.kind[jnt] == JointKind::Free {
+            let qa = model.joints.qpos_adr[jnt];
+            let p = &data.qpos[qa..qa + 3];
+            let name = &model.bodies.name[body];
+            println!("  {name}: ({:.2}, {:.2}, {:.2})", p[0], p[1], p[2]);
+        }
     }
 }

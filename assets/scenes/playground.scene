@@ -1,0 +1,15 @@
+# The robot example's default world. One item per line: kind key=value ...
+# Sizes in metres, angles in degrees. List all items and keys:
+#   cargo run --release --example robot --features viz -- --items
+ground friction=1
+stairs at=1.2,-0.6 steps=5 rise=0.06 run=0.3 width=1.2
+ramp   at=-1,1.2 yaw=180 angle=11.5 length=2 width=1
+rough  at=-3.5,-2.5 size=2.5,2 amplitude=0.1 seed=3
+wall   at=0,-2 length=4 thickness=0.1 height=0.4
+
+# Objects
+crate  pos=0.7,1,0.15  size=0.3,0.3,0.3    mass=2   name=crate_a
+crate  pos=0.7,1,0.5   size=0.24,0.24,0.24 mass=1   name=crate_b   # stacked on crate_a
+crate  pos=1.65,-0.4,0.6 size=0.2,0.2,0.2  mass=0.5 name=crate_c   # lands on the stairs
+ball   pos=-1.2,1.2,0.5  radius=0.08 mass=0.5   # rolls down the ramp...
+ball   pos=-1.25,1.25,0.75 radius=0.08 mass=0.5 # ...with another one bumping into it

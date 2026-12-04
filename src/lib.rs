@@ -12,6 +12,7 @@ pub mod model;
 pub mod models;
 #[cfg(feature = "rl")]
 pub mod rl;
+pub mod scene;
 pub mod tasks;
 pub mod urdf;
 #[cfg(feature = "viz")]

@@ -13,6 +13,7 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL solve, `step`. |
 | `src/collision.rs` | Where spheres touch the ground plane, boxes and heightfields. |
 | `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
+| `src/scene.rs` | The same as text, one item per line (`ball pos=1,0,0.5 radius=0.1`): scene files and `--add`. |
 | `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
 | `src/gpu.rs` | `GpuBatch` (feature `gpu`): WGSL compute shader generated from the model. |
 | `src/urdf.rs` | Load a robot from a URDF file: physics, collision shapes, and visual meshes. |
@@ -42,6 +43,11 @@ cargo run --release --example quadruped --features viz        # drop, stand, tro
 ./scripts/fetch_go2.sh                                          # once: download meshes (26 MB)
 cargo run --release --example robot --features viz
 cargo run --release --example robot --features viz -- --urdf path/to/any_robot.urdf
+
+# Change the world: your own scene file, or an empty floor plus items (see "Scenes" below)
+cargo run --release --example robot --features viz -- --world assets/scenes/playground.scene
+cargo run --release --example robot --features viz -- --world empty \
+    --add "stairs at=1,0 steps=8 rise=0.05" --add "ball pos=0,0,1.2 radius=0.15 mass=2"
 
 # The same, with a MuJoCo Menagerie model (MJCF)
 ./scripts/fetch_menagerie.sh unitree_go2                        # once
@@ -150,6 +156,26 @@ mass matrix, as MuJoCo does.
 **Joint limits** (`model.set_joint_range`, read from URDF `<limit>`) are soft stops: past a
 limit, a critically damped spring scaled by the joint's own inertia pushes back, settling in
 about `model.limit_timeconst` (0.02 s) for any robot.
+
+## Scenes: describing an environment in text
+
+One item per line, `kind key=value ...`; sizes in metres, angles in degrees, `#` comments.
+`assets/scenes/playground.scene` is the robot example's default world:
+
+```text
+ground friction=1
+stairs at=1.2,-0.6 steps=5 rise=0.06 run=0.3 width=1.2
+ramp   at=-1,1.2 yaw=180 angle=11.5 length=2 width=1
+rough  at=-3.5,-2.5 size=2.5,2 amplitude=0.1 seed=3
+wall   at=0,-2 length=4 height=0.4
+block  pos=2,1,0.1 size=0.5,0.5,0.2 yaw=30      # a fixed obstacle
+crate  pos=0.7,1,0.15 size=0.3,0.3,0.3 mass=2   # pushable
+ball   pos=-1.2,1.2,0.5 radius=0.08 mass=0.5
+```
+
+All kinds and their keys (with defaults): `--items` on the robot example, or
+`scene::help()`. From code: `scene::add(&mut model, "ball pos=0,0,1")`,
+`scene::load_file(&mut model, "my.scene")` — e.g. to give an RL task its own world.
 
 ## MJCF and matching MuJoCo
 
