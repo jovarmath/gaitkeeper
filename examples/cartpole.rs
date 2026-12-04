@@ -7,6 +7,10 @@
 //!   cargo run --release --example cartpole --features rl,viz
 //!   cargo run --release --example cartpole --features rl,viz -- --iters 200 --save cartpole.rrd
 //!   cargo run --release --example cartpole --features rl,viz -- --play-only
+//!   cargo run --release --example cartpole --features rl,viz -- --play-only --push 1.5
+//!
+//! Playback runs in real time until you stop it (Ctrl+C), giving the pole a shove every few
+//! seconds (`--push` = kick in rad/s, 0 = none). With `--save`, it records `--seconds` (30).
 
 use burn::prelude::Device;
 use gaitkeeper::envs::{Ctx, Outcome, Rng, Task, VecEnv};
@@ -49,6 +53,7 @@ fn cartpole() -> Result<Model, Box<dyn std::error::Error>> {
 struct Balance {
     cart: usize, // qpos/qvel index of the slider
     pole: usize, // ...and of the hinge
+    max_steps: u32,
 }
 
 impl Balance {
@@ -57,6 +62,7 @@ impl Balance {
         Self {
             cart: adr("slider"),
             pole: adr("hinge"),
+            max_steps: 500, // 10 s
         }
     }
 }
@@ -74,17 +80,18 @@ impl Task for Balance {
         10 // 2 ms physics × 10 = 50 Hz control
     }
     fn max_episode_steps(&self) -> u32 {
-        500 // 10 s
+        self.max_steps
     }
     fn info_names(&self) -> Vec<String> {
         vec!["tilt_deg".into(), "cart_x".into()]
     }
 
     fn reset(&self, _: &Model, rng: &mut Rng, qpos: &mut [f64], qvel: &mut [f64], _: &mut ()) {
+        // Hard starts (tilted and already falling) teach it to recover from shoves.
         qpos[self.cart] = rng.range(-0.5, 0.5);
-        qpos[self.pole] = rng.range(-0.2, 0.2);
-        qvel[self.cart] = rng.range(-0.2, 0.2);
-        qvel[self.pole] = rng.range(-0.2, 0.2);
+        qpos[self.pole] = rng.range(-0.4, 0.4);
+        qvel[self.cart] = rng.range(-0.5, 0.5);
+        qvel[self.pole] = rng.range(-1.5, 1.5);
     }
 
     fn apply_action(&self, _: &Model, action: &[f32], ctrl: &mut [f64]) {
@@ -161,29 +168,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         train(&mut ppo, &mut env, iters, out)?;
     }
 
-    // Watch one copy, in a 30 s episode.
-    let viewer = match get("--save") {
-        Some(path) => Viewer::save(&model, &path)?,
+    // Watch one copy: in real time until stopped, or record a fixed time with --save.
+    let save = get("--save");
+    let seconds: f64 = get("--seconds").and_then(|v| v.parse().ok()).unwrap_or(30.0);
+    let push: f64 = get("--push").and_then(|v| v.parse().ok()).unwrap_or(2.0);
+    let viewer = match &save {
+        Some(path) => Viewer::save(&model, path)?,
         None => Viewer::spawn(&model).unwrap_or_else(|e| {
             eprintln!("{e}\n\nOr skip the live viewer: add `--save out.rrd` and open it later.");
             std::process::exit(1);
         }),
     };
-    let mut env = VecEnv::new(CpuBatch::new(model.clone(), 1), Balance::new(&model), 42);
+    let task = Balance {
+        max_steps: u32::MAX, // one endless episode (restarts only if it falls)
+        ..Balance::new(&model)
+    };
+    let pole = task.pole;
+    let mut env = VecEnv::new(CpuBatch::new(model.clone(), 1), task, 42);
     env.reset(&[0]);
     let ppo = Ppo::load(ppo_cfg, &env, Device::flex(), out)?;
     let dt = env.control_dt();
+    let push_every = (3.0 / dt) as usize;
+    let start = std::time::Instant::now();
+    let live = save.is_none();
+    println!(
+        "balancing{}; push = {push} rad/s every 3 s",
+        if live { " live, Ctrl+C to stop" } else { "" }
+    );
     let (mut worst, mut falls) = (0.0f32, 0);
-    for i in 0..(30.0 / dt) as usize {
+    let mut i = 0usize;
+    while live || (i as f64) * dt < seconds {
+        // A shove: suddenly spin the pole, alternating left and right.
+        if push > 0.0 && i > 0 && i % push_every == 0 {
+            let dir = if (i / push_every) % 2 == 0 { 1.0 } else { -1.0 };
+            env.sim.envs[0].qvel[pole] += dir * push;
+        }
         let r = env.step(&ppo.act_deterministic(&env.obs));
         worst = worst.max(r.info[0]);
         if r.terminated[0] {
             falls += 1;
+            println!("t = {:.1} s: fell over, restarting", i as f64 * dt);
         }
         let mut data = env.data(0).clone();
         data.time = i as f64 * dt;
         viewer.log(&model, &data)?;
+        i += 1;
+        if live {
+            // Keep pace with the clock, so what you see is real speed.
+            let ahead = i as f64 * dt - start.elapsed().as_secs_f64();
+            if ahead > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(ahead));
+            }
+            if i % (10.0 / dt) as usize == 0 {
+                println!(
+                    "t = {:.0} s: {falls} falls, largest tilt {worst:.1}°",
+                    i as f64 * dt
+                );
+            }
+        }
     }
-    println!("30 s of balancing: {falls} falls, largest tilt {worst:.1}°");
+    println!("{seconds} s of balancing: {falls} falls, largest tilt {worst:.1}°");
     Ok(())
 }
