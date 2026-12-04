@@ -34,6 +34,7 @@ pub fn mass_matrix(model: &Model, data: &mut Data) {
             data.qm[jj * nv + i] = mij;
             j = model.dof_parent[jj];
         }
+        data.qm[i * nv + i] += model.dof_armature[i];
     }
 }
 
@@ -282,6 +283,27 @@ pub fn contact_forces(model: &Model, data: &mut Data) {
         });
         data.contacts = found;
     }
+    // Sphere against sphere (balls, robots against each other).
+    for (i, j) in crate::collision::sphere_pairs(model) {
+        let (ci, cj) = (data.sphere_xpos[i], data.sphere_xpos[j]);
+        if let Some((pos, normal, depth)) =
+            crate::collision::sphere_sphere(ci, sp.radius[i], cj, sp.radius[j])
+        {
+            data.contacts.push(ContactForce {
+                contact: crate::collision::Contact {
+                    sphere: i,
+                    body: sp.body[j],
+                    geom: None,
+                    other_sphere: Some(j),
+                    pos,
+                    normal,
+                    depth,
+                },
+                force: [0.0; 3],
+                damping: [0.0; 2],
+            });
+        }
+    }
 
     for k in 0..data.contacts.len() {
         let c = data.contacts[k].contact;
@@ -306,6 +328,11 @@ pub fn contact_forces(model: &Model, data: &mut Data) {
         let sd = &mut data.sphere_damping[c.sphere];
         sd[0] += damping[0];
         sd[1] += damping[1];
+        if let Some(j) = c.other_sphere {
+            data.sphere_force[j] = sub(data.sphere_force[j], force);
+            data.sphere_damping[j][0] += damping[0];
+            data.sphere_damping[j][1] += damping[1];
+        }
 
         // A force F at point c is the spatial force [c × F; F]. Each DOF moving a body feels
         // its projection on that DOF's axis: + on the sphere's body, − on the other one.
@@ -337,15 +364,77 @@ pub fn forward(model: &Model, data: &mut Data) {
     contact_forces(model, data);
 
     for d in 0..model.nv() {
-        data.qacc[d] = data.qfrc_applied[d]
+        data.qfrc_total[d] = data.qfrc_applied[d]
             + data.qfrc_passive[d]
             + data.qfrc_actuator[d]
             + data.qfrc_contact[d]
             - data.qfrc_bias[d];
     }
+    data.qacc.copy_from_slice(&data.qfrc_total);
     implicit_mass_matrix(model, data);
     factor_mass_matrix(model, data);
     solve_mass_matrix(model, &data.qld, &mut data.qacc);
+    couple_contacts(model, data);
+}
+
+/// Correction passes for contacts between two moving bodies (see `couple_contacts`).
+pub const COUPLING_PASSES: usize = 3;
+
+/// Contact damping between two *moving* bodies damps their relative velocity, which couples
+/// the two bodies' DOFs: `C = (Ja − Jb)ᵀ D (Ja − Jb)`. `implicit_mass_matrix` keeps only
+/// `JaᵀDJa + JbᵀDJb` (the cross terms would break the tree-sparse factorization), which on its
+/// own treats each side as if the other stood still, so unequal bodies don't get equal and
+/// opposite impulses (two colliding balls of 1 and 3 kg gained 8% momentum).
+///
+/// Here the dropped cross terms go to the right-hand side and the system is solved again with
+/// the same factors (block Jacobi): `(M + dt C_kept) x' = f + dt (JaᵀDJb + JbᵀDJa) x`. This
+/// always converges to the exact coupled solution, because `M + dt Σ (Ja+Jb)ᵀD(Ja+Jb)` is
+/// positive definite; each pass costs one sparse solve. Contacts with the world need none.
+pub fn couple_contacts(model: &Model, data: &mut Data) {
+    let moving = |b: usize| model.body_last_dof(b).is_some();
+    let two_body = |c: &ContactForce| {
+        let k = &c.contact;
+        (c.damping[0] != 0.0 || c.damping[1] != 0.0)
+            && moving(model.spheres.body[k.sphere])
+            && moving(k.body)
+    };
+    if !data.contacts.iter().any(two_body) {
+        return;
+    }
+    let dt = model.timestep;
+    for _ in 0..COUPLING_PASSES {
+        let rhs = &mut data.qfrc_coupling;
+        rhs.copy_from_slice(&data.qfrc_total);
+        for cf in data.contacts.iter().filter(|c| two_body(c)) {
+            let (c, n) = (cf.contact.pos, cf.contact.normal);
+            let [ct, cn] = cf.damping;
+            let (a, b) = (model.spheres.body[cf.contact.sphere], cf.contact.body);
+            // Acceleration of the contact point on each body, from the current solution.
+            let point_acc = |body: usize| {
+                let mut p = [0.0; 3];
+                let mut d = model.body_last_dof(body);
+                while let Some(dd) = d {
+                    p = add(p, scale(point_jacobian(&data.cdof[dd], c), data.qacc[dd]));
+                    d = model.dof_parent[dd];
+                }
+                p
+            };
+            let damp = |v: Vec3| {
+                let vn = dot(v, n);
+                scale(add(scale(sub(v, scale(n, vn)), ct), scale(n, cn * vn)), dt)
+            };
+            // Each side is pushed by the damping of the *other* side's motion.
+            for (body, force) in [(a, damp(point_acc(b))), (b, damp(point_acc(a)))] {
+                let mut d = model.body_last_dof(body);
+                while let Some(dd) = d {
+                    rhs[dd] += dot(point_jacobian(&data.cdof[dd], c), force);
+                    d = model.dof_parent[dd];
+                }
+            }
+        }
+        data.qacc.copy_from_slice(&data.qfrc_coupling);
+        solve_mass_matrix(model, &data.qld, &mut data.qacc);
+    }
 }
 
 /// Advance the simulation by one `model.timestep` (semi-implicit Euler).

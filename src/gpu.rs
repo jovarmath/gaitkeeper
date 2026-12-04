@@ -416,7 +416,19 @@ fn hit_heightfield(center: vec3f, r: f32, header: u32) -> Hit {
     return Hit(center - n * gap, n, depth);
 }
 
+fn hit_sphere(ci: vec3f, ri: f32, cj: vec3f, rj: f32) -> Hit {
+    let d = ci - cj;
+    let dist = length(d);
+    let depth = ri + rj - dist;
+    if (depth <= 0.0) { return NOHIT; }
+    var n = vec3f(0.0, 0.0, 1.0);
+    if (dist > 1e-6) { n = d / dist; }
+    return Hit(cj + n * rj, n, depth);
+}
+
 fn ptvel(cv: Sp, c: vec3f) -> vec3f { return cv.v + cross(cv.w, c); }
+// (dt-scaled) contact damping D applied to a vector: ct across the normal, cn along it.
+fn dmul(v: vec3f, n: vec3f, ct: f32, cn: f32) -> vec3f { let vn = dot(v, n); return (v - n * vn) * ct + n * (cn * vn); }
 fn spforce(c: vec3f, f: vec3f) -> Sp { return Sp(cross(c, f), f); }
 
 // Add D = ct (I − n nᵀ) + cn n nᵀ seen through the point Jacobian at c: K += Φᵀ D Φ with
@@ -674,6 +686,9 @@ fn generate_wgsl(model: &Model) -> String {
         for jj in chain(model, i) {
             line!("var m{i}_{jj} = spdot(s{jj}, fm{i});");
         }
+        if model.dof_armature[i] != 0.0 {
+            line!("m{i}_{i} += {};", num(model.dof_armature[i]));
+        }
     }
 
     // -- Bias forces (RNEA with qacc = 0) --
@@ -752,6 +767,36 @@ fn generate_wgsl(model: &Model) -> String {
     let sp = &model.spheres;
     let gm = &model.geoms;
     let world = world_layout(model);
+    // Contacts between two moving bodies ("sites") also need `dynamics::couple_contacts`
+    // after the solve, so each one keeps its point, normal and damping in cc/cn/cct/ccn{k}.
+    let moving = |b: usize| model.body_last_dof(b).is_some();
+    let moving_geom = |a: usize, g: usize| {
+        let bb = gm.body[g];
+        matches!(gm.shape[g], crate::model::GeomShape::Box { .. })
+            && bb != crate::WORLD
+            && crate::collision::pair_allowed(model, a, bb)
+    };
+    let pairs = crate::collision::sphere_pairs(model);
+    let mut sites = Vec::new();
+    for s in 0..sp.body.len() {
+        let a = sp.body[s];
+        for g in (0..gm.body.len()).filter(|&g| moving_geom(a, g)) {
+            if moving(a) && moving(gm.body[g]) {
+                sites.push((a, gm.body[g]));
+            }
+        }
+    }
+    for &(i, jx) in &pairs {
+        if moving(sp.body[i]) && moving(sp.body[jx]) {
+            sites.push((sp.body[i], sp.body[jx]));
+        }
+    }
+    for k in 0..sites.len() {
+        line!(
+            "var cc{k} = vec3f(0.0); var cn{k} = vec3f(0.0, 0.0, 1.0); var cct{k} = 0.0; var ccn{k} = 0.0;"
+        );
+    }
+    let mut site = 0;
     for s in 0..sp.body.len() {
         let a = sp.body[s];
         let last_a = model.body_last_dof(a);
@@ -786,14 +831,11 @@ fn generate_wgsl(model: &Model) -> String {
             }
         }
         // Moving geoms (objects): both bodies feel the force.
-        for g in 0..gm.body.len() {
+        for g in (0..gm.body.len()).filter(|&g| moving_geom(a, g)) {
             let bb = gm.body[g];
             let crate::model::GeomShape::Box { half } = gm.shape[g] else {
-                continue;
+                unreachable!()
             };
-            if bb == crate::WORLD || !crate::collision::pair_allowed(model, a, bb) {
-                continue;
-            }
             let q = gm.quat[g];
             line!(
                 "  {{ let h = hit_box(c0, rad, p{bb} + qrot(r{bb}, {}), qmul(r{bb}, vec4f({}, {}, {}, {})), {});",
@@ -808,6 +850,10 @@ fn generate_wgsl(model: &Model) -> String {
             line!(
                 "      let t = touch(h, ptvel(cv{a}, h.c) - ptvel(cv{bb}, h.c), &fs, &kc); touched = true;"
             );
+            if moving(a) && moving(bb) {
+                line!("      cc{site} = h.c; cn{site} = h.n; cct{site} = t.ct; ccn{site} = t.cn;");
+                site += 1;
+            }
             if let Some(last_b) = model.body_last_dof(bb) {
                 // The touched body gets the opposite force, and the same damping.
                 line!(
@@ -840,7 +886,55 @@ fn generate_wgsl(model: &Model) -> String {
         line!("}}");
     }
 
+    // -- Sphere against sphere: + on the first sphere's body, − on the other's --
+    for &(i, jx) in &pairs {
+        let (a, b) = (sp.body[i], sp.body[jx]);
+        line!(
+            "{{ let h = hit_sphere(p{a} + qrot(r{a}, {}), {}, p{b} + qrot(r{b}, {}), {});",
+            v3(sp.pos[i]),
+            num(sp.radius[i]),
+            v3(sp.pos[jx]),
+            num(sp.radius[jx])
+        );
+        line!("  if (h.depth > 0.0) {{");
+        line!("    var fs = SPZERO; var kc = KZERO;");
+        line!("    let t = touch(h, ptvel(cv{a}, h.c) - ptvel(cv{b}, h.c), &fs, &kc);");
+        if moving(a) && moving(b) {
+            line!("    cc{site} = h.c; cn{site} = h.n; cct{site} = t.ct; ccn{site} = t.cn;");
+            site += 1;
+        }
+        if let Some(last) = model.body_last_dof(a) {
+            for d in chain(model, last) {
+                line!("    x{d} += spdot(s{d}, fs);");
+            }
+            for i in chain(model, last) {
+                for jj in chain(model, i) {
+                    line!("    m{i}_{jj} += kquad(kc, s{i}, s{jj});");
+                }
+            }
+        }
+        if let Some(last_b) = model.body_last_dof(b) {
+            line!("    let fb = spforce(h.c, -t.f); let kb = kadd(KZERO, h.c, h.n, t.ct, t.cn);");
+            for d in chain(model, last_b) {
+                line!("    x{d} += spdot(s{d}, fb);");
+            }
+            for i in chain(model, last_b) {
+                for jj in chain(model, i) {
+                    line!("    m{i}_{jj} += kquad(kb, s{i}, s{jj});");
+                }
+            }
+        }
+        line!("  }}");
+        line!("}}");
+    }
+
+    debug_assert_eq!(site, sites.len());
     // -- Sparse LᵀDL factor and solve: x = (M + dt·C)⁻¹ (tau + passive + contact - bias) --
+    if !sites.is_empty() {
+        for d in 0..nv {
+            line!("let rhs{d} = x{d};");
+        }
+    }
     for k in (0..nv).rev() {
         for i in chain(model, k).skip(1) {
             let mut s = format!("{{ let a = m{k}_{i} / m{k}_{k};");
@@ -850,18 +944,58 @@ fn generate_wgsl(model: &Model) -> String {
             line!("{s} m{k}_{i} = a; }}");
         }
     }
-    for i in (0..nv).rev() {
-        for jj in chain(model, i).skip(1) {
-            line!("x{jj} -= m{i}_{jj} * x{i};");
+    // Substitutions with the factor, solving for the variables named `{x}0, {x}1, ...`.
+    let substitute = |w: &mut String, x: &str| {
+        for i in (0..nv).rev() {
+            for jj in chain(model, i).skip(1) {
+                writeln!(w, "{x}{jj} -= m{i}_{jj} * {x}{i};").unwrap();
+            }
         }
-    }
-    for i in 0..nv {
-        line!("x{i} = x{i} / m{i}_{i};");
-    }
-    for i in 0..nv {
-        for jj in chain(model, i).skip(1) {
-            line!("x{i} -= m{i}_{jj} * x{jj};");
+        for i in 0..nv {
+            writeln!(w, "{x}{i} = {x}{i} / m{i}_{i};").unwrap();
         }
+        for i in 0..nv {
+            for jj in chain(model, i).skip(1) {
+                writeln!(w, "{x}{i} -= m{i}_{jj} * {x}{jj};").unwrap();
+            }
+        }
+    };
+    substitute(&mut w, "x");
+    // -- Coupling passes for contacts between two moving bodies (`couple_contacts`) --
+    let passes = if sites.is_empty() {
+        0
+    } else {
+        crate::dynamics::COUPLING_PASSES
+    };
+    for _ in 0..passes {
+        line!("{{");
+        for d in 0..nv {
+            line!("var y{d} = rhs{d};");
+        }
+        for (k, &(a, b)) in sites.iter().enumerate() {
+            let point_acc = |body: usize| {
+                let terms: Vec<String> = chain(model, model.body_last_dof(body).unwrap())
+                    .map(|d| format!("ptvel(s{d}, cc{k}) * x{d}"))
+                    .collect();
+                terms.join(" + ")
+            };
+            line!(
+                "{{ let ga = dmul({}, cn{k}, cct{k}, ccn{k}); let gb = dmul({}, cn{k}, cct{k}, ccn{k});",
+                point_acc(b),
+                point_acc(a)
+            );
+            for (body, g) in [(a, "ga"), (b, "gb")] {
+                for d in chain(model, model.body_last_dof(body).unwrap()) {
+                    line!("  y{d} += dot(ptvel(s{d}, cc{k}), {g});");
+                }
+            }
+            line!("}}");
+        }
+        substitute(&mut w, "y");
+        for d in 0..nv {
+            line!("x{d} = y{d};");
+        }
+        line!("}}");
     }
 
     // -- Integrate (semi-implicit Euler) --
@@ -1110,32 +1244,86 @@ mod tests {
         );
         let hinge = m.add_joint(arm, JointKind::Hinge, [1.0, 0.0, 0.0]);
         m.set_joint_range(hinge, 0.2, 0.5);
+        m.set_joint_armature(hinge, 0.05); // rotor inertia, as in MJCF models
+        // Narrow tubes of static walls keep stacked balls stacked whatever the kicks.
+        let tube = |m: &mut Model, x: f64, y: f64| {
+            let (inner, t, h) = (0.105, 0.025, 0.4);
+            for (dx, dy, half) in [
+                (inner + t, 0.0, [t, inner + 2.0 * t, h]),
+                (-inner - t, 0.0, [t, inner + 2.0 * t, h]),
+                (0.0, inner + t, [inner, t, h]),
+                (0.0, -inner - t, [inner, t, h]),
+            ] {
+                m.add_geom_box(WORLD, [x + dx, y + dy, h], id, half);
+            }
+        };
+        // A ball on a ball (sphere on a moving sphere).
+        tube(&mut m, 4.0, 0.0);
+        ball(&mut m, "bottom", [4.0, 0.0, 0.1]);
+        ball(&mut m, "on_ball", [4.0, 0.0, 0.31]);
+        // A ball on a fixed post's sphere.
+        tube(&mut m, -2.0, 3.0);
+        let post = m.add_body(
+            "post",
+            WORLD,
+            BodyDesc {
+                pos: [-2.0, 3.0, 0.3],
+                ..Default::default()
+            },
+        );
+        m.add_sphere(post, [0.0; 3], 0.1);
+        ball(&mut m, "on_post", [-2.0, 3.0, 0.51]);
         m
     }
 
     #[test]
     fn gpu_matches_cpu_terrain_objects_and_limits() {
         let model = contact_scene();
-        // Warm up 400 steps on the CPU (things settle into contact), then compare.
-        // Light balls on friction amplify f32 rounding quickly (~4e-5 per step), so compare
-        // 2 steps. A real bug shows up at once: a flipped heightfield normal gives 1.0, a
-        // missing damping term 0.08, after a single step.
-        let Some(mut cpu) = compare(model.clone(), 400, 2, 1e-4) else {
+        // Warm up 400 steps on the CPU (things settle into contact), then compare one step.
+        // f32 rounding gives ~5e-5 here (balls stacked on balls amplify it fast, hence one
+        // step). Real bugs are far bigger: with no sphere–sphere contact on the GPU the error
+        // is 5e-2, without the coupling passes 6e-3, a flipped heightfield normal 1.0, a
+        // missing damping term 0.08.
+        let Some(mut cpu) = compare(model.clone(), 400, 1, 3e-4) else {
             return;
         };
         // The comparison only means something if every kind of contact was active.
-        let mut d = cpu.envs[0].clone();
-        crate::forward(&model, &mut d);
+        // (Each env starts a little differently; any of them may show each kind.)
+        let all: Vec<crate::Data> = cpu
+            .envs
+            .iter()
+            .map(|e| {
+                let mut d = e.clone();
+                crate::forward(&model, &mut d);
+                d
+            })
+            .collect();
         let touches = |pred: &dyn Fn(&crate::collision::Contact) -> bool| {
-            d.contacts.iter().any(|c| pred(&c.contact))
+            all.iter()
+                .any(|d| d.contacts.iter().any(|c| pred(&c.contact)))
         };
+        let d = &all[0];
         let crate_b = model.body_id("crate").unwrap();
         assert!(touches(&|c| c.geom == Some(0)), "ball on the platform");
         assert!(touches(&|c| c.geom == Some(1)), "ball on the heightfield");
         assert!(touches(&|c| c.body == crate_b), "ball on the crate");
         assert!(
-            touches(&|c| model.spheres.body[c.sphere] == crate_b && c.geom.is_none()),
+            touches(&|c| model.spheres.body[c.sphere] == crate_b && c.body == crate::WORLD),
             "crate on the ground"
+        );
+        let (bottom, post) = (
+            model.body_id("bottom").unwrap(),
+            model.body_id("post").unwrap(),
+        );
+        assert!(
+            touches(&|c| c.other_sphere.is_some()
+                && (c.body == bottom || model.spheres.body[c.sphere] == bottom)),
+            "ball on a ball"
+        );
+        assert!(
+            touches(&|c| c.other_sphere.is_some()
+                && (c.body == post || model.spheres.body[c.sphere] == post)),
+            "ball on the post"
         );
         let q = d.qpos[model.joints.qpos_adr[model.joint_id("arm").unwrap()]];
         assert!(

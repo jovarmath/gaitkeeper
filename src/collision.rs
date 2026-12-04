@@ -1,6 +1,7 @@
 //! Collision detection: where a collision sphere touches the world.
 //!
-//! Every contact is a sphere against something: the ground plane, a box, or a heightfield.
+//! Every contact is a sphere against something: the ground plane, a box, a heightfield, or
+//! another sphere (see `sphere_pairs` for which spheres touch each other).
 //! A contact is a point on the other surface, the surface normal there (pointing out of it,
 //! towards the sphere), and how deep the sphere has sunk in.
 //!
@@ -17,8 +18,10 @@ pub struct Contact {
     pub sphere: usize,
     /// The body of the thing touched (`WORLD` for the ground and terrain).
     pub body: usize,
-    /// The geom touched, `None` for the ground plane.
+    /// The geom touched, `None` for the ground plane or another sphere.
     pub geom: Option<usize>,
+    /// The other sphere, for sphere–sphere contact (it is on `body`).
+    pub other_sphere: Option<usize>,
     /// Contact point, on the other surface (world frame).
     pub pos: Vec3,
     /// Unit surface normal at `pos`, pointing towards the sphere.
@@ -135,6 +138,66 @@ pub fn sphere_heightfield(
     (depth > 0.0).then(|| (sub(center, scale(n, gap)), n, depth))
 }
 
+/// Sphere (`ci`, `ri`) against sphere (`cj`, `rj`); the normal points from `cj` to `ci`.
+pub fn sphere_sphere(ci: Vec3, ri: f64, cj: Vec3, rj: f64) -> Option<Hit> {
+    let d = sub(ci, cj);
+    let dist = dot(d, d).sqrt();
+    let depth = ri + rj - dist;
+    if depth <= 0.0 {
+        return None;
+    }
+    let n = if dist > 1e-9 {
+        scale(d, 1.0 / dist)
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    Some((add(cj, scale(n, rj)), n, depth))
+}
+
+/// The body's ancestor attached to the world: which robot or object it belongs to.
+pub fn tree_root(model: &Model, mut body: usize) -> usize {
+    while let Some(p) = model.bodies.parent[body] {
+        if p == WORLD {
+            return body;
+        }
+        body = p;
+    }
+    body
+}
+
+/// Pairs of collision spheres `(i, j)`, `i < j`, that can touch each other:
+/// - on different bodies, at least one of which can move;
+/// - not on bodies with geoms (crates): those are touched through their box instead;
+/// - not in the same robot (tree of bodies), unless `model.self_collision` is on; even then
+///   never a parent and its child, which overlap at the joint (MuJoCo's rule too).
+pub fn sphere_pairs(model: &Model) -> Vec<(usize, usize)> {
+    let sp = &model.spheres;
+    let parent = &model.bodies.parent;
+    let ok: Vec<bool> = sp
+        .body
+        .iter()
+        .map(|b| !model.geoms.body.contains(b))
+        .collect();
+    let root: Vec<usize> = sp.body.iter().map(|&b| tree_root(model, b)).collect();
+    let moves = |b: usize| model.body_last_dof(b).is_some();
+    let mut pairs = Vec::new();
+    for i in (0..sp.body.len()).filter(|&i| ok[i]) {
+        for j in (i + 1..sp.body.len()).filter(|&j| ok[j]) {
+            let (a, b) = (sp.body[i], sp.body[j]);
+            if a == b || !(moves(a) || moves(b)) {
+                continue;
+            }
+            let same_robot = root[i] == root[j];
+            let adjacent = parent[a] == Some(b) || parent[b] == Some(a);
+            if same_robot && (!model.self_collision || adjacent) {
+                continue;
+            }
+            pairs.push((i, j));
+        }
+    }
+    pairs
+}
+
 /// Should sphere-carrying body `a` test against a geom on body `b`? Never its own geoms.
 /// When both are objects (both have geoms, like two crates), only one direction counts:
 /// otherwise each would touch the other twice (corners on box, both ways), doubling friction.
@@ -155,6 +218,7 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
                 sphere: s,
                 body: b,
                 geom,
+                other_sphere: None,
                 pos,
                 normal,
                 depth,
@@ -243,6 +307,60 @@ mod tests {
         .unwrap();
         assert_eq!(n, [1.0, 0.0, 0.0]);
         assert!((d - 0.15).abs() < 1e-12 && (p[0] - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn which_spheres_touch_each_other() {
+        use crate::{BodyDesc, JointKind};
+        let mut m = Model::new(1e-3);
+        let desc = || BodyDesc {
+            mass: 1.0,
+            inertia: [0.01; 3],
+            ..Default::default()
+        };
+        // A three-link arm, a sphere on each link...
+        let mut links = vec![];
+        let mut parent = WORLD;
+        for k in 0..3 {
+            let l = m.add_body(&format!("link{k}"), parent, desc());
+            m.add_joint(l, JointKind::Hinge, [1.0, 0.0, 0.0]);
+            links.push(m.add_sphere(l, [0.0; 3], 0.05));
+            parent = l;
+        }
+        // ...two balls, and a crate.
+        let b1 = crate::world::add_ball(&mut m, "b1", [1.0, 0.0, 0.0], 0.1, 1.0);
+        let b2 = crate::world::add_ball(&mut m, "b2", [2.0, 0.0, 0.0], 0.1, 1.0);
+        crate::world::add_crate(&mut m, "box", [3.0, 0.0, 0.0], [0.1; 3], 1.0);
+        let s = |b: usize| m.spheres.body.iter().position(|&x| x == b).unwrap();
+        let (s1, s2) = (s(b1), s(b2));
+        let pairs = sphere_pairs(&m);
+        assert!(pairs.contains(&(s1, s2)), "ball on ball");
+        assert!(
+            links.iter().all(|&l| pairs.contains(&(l, s1))),
+            "ball on the arm"
+        );
+        assert!(
+            !pairs.contains(&(links[0], links[2])),
+            "no self-collision by default"
+        );
+        assert!(
+            pairs.iter().all(|&(i, j)| m
+                .geoms
+                .body
+                .iter()
+                .all(|&g| g != m.spheres.body[i] && g != m.spheres.body[j])),
+            "the crate is touched through its box, not its corner spheres"
+        );
+        m.self_collision = true;
+        let pairs = sphere_pairs(&m);
+        assert!(pairs.contains(&(links[0], links[2])), "first and last link");
+        assert!(
+            !pairs.contains(&(links[0], links[1])),
+            "never parent and child"
+        );
+        let (_, n, d) = sphere_sphere([0.0, 0.0, 0.15], 0.1, [0.0; 3], 0.1).unwrap();
+        assert!(n == [0.0, 0.0, 1.0] && (d - 0.05).abs() < 1e-12);
+        assert!(sphere_sphere([0.0, 0.0, 0.21], 0.1, [0.0; 3], 0.1).is_none());
     }
 
     #[test]

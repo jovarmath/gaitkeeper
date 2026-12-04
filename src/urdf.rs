@@ -300,7 +300,7 @@ pub fn load_urdf(xml: &str, opts: &UrdfOptions) -> Result<Urdf, UrdfError> {
     Ok(Urdf { model, warnings })
 }
 
-fn subtree_mass(model: &Model, body: usize) -> f64 {
+pub(crate) fn subtree_mass(model: &Model, body: usize) -> f64 {
     (body..model.nbody())
         .filter(|&b| {
             let mut a = Some(b);

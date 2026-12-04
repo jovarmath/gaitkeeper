@@ -1,0 +1,57 @@
+<!-- A model exercising the MJCF features the loader supports, checked against MuJoCo
+     itself by tests/mujoco_match.rs (references made by scripts/mujoco_reference.py). -->
+<mujoco model="features">
+  <compiler angle="degree" eulerseq="zyx"/>
+  <option timestep="0.002" gravity="0.3 -0.2 -9.81"/>
+  <default>
+    <joint damping="0.3" armature="0.01"/>
+    <geom density="800"/>
+    <default class="limb">
+      <joint axis="0 1 0" range="-120 120"/>
+      <geom type="capsule" size="0.04" rgba="0.8 0.3 0.2 1"/>
+      <default class="heavy">
+        <geom density="2500"/>
+      </default>
+    </default>
+  </default>
+  <worldbody>
+    <!-- A floating torso (inertia from its geoms) with two different legs. -->
+    <body name="torso" pos="0.1 -0.2 1.2" euler="30 10 -20">
+      <freejoint name="root"/>
+      <geom type="box" size="0.25 0.12 0.06"/>
+      <geom type="sphere" size="0.08" pos="0.3 0 0.05"/>
+      <body name="thigh" childclass="limb" pos="0.2 0.15 0" axisangle="1 0 0 15">
+        <joint name="hip_y" pos="0 0 0.02"/>
+        <joint name="hip_x" axis="1 0 0" pos="0 0 0.02" damping="0.8"/>
+        <geom fromto="0 0 0 0.05 0 -0.3"/>
+        <body name="shin" pos="0.05 0 -0.3" childclass="heavy">
+          <joint name="knee" pos="0 0 -0.01" range="-150 0" armature="0.05"/>
+          <geom type="cylinder" fromto="0 0 0 0 0.02 -0.25" size="0.03"/>
+          <geom type="sphere" size="0.035" pos="0 0.02 -0.26" class="limb"/>
+        </body>
+      </body>
+      <body name="arm" pos="-0.2 -0.15 0.05" xyaxes="0 1 0 -1 0 0">
+        <joint name="shoulder" type="ball" damping="0.1"/>
+        <inertial pos="0.01 0.02 -0.1" mass="0.9" fullinertia="0.01 0.012 0.004 0.001 -0.0005 0.0008"/>
+        <body name="slider" pos="0 0 -0.2" zaxis="1 1 0">
+          <joint name="extend" type="slide" axis="0 0 1" range="-0.1 0.1" damping="2"/>
+          <inertial pos="0 0 0.05" quat="0.9 0.1 0.3 -0.2" mass="0.4" diaginertia="0.002 0.0015 0.001"/>
+        </body>
+      </body>
+    </body>
+    <!-- A fixed-base pendulum with a joint offset from its body. -->
+    <body name="mount" pos="2 0 1" euler="0 0 45">
+      <body name="pole" pos="0 0 0" childclass="limb">
+        <joint name="swing" pos="0 0 0.1" axis="1 0 0"/>
+        <geom fromto="0 0 0.1 0 0 -0.5" size="0.02"/>
+        <geom type="ellipsoid" size="0.06 0.04 0.05" pos="0 0 -0.5"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="hip_y" gear="30" ctrlrange="-1 1"/>
+    <motor joint="knee" gear="20" ctrlrange="-1 1"/>
+    <motor joint="extend" gear="5" ctrlrange="-1 1"/>
+    <motor joint="swing" gear="2" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

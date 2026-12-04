@@ -6,13 +6,20 @@
 //!   cargo run --release --example robot --features viz -- --urdf path/to/robot.urdf
 //!   cargo run --release --example robot --features viz -- --save robot.rrd --seconds 15
 //!
-//! Every movable joint gets a position servo. Go2 stands and does a slow squat and sway;
-//! any other robot holds its starting pose. Runs in real time until Ctrl+C (or records
-//! `--seconds` with `--save`).
+//!   # MuJoCo models (MJCF), e.g. from MuJoCo Menagerie:
+//!   ./scripts/fetch_menagerie.sh unitree_go2
+//!   cargo run --release --example robot --features viz -- --mjcf assets/menagerie/unitree_go2/scene.xml
+//!
+//! A URDF robot gets a position servo on every joint; an MJCF robot keeps the file's own
+//! actuators (torque motors get a PD loop here, like a real robot's low-level controller).
+//! It starts in the MJCF's "home" keyframe if there is one. Unitree robots stand and do a
+//! slow squat and sway; others hold their starting pose. Runs in real time until Ctrl+C (or
+//! records `--seconds` with `--save`).
 
+use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
 use gaitkeeper::urdf::{Actuation, UrdfOptions, load_urdf_file};
 use gaitkeeper::viz::Viewer;
-use gaitkeeper::{GroundContact, Model, forward, step, world};
+use gaitkeeper::{ActuatorKind, GroundContact, Model, forward, step, world};
 use std::time::{Duration, Instant};
 
 const GO2: &str = concat!(
@@ -28,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
+    let mjcf_path = get("--mjcf");
     let urdf_path = get("--urdf").unwrap_or(GO2.into());
     let save = get("--save");
     let seconds: f64 = get("--seconds")
@@ -35,55 +43,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(20.0);
 
     // ---- The robot ----
-    let robot = load_urdf_file(
-        &urdf_path,
-        &UrdfOptions {
-            timestep: 5e-4,
-            floating_base: true,
-            base_pos: [0.0, 0.0, 0.45],
-            actuation: Actuation::Position { kp: 60.0, kd: 2.0 },
-            ground: Some(GroundContact::default()),
-            ..Default::default()
-        },
-    )
-    .map_err(|e| {
-        if urdf_path == GO2 {
-            format!("{e}\n\nRun ./scripts/fetch_go2.sh first to download the Go2 robot.")
-        } else {
-            e.to_string()
-        }
-    })?;
-    for w in &robot.warnings {
-        eprintln!("urdf: {w}");
-    }
-    let mut model = robot.model;
+    let (mut model, path) = match &mjcf_path {
+        Some(p) => (load_mjcf_robot(p)?, p.clone()),
+        None => (load_urdf_robot(&urdf_path)?, urdf_path.clone()),
+    };
     let robot_bodies = model.nbody();
     println!(
-        "{}: {} bodies, {} joints with motors, {} contact spheres, {} meshes/shapes",
-        urdf_path.rsplit('/').next().unwrap_or(""),
+        "{}: {} bodies, {} actuators, {} contact spheres, {} meshes/shapes",
+        path.rsplit('/').next().unwrap_or(""),
         robot_bodies - 1,
         model.nu(),
         model.spheres.body.len(),
         model.visuals.body.len()
     );
-
-    // Standing pose, by joint name (Unitree naming); other robots keep qpos0.
-    for jnt in 0..model.njoints() {
-        let name = model.joints.name[jnt].clone();
-        let angle = if name.ends_with("thigh_joint") {
-            Some(0.8)
-        } else if name.ends_with("calf_joint") {
-            Some(-1.5)
-        } else if name.ends_with("hip_joint") {
-            Some(0.0)
-        } else {
-            None
-        };
-        if let Some(a) = angle {
-            let qa = model.joints.qpos_adr[jnt];
-            model.qpos0[qa] = a;
-        }
-    }
 
     // ---- The world ----
     world::stairs(&mut model, [1.2, -0.6], 0.0, 5, 0.06, 0.3, 1.2);
@@ -108,9 +80,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut data = gaitkeeper::Data::new(&model);
     let mut thrown = false;
-    let stand = data.ctrl.clone();
     let act = &model.actuators;
     let joint_name = |i: usize| model.joints.name[act.joint[i]].clone();
+    let qpos_of = |i: usize| model.joints.qpos_adr[act.joint[i]];
+    let dof_of = |i: usize| model.joints.dof_adr[act.joint[i]];
+    // Standing targets: the starting pose.
+    let stand: Vec<f64> = (0..model.nu()).map(|k| model.qpos0[qpos_of(k)]).collect();
 
     let (dt, log_every) = (
         model.timestep,
@@ -134,7 +109,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sway = ramp_in * 0.15 * (2.0 * std::f64::consts::PI * 0.25 * t).sin();
         for k in 0..model.nu() {
             let n = joint_name(k);
-            data.ctrl[k] = stand[k]
+            let target = stand[k]
                 + if n.ends_with("thigh_joint") {
                     squat
                 } else if n.ends_with("calf_joint") {
@@ -144,6 +119,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     0.0
                 };
+            data.ctrl[k] = match act.kind[k] {
+                ActuatorKind::Position => target,
+                // A torque motor: PD control towards the target, in torque units / gear.
+                ActuatorKind::Motor => {
+                    let (q, v) = (data.qpos[qpos_of(k)], data.qvel[dof_of(k)]);
+                    (60.0 * (target - q) - 2.0 * v) / act.gain[k]
+                }
+            };
         }
         // At 3 s, throw ball_b at the top crate of the stack.
         if !thrown && data.time >= 3.0 {
@@ -169,6 +152,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     report(&model, &data);
     Ok(())
+}
+
+fn load_urdf_robot(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
+    let robot = load_urdf_file(
+        path,
+        &UrdfOptions {
+            timestep: 5e-4,
+            floating_base: true,
+            base_pos: [0.0, 0.0, 0.45],
+            actuation: Actuation::Position { kp: 60.0, kd: 2.0 },
+            ground: Some(GroundContact::default()),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        if path == GO2 {
+            format!("{e}\n\nRun ./scripts/fetch_go2.sh first to download the Go2 robot.")
+        } else {
+            e.to_string()
+        }
+    })?;
+    for w in &robot.warnings {
+        eprintln!("urdf: {w}");
+    }
+    let mut model = robot.model;
+    // Standing pose, by joint name (Unitree naming); other robots keep qpos0.
+    for jnt in 0..model.njoints() {
+        let name = &model.joints.name[jnt];
+        let angle = if name.ends_with("thigh_joint") {
+            Some(0.8)
+        } else if name.ends_with("calf_joint") {
+            Some(-1.5)
+        } else if name.ends_with("hip_joint") {
+            Some(0.0)
+        } else {
+            None
+        };
+        if let Some(a) = angle {
+            let qa = model.joints.qpos_adr[jnt];
+            model.qpos0[qa] = a;
+        }
+    }
+    Ok(model)
+}
+
+fn load_mjcf_robot(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
+    let robot = load_mjcf_file(
+        path,
+        &MjcfOptions {
+            timestep: Some(5e-4),
+            ..Default::default()
+        },
+    )?;
+    for w in &robot.warnings {
+        eprintln!("mjcf: {w}");
+    }
+    let mut model = robot.model.clone();
+    if model.ground.is_none() {
+        model.ground = Some(GroundContact::default());
+    }
+    // Start in the "home" keyframe (Menagerie's standing pose), if there is one.
+    if let Some(q) = robot.keyframe("home").and_then(|k| k.qpos.as_ref())
+        && q.len() == model.nq()
+    {
+        model.qpos0.copy_from_slice(q);
+    }
+    Ok(model)
 }
 
 fn report(model: &Model, data: &gaitkeeper::Data) {

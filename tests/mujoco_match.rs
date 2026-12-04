@@ -1,0 +1,112 @@
+//! Same model, same state: do we compute what MuJoCo computes?
+//!
+//! `tests/fixtures/*.json` hold MuJoCo's own numbers (made by `scripts/mujoco_reference.py`)
+//! for the MJCF model next to them: mass matrices, bias forces, damping and actuator forces at
+//! random states, and a 200-step trajectory. Contact and joint limits are off on both sides:
+//! that is where this library deliberately differs (soft contact). Everything else should
+//! agree to rounding error.
+
+use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
+use gaitkeeper::{Data, Model, forward, step};
+use serde_json::Value;
+
+fn fixture(name: &str) -> (Model, Value) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
+    let mut model = mjcf.model;
+    // MuJoCo ran without limits and contact.
+    model.joints.range.fill(None);
+    model.ground = None;
+    let json = std::fs::read_to_string(format!("{dir}{name}.json")).unwrap();
+    (model, serde_json::from_str(&json).unwrap())
+}
+
+fn vec(v: &Value) -> Vec<f64> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect()
+}
+
+/// Largest error, relative to the size of the numbers compared.
+fn rel_err(ours: &[f64], theirs: &[f64]) -> f64 {
+    assert_eq!(ours.len(), theirs.len());
+    let size = theirs.iter().fold(1.0f64, |m, x| m.max(x.abs()));
+    ours.iter()
+        .zip(theirs)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max)
+        / size
+}
+
+fn set_state(data: &mut Data, s: &Value) {
+    data.qpos.copy_from_slice(&vec(&s["qpos"]));
+    data.qvel.copy_from_slice(&vec(&s["qvel"]));
+    data.ctrl.copy_from_slice(&vec(&s["ctrl"]));
+}
+
+fn check(name: &str) {
+    let (model, refs) = fixture(name);
+    assert_eq!(
+        (model.nq(), model.nv(), model.nu()),
+        (
+            refs["nq"].as_u64().unwrap() as usize,
+            refs["nv"].as_u64().unwrap() as usize,
+            refs["nu"].as_u64().unwrap() as usize
+        ),
+        "{name}: model sizes"
+    );
+    assert_eq!(model.timestep, refs["timestep"].as_f64().unwrap());
+    let mut data = Data::new(&model);
+    let mut worst = [0.0f64; 5];
+
+    for (k, s) in refs["samples"].as_array().unwrap().iter().enumerate() {
+        set_state(&mut data, s);
+        forward(&model, &mut data);
+        let checks = [
+            ("mass matrix", &data.qm, "mass_matrix"),
+            ("bias forces", &data.qfrc_bias, "bias"),
+            ("damping", &data.qfrc_passive, "passive"),
+            ("actuator forces", &data.qfrc_actuator, "actuator"),
+        ];
+        for (i, (what, ours, key)) in checks.into_iter().enumerate() {
+            let e = rel_err(ours, &vec(&s[key]));
+            worst[i] = worst[i].max(e);
+            assert!(e < 1e-12, "{name}, state {k}: {what} differ by {e:e}");
+        }
+    }
+
+    // Simulate from the first state, controls held, and compare along the way.
+    let t = &refs["trajectory"];
+    set_state(&mut data, t);
+    let mut done = 0;
+    for cp in t["checkpoints"].as_array().unwrap() {
+        let target = cp["step"].as_u64().unwrap() as usize;
+        while done < target {
+            step(&model, &mut data);
+            done += 1;
+        }
+        let eq = rel_err(&data.qpos, &vec(&cp["qpos"]));
+        let ev = rel_err(&data.qvel, &vec(&cp["qvel"]));
+        assert!(
+            eq < 1e-11 && ev < 1e-11,
+            "{name}, step {target}: qpos off by {eq:e}, qvel by {ev:e}"
+        );
+        worst[4] = worst[4].max(eq).max(ev);
+    }
+    eprintln!(
+        "{name}: worst relative error vs MuJoCo: mass matrix {:.0e}, bias {:.0e}, damping {:.0e}, actuators {:.0e}, 200-step trajectory {:.0e}",
+        worst[0], worst[1], worst[2], worst[3], worst[4]
+    );
+}
+
+#[test]
+fn features_model_matches_mujoco() {
+    check("features");
+}
+
+#[test]
+fn menagerie_go2_matches_mujoco() {
+    check("go2");
+}

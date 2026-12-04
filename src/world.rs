@@ -173,8 +173,8 @@ pub fn add_crate(model: &mut Model, name: &str, pos: [f64; 3], half: [f64; 3], m
     body
 }
 
-/// A free ball of `mass` kg and `radius` m at `pos`. (Balls roll on the world and push
-/// crates, but don't push other balls or robots: only spheres against boxes/terrain collide.)
+/// A free ball of `mass` kg and `radius` m at `pos`. It rolls on terrain, pushes crates,
+/// and bumps into other balls and robots.
 pub fn add_ball(model: &mut Model, name: &str, pos: [f64; 3], radius: f64, mass: f64) -> usize {
     let body = free_body(model, name, pos, mass, [0.4 * mass * radius * radius; 3]);
     model.add_sphere(body, [0.0; 3], radius);
@@ -273,6 +273,57 @@ mod tests {
             "top crate's 4 bottom corners rest on the low crate"
         );
         assert_eq!(between(low, top), 0, "and not also the other way round");
+    }
+
+    #[test]
+    fn balls_collide_and_keep_their_momentum() {
+        // Head-on, no gravity, no ground: a 1 kg ball at 2 m/s hits a 3 kg ball at rest.
+        let mut model = Model::new(5e-4);
+        model.gravity = [0.0; 3];
+        add_ball(&mut model, "a", [0.0, 0.0, 0.0], 0.1, 1.0);
+        add_ball(&mut model, "b", [0.5, 0.0, 0.0], 0.1, 3.0);
+        let mut d = Data::new(&model);
+        d.qvel[0] = 2.0;
+        let mut touched = false;
+        for _ in 0..2000 {
+            step(&model, &mut d);
+            touched |= !d.contacts.is_empty();
+        }
+        let (va, vb) = (d.qvel[0], d.qvel[6]);
+        assert!(touched, "they never met");
+        assert!(
+            (va + 3.0 * vb - 2.0).abs() < 1e-9,
+            "momentum: {va} + 3 × {vb}"
+        );
+        // Separating, and slower than an elastic bounce (the contact damps some energy).
+        assert!(
+            vb > va && vb > 0.5 && vb < 1.0 + 1e-9,
+            "after: a {va}, b {vb}"
+        );
+        assert!(d.qpos[7] - d.qpos[0] > 0.2, "not overlapping at the end");
+    }
+
+    #[test]
+    fn a_ball_rests_on_another_ball() {
+        let mut model = Model::new(5e-4);
+        model.ground = Some(GroundContact::default());
+        add_ball(&mut model, "low", [0.0, 0.0, 0.1], 0.1, 1.0);
+        add_ball(&mut model, "top", [0.0, 0.0, 0.32], 0.1, 0.5);
+        let mut d = Data::new(&model);
+        for _ in 0..4000 {
+            step(&model, &mut d);
+        }
+        // Sunk in by weight / stiffness: 1.5 g / 2e4 at the floor, 0.5 g / 2e4 between.
+        let k = GroundContact::default().stiffness;
+        let low = 0.1 - 1.5 * 9.81 / k;
+        let top = low + 0.2 - 0.5 * 9.81 / k;
+        assert!(
+            (d.qpos[2] - low).abs() < 1e-5 && (d.qpos[9] - top).abs() < 1e-5,
+            "{} {}",
+            d.qpos[2],
+            d.qpos[9]
+        );
+        assert!(d.qvel.iter().all(|v| v.abs() < 1e-6));
     }
 
     #[test]

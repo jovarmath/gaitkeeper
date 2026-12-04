@@ -1,0 +1,1176 @@
+//! Load a model from MJCF, MuJoCo's own XML format, e.g. the robots in MuJoCo Menagerie.
+//!
+//! ```no_run
+//! use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
+//! let robot = load_mjcf_file("unitree_go2/scene.xml", &MjcfOptions::default()).unwrap();
+//! for w in &robot.warnings { eprintln!("mjcf: {w}"); }
+//! let mut data = gaitkeeper::Data::new(&robot.model);
+//! if let Some(home) = robot.keyframe("home") { home.apply(&mut data); }
+//! ```
+//!
+//! What is read, and how it maps:
+//! - `<include>`, `<compiler angle meshdir eulerseq autolimits>`, `<option timestep gravity>`.
+//! - `<default>` classes (nested, with `class` and `childclass`), for every element below.
+//! - `<body pos quat|euler|axisangle|xyaxes|zaxis>` → a body; `<inertial>` (diagonal or full
+//!   inertia) or, without one, mass and inertia computed from the body's geoms like MuJoCo.
+//! - `<joint>` hinge/slide/ball/free and `<freejoint>`: `axis`, `range` (→ soft limits),
+//!   `damping`, `armature`. A joint `pos` moves the body frame onto the joint, which is
+//!   exact as long as all joints of a body share one `pos`.
+//! - `<geom>` sphere/capsule/cylinder/box (`size` or `fromto`): if it collides
+//!   (`contype`/`conaffinity`) → contact spheres (see `Model::add_box_points`); if it is in a
+//!   visible group (0–2) → a visual, with meshes from `<asset><mesh>` and colours from
+//!   `<material>` or `rgba`. A world `plane` → the ground; world boxes → terrain.
+//! - `<actuator>`: `motor` (gear, ctrlrange/forcerange) → `Model::add_motor`, `position`
+//!   (kp, kv) → `Model::add_position_actuator`.
+//! - `<keyframe><key>` → `Mjcf::keyframes`.
+//!
+//! The physics behind it is the same as MuJoCo's for everything except contact: the
+//! `tests/mujoco_match.rs` test checks mass matrices, bias forces and trajectories against
+//! MuJoCo itself. Contact here is soft (penalty) contact with this library's own stiffness
+//! (`MjcfOptions::contact`), so `solref`/`solimp`/`condim` are ignored, as are
+//! `frictionloss`, tendons, equality constraints, sensors and sites. Each one that would
+//! change the physics is listed in `Mjcf::warnings`.
+
+use crate::math::{
+    Quat, Vec3, add, cross, dot, quat_from_axis_angle, quat_from_matrix, quat_mul, quat_normalize,
+    quat_rotate, scale, sub, sym_eigen,
+};
+use crate::model::{GroundContact, VisualShape};
+use crate::{BodyDesc, Data, JointKind, Model, WORLD};
+use roxmltree::Node;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct MjcfOptions {
+    /// Use this timestep instead of the file's `<option timestep>` (MuJoCo's default is
+    /// 0.002 s; this library's soft contact usually wants 0.0005–0.001 s for small robots).
+    pub timestep: Option<f64>,
+    /// Stiffness, damping and slip speed for contact. The friction comes from the file's
+    /// ground plane if it has one.
+    pub contact: GroundContact,
+    /// Turn box, capsule and cylinder collision geoms into contact spheres. `false`: only
+    /// `sphere` geoms collide (fewer contacts, faster).
+    pub collision_shapes: bool,
+}
+
+impl Default for MjcfOptions {
+    fn default() -> Self {
+        Self {
+            timestep: None,
+            contact: GroundContact::default(),
+            collision_shapes: true,
+        }
+    }
+}
+
+/// A named state from `<keyframe>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keyframe {
+    pub name: String,
+    pub qpos: Option<Vec<f64>>,
+    pub qvel: Option<Vec<f64>>,
+    pub ctrl: Option<Vec<f64>>,
+}
+
+impl Keyframe {
+    /// Put `data` in this state (what the keyframe doesn't give is left as it is).
+    pub fn apply(&self, data: &mut Data) {
+        for (src, dst) in [
+            (&self.qpos, &mut data.qpos),
+            (&self.qvel, &mut data.qvel),
+            (&self.ctrl, &mut data.ctrl),
+        ] {
+            if let Some(v) = src {
+                let n = v.len().min(dst.len());
+                dst[..n].copy_from_slice(&v[..n]);
+            }
+        }
+    }
+}
+
+/// A loaded model, its keyframes, and anything in the file that was not used.
+#[derive(Debug, Clone)]
+pub struct Mjcf {
+    pub model: Model,
+    pub keyframes: Vec<Keyframe>,
+    pub warnings: Vec<String>,
+}
+
+impl Mjcf {
+    /// The keyframe called `name` (Menagerie robots usually have a standing `"home"`).
+    pub fn keyframe(&self, name: &str) -> Option<&Keyframe> {
+        self.keyframes.iter().find(|k| k.name == name)
+    }
+}
+
+#[derive(Debug)]
+pub struct MjcfError(pub String);
+
+impl std::fmt::Display for MjcfError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MJCF error: {}", self.0)
+    }
+}
+
+impl std::error::Error for MjcfError {}
+
+type Result<T> = std::result::Result<T, MjcfError>;
+
+fn err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(MjcfError(msg.into()))
+}
+
+/// Load an MJCF file. Includes and meshes are found relative to its folder.
+pub fn load_mjcf_file(path: impl AsRef<Path>, opts: &MjcfOptions) -> Result<Mjcf> {
+    let path = path.as_ref();
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| MjcfError(format!("cannot read {}: {e}", path.display())))?;
+    load_mjcf(&text, path.parent(), opts)
+}
+
+/// Load MJCF from a string; `dir` is where includes and meshes are looked up.
+pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mjcf> {
+    let xml = expand_includes(xml, dir, 0)?;
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| MjcfError(e.to_string()))?;
+    let root = doc.root_element();
+    if !root.has_tag_name("mujoco") {
+        return err("the top element must be <mujoco>");
+    }
+    let sections = |tag: &'static str| root.children().filter(move |n| n.has_tag_name(tag));
+
+    // ---- Compiler settings ----
+    let mut b = Builder {
+        angle: std::f64::consts::PI / 180.0, // MJCF angles are in degrees by default
+        eulerseq: *b"xyz",
+        autolimits: true,
+        meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
+        classes: HashMap::new(),
+        meshes: HashMap::new(),
+        materials: HashMap::new(),
+        opts,
+        warnings: BTreeSet::new(),
+    };
+    for c in sections("compiler") {
+        if let Some(a) = c.attribute("angle") {
+            b.angle = match a {
+                "radian" => 1.0,
+                "degree" => std::f64::consts::PI / 180.0,
+                other => return err(format!("compiler angle '{other}'")),
+            };
+        }
+        if let Some(s) = c.attribute("eulerseq") {
+            let s = s.as_bytes();
+            if s.len() != 3 || !s.iter().all(|c| b"xyzXYZ".contains(c)) {
+                return err("compiler eulerseq must be 3 of x, y, z, X, Y, Z");
+            }
+            b.eulerseq = [s[0], s[1], s[2]];
+        }
+        if let Some(a) = c.attribute("autolimits") {
+            b.autolimits = a == "true";
+        }
+        if let Some(d) = c.attribute("meshdir").or(c.attribute("assetdir")) {
+            b.meshdir = dir.map(|p| p.join(d)).unwrap_or_else(|| d.into());
+        }
+    }
+
+    // ---- Options ----
+    let mut timestep = 0.002;
+    let mut gravity = [0.0, 0.0, -9.81];
+    for o in sections("option") {
+        if let Some(t) = o.attribute("timestep") {
+            timestep = parse_num(t)?;
+        }
+        if let Some(g) = o.attribute("gravity") {
+            gravity = vec3(g)?;
+        }
+    }
+    let mut model = Model::new(opts.timestep.unwrap_or(timestep));
+    model.gravity = gravity;
+
+    // ---- Defaults, materials, meshes ----
+    for d in sections("default") {
+        b.collect_defaults(d, None);
+    }
+    for a in sections("asset") {
+        for m in a.children().filter(|n| n.has_tag_name("material")) {
+            if let (Some(name), Some(rgba)) = (m.attribute("name"), m.attribute("rgba")) {
+                b.materials.insert(name.into(), rgba4(rgba)?);
+            }
+        }
+        for m in a.children().filter(|n| n.has_tag_name("mesh")) {
+            let Some(file) = m.attribute("file") else {
+                continue;
+            };
+            let name = m.attribute("name").map(str::to_string).unwrap_or_else(|| {
+                Path::new(file)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let s = match b.get(m, "main", "scale") {
+                Some(v) => vec3(v)?,
+                None => [1.0; 3],
+            };
+            b.meshes.insert(name, (b.meshdir.join(file), s));
+        }
+    }
+
+    // ---- Bodies ----
+    for wb in sections("worldbody") {
+        for node in wb.children().filter(|n| n.is_element()) {
+            match node.tag_name().name() {
+                "body" => b.body(&mut model, node, WORLD, [0.0; 3], "main", false)?,
+                "geom" => b.world_geom(&mut model, node)?,
+                "frame" | "replicate" => {
+                    b.warn(format!("<{}> is not supported", node.tag_name().name()))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- Actuators ----
+    for sec in sections("actuator") {
+        for a in sec.children().filter(|n| n.is_element()) {
+            b.actuator(&mut model, a)?;
+        }
+    }
+
+    // ---- What is ignored but would change the physics ----
+    for tag in ["tendon", "equality"] {
+        if sections(tag).any(|s| s.children().any(|n| n.is_element())) {
+            b.warn(format!("<{tag}> is ignored"));
+        }
+    }
+
+    // ---- Keyframes ----
+    let mut keyframes = Vec::new();
+    for sec in sections("keyframe") {
+        for (k, key) in sec.children().filter(|n| n.has_tag_name("key")).enumerate() {
+            let list = |a: &str| key.attribute(a).map(nums).transpose();
+            let kf = Keyframe {
+                name: key
+                    .attribute("name")
+                    .map(str::to_string)
+                    .unwrap_or(format!("key{k}")),
+                qpos: list("qpos")?,
+                qvel: list("qvel")?,
+                ctrl: list("ctrl")?,
+            };
+            for (what, v, n) in [
+                ("qpos", &kf.qpos, model.nq()),
+                ("qvel", &kf.qvel, model.nv()),
+                ("ctrl", &kf.ctrl, model.nu()),
+            ] {
+                if v.as_ref().is_some_and(|v| v.len() != n) {
+                    b.warn(format!(
+                        "keyframe '{}': {what} has the wrong length",
+                        kf.name
+                    ));
+                }
+            }
+            keyframes.push(kf);
+        }
+    }
+
+    // Every moving body needs some mass below it, or the dynamics are undefined.
+    for jnt in 0..model.njoints() {
+        if crate::urdf::subtree_mass(&model, model.joints.body[jnt]) <= 0.0 {
+            return err(format!(
+                "joint '{}' moves only massless bodies",
+                model.joints.name[jnt]
+            ));
+        }
+    }
+    Ok(Mjcf {
+        model,
+        keyframes,
+        warnings: b.warnings.into_iter().collect(),
+    })
+}
+
+/// Replace every `<include file="..."/>` with the contents of that file's `<mujoco>`.
+fn expand_includes(xml: &str, dir: Option<&Path>, depth: usize) -> Result<String> {
+    if depth > 10 {
+        return err("<include> nested too deeply (a loop?)");
+    }
+    let doc = roxmltree::Document::parse(xml).map_err(|e| MjcfError(e.to_string()))?;
+    let mut out = String::new();
+    let mut at = 0;
+    for inc in doc.descendants().filter(|n| n.has_tag_name("include")) {
+        let file = inc
+            .attribute("file")
+            .ok_or_else(|| MjcfError("<include> without file".into()))?;
+        let path = dir.map(|d| d.join(file)).unwrap_or_else(|| file.into());
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| MjcfError(format!("cannot read include {}: {e}", path.display())))?;
+        let text = expand_includes(&text, path.parent(), depth + 1)?;
+        let sub = roxmltree::Document::parse(&text).map_err(|e| MjcfError(e.to_string()))?;
+        let r = sub.root_element();
+        let inner = match (r.first_child(), r.last_child()) {
+            (Some(a), Some(z)) if r.has_tag_name("mujoco") => &text[a.range().start..z.range().end],
+            _ => "",
+        };
+        out.push_str(&xml[at..inc.range().start]);
+        out.push_str(inner);
+        at = inc.range().end;
+    }
+    out.push_str(&xml[at..]);
+    Ok(out)
+}
+
+/// A `<default class>`: its parent class and the `<default>` node holding its elements.
+struct Class<'a> {
+    parent: Option<String>,
+    node: Node<'a, 'a>,
+}
+
+struct Builder<'a, 'o> {
+    /// Radians per angle unit.
+    angle: f64,
+    eulerseq: [u8; 3],
+    autolimits: bool,
+    meshdir: PathBuf,
+    classes: HashMap<String, Class<'a>>,
+    meshes: HashMap<String, (PathBuf, Vec3)>,
+    materials: HashMap<String, [f32; 4]>,
+    opts: &'o MjcfOptions,
+    /// Sorted and without repeats (one line per kind of problem).
+    warnings: BTreeSet<String>,
+}
+
+/// One geom's contribution to its body's mass: mass, centre, orientation, principal moments.
+type GeomMass = (f64, Vec3, Quat, Vec3);
+
+impl<'a> Builder<'a, '_> {
+    fn warn(&mut self, msg: String) {
+        self.warnings.insert(msg);
+    }
+
+    fn collect_defaults(&mut self, node: Node<'a, 'a>, parent: Option<&str>) {
+        let name = node.attribute("class").unwrap_or("main").to_string();
+        for c in node.children().filter(|n| n.has_tag_name("default")) {
+            self.collect_defaults(c, Some(&name));
+        }
+        self.classes.insert(
+            name,
+            Class {
+                parent: parent.map(str::to_string),
+                node,
+            },
+        );
+    }
+
+    /// Attribute `key` of `el`: its own, else from its class (`class` attribute, else the
+    /// active `class`), else from that class's parents, up to `main`.
+    fn get(&self, el: Node<'a, 'a>, class: &str, key: &str) -> Option<&'a str> {
+        if let Some(v) = el.attribute(key) {
+            return Some(v);
+        }
+        let tag = el.tag_name().name();
+        let mut c = Some(el.attribute("class").unwrap_or(class).to_string());
+        while let Some(name) = c {
+            let cl = self.classes.get(&name)?;
+            for d in cl.node.children().filter(|n| n.is_element()) {
+                // Actuator shortcuts (motor, position) also take `general` defaults.
+                let tag_ok = d.has_tag_name(tag) || (d.has_tag_name("general") && is_actuator(tag));
+                if tag_ok && let Some(v) = d.attribute(key) {
+                    return Some(v);
+                }
+            }
+            c = cl.parent.clone();
+        }
+        None
+    }
+
+    fn num(&self, el: Node<'a, 'a>, class: &str, key: &str, default: f64) -> Result<f64> {
+        self.get(el, class, key).map_or(Ok(default), parse_num)
+    }
+
+    /// Frame orientation from whichever of quat / axisangle / euler / xyaxes / zaxis is given.
+    fn orientation(&self, el: Node<'a, 'a>, class: &str) -> Result<Quat> {
+        let g = |k| self.get(el, class, k);
+        if let Some(q) = g("quat") {
+            let v = nums(q)?;
+            if v.len() != 4 {
+                return err(format!("quat '{q}' needs 4 numbers"));
+            }
+            return Ok(quat_normalize([v[0], v[1], v[2], v[3]]));
+        }
+        if let Some(aa) = g("axisangle") {
+            let v = nums(aa)?;
+            if v.len() != 4 {
+                return err(format!("axisangle '{aa}' needs 4 numbers"));
+            }
+            return Ok(quat_from_axis_angle([v[0], v[1], v[2]], v[3] * self.angle));
+        }
+        if let Some(e) = g("euler") {
+            let v = vec3(e)?;
+            let mut q = [1.0, 0.0, 0.0, 0.0];
+            for (k, &c) in self.eulerseq.iter().enumerate() {
+                let axis = match c.to_ascii_lowercase() {
+                    b'x' => [1.0, 0.0, 0.0],
+                    b'y' => [0.0, 1.0, 0.0],
+                    _ => [0.0, 0.0, 1.0],
+                };
+                let r = quat_from_axis_angle(axis, v[k] * self.angle);
+                // Lowercase: about the rotating frame's axes; uppercase: about fixed axes.
+                q = if c.is_ascii_lowercase() {
+                    quat_mul(q, r)
+                } else {
+                    quat_mul(r, q)
+                };
+            }
+            return Ok(q);
+        }
+        if let Some(xy) = g("xyaxes") {
+            let v = nums(xy)?;
+            if v.len() != 6 {
+                return err(format!("xyaxes '{xy}' needs 6 numbers"));
+            }
+            let x = unit([v[0], v[1], v[2]])?;
+            let y = unit(sub(
+                [v[3], v[4], v[5]],
+                scale(x, dot(x, [v[3], v[4], v[5]])),
+            ))?;
+            let z = cross(x, y);
+            return Ok(quat_from_matrix([0, 1, 2].map(|i| [x[i], y[i], z[i]])));
+        }
+        if let Some(z) = g("zaxis") {
+            return Ok(quat_z_to(unit(vec3(z)?)?));
+        }
+        Ok([1.0, 0.0, 0.0, 0.0])
+    }
+
+    fn body(
+        &mut self,
+        model: &mut Model,
+        node: Node<'a, 'a>,
+        parent: usize,
+        parent_shift: Vec3,
+        class: &str,
+        parent_moves: bool,
+    ) -> Result<()> {
+        let class = node.attribute("childclass").unwrap_or(class).to_string();
+        let class = class.as_str();
+        let name = node
+            .attribute("name")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("body{}", model.nbody()));
+        if node.attribute("mocap") == Some("true") {
+            self.warn(format!("body '{name}': mocap bodies are treated as fixed"));
+        }
+        let pos = sub(self.vec(node, class, "pos", [0.0; 3])?, parent_shift);
+        let quat = self.orientation(node, class)?;
+
+        // Joints. Ours turn about the body origin, so a joint `pos` moves the body frame to
+        // the joint; everything in the body is then given relative to the new origin.
+        let joints: Vec<Node> = node
+            .children()
+            .filter(|n| n.has_tag_name("joint") || n.has_tag_name("freejoint"))
+            .collect();
+        let kinds = joints
+            .iter()
+            .map(|&j| self.joint_kind(j, class))
+            .collect::<Result<Vec<_>>>()?;
+        let mut shift = None;
+        for (&j, &kind) in joints.iter().zip(&kinds) {
+            if kind == JointKind::Free {
+                continue;
+            }
+            let p = self.vec(j, class, "pos", [0.0; 3])?;
+            match shift {
+                None => shift = Some(p),
+                Some(s) if s != p => self.warn(format!(
+                    "body '{name}': joints at different positions; all turn about the first one's"
+                )),
+                _ => {}
+            }
+        }
+        let shift = shift.unwrap_or([0.0; 3]);
+        // A free body with nothing attached (a box, a ball) is an object others can touch.
+        let is_free = kinds.contains(&JointKind::Free);
+        let is_object = is_free && !node.children().any(|n| n.has_tag_name("body"));
+        let moves = parent_moves || !kinds.is_empty();
+
+        let mut desc = BodyDesc {
+            pos: add(pos, quat_rotate(quat, shift)),
+            quat,
+            ..Default::default()
+        };
+        if let Some(inertial) = node.children().find(|n| n.has_tag_name("inertial")) {
+            desc.mass = self.num(inertial, class, "mass", 0.0)?;
+            desc.ipos = sub(self.vec(inertial, class, "pos", [0.0; 3])?, shift);
+            let frame = self.orientation(inertial, class)?;
+            if let Some(d) = self.get(inertial, class, "diaginertia") {
+                desc.inertia = vec3(d)?;
+                desc.iquat = frame;
+            } else if let Some(f) = self.get(inertial, class, "fullinertia") {
+                let v = nums(f)?;
+                if v.len() != 6 {
+                    return err(format!("body '{name}': fullinertia needs 6 numbers"));
+                }
+                let (xx, yy, zz, xy, xz, yz) = (v[0], v[1], v[2], v[3], v[4], v[5]);
+                let (moments, axes) = sym_eigen([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]);
+                desc.inertia = moments.map(|m| m.max(0.0));
+                desc.iquat = quat_mul(frame, quat_from_matrix(axes));
+            }
+        } else {
+            // Like MuJoCo: mass and inertia from the geoms (density 1000 by default).
+            let mut parts = Vec::new();
+            for g in node.children().filter(|n| n.has_tag_name("geom")) {
+                if let Some(p) = self.geom_mass(g, class, shift, &name)? {
+                    parts.push(p);
+                }
+            }
+            combine_inertia(&parts, &mut desc);
+        }
+        if desc.mass < 0.0 || desc.inertia.iter().any(|&i| i < 0.0) {
+            return err(format!("body '{name}': negative mass or inertia"));
+        }
+        let body = model.add_body(&name, parent, desc);
+
+        for (&j, &kind) in joints.iter().zip(&kinds) {
+            self.joint(model, body, j, kind, class, &name)?;
+        }
+        if is_free {
+            if parent != WORLD || joints.len() > 1 {
+                return err(format!(
+                    "body '{name}': a free joint must be the only joint of a top-level body"
+                ));
+            }
+            // A free body's pose lives in qpos, not in its fixed offset.
+            let qa = model.joints.qpos_adr[model.njoints() - 1];
+            model.qpos0[qa..qa + 3].copy_from_slice(&model.bodies.pos[body]);
+            model.qpos0[qa + 3..qa + 7].copy_from_slice(&quat);
+            model.bodies.pos[body] = [0.0; 3];
+            model.bodies.quat[body] = [1.0, 0.0, 0.0, 0.0];
+        }
+
+        for g in node.children().filter(|n| n.has_tag_name("geom")) {
+            self.geom(model, body, g, class, shift, moves, is_object, &name)?;
+        }
+        for c in node.children().filter(|n| n.is_element()) {
+            match c.tag_name().name() {
+                "body" => self.body(model, c, body, shift, class, moves)?,
+                "frame" | "replicate" | "attach" => {
+                    self.warn(format!("<{}> is not supported", c.tag_name().name()))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn joint_kind(&self, j: Node<'a, 'a>, class: &str) -> Result<JointKind> {
+        if j.has_tag_name("freejoint") {
+            return Ok(JointKind::Free);
+        }
+        Ok(match self.get(j, class, "type").unwrap_or("hinge") {
+            "hinge" => JointKind::Hinge,
+            "slide" => JointKind::Slide,
+            "ball" => JointKind::Ball,
+            "free" => JointKind::Free,
+            other => return err(format!("joint type '{other}'")),
+        })
+    }
+
+    fn joint(
+        &mut self,
+        model: &mut Model,
+        body: usize,
+        j: Node<'a, 'a>,
+        kind: JointKind,
+        class: &str,
+        body_name: &str,
+    ) -> Result<()> {
+        let axis = unit(self.vec(j, class, "axis", [0.0, 0.0, 1.0])?)?;
+        let jnt = model.add_joint(body, kind, axis);
+        let name = j.attribute("name").unwrap_or(body_name);
+        model.set_joint_name(jnt, name);
+        if kind == JointKind::Free {
+            return Ok(());
+        }
+        model.set_joint_damping(jnt, self.num(j, class, "damping", 0.0)?);
+        model.set_joint_armature(jnt, self.num(j, class, "armature", 0.0)?);
+        for (key, what) in [
+            ("stiffness", "joint springs (stiffness)"),
+            ("frictionloss", "frictionloss"),
+            ("ref", "joint ref"),
+        ] {
+            if self.num(j, class, key, 0.0)? != 0.0 {
+                self.warn(format!("{what} is ignored"));
+            }
+        }
+        if let Some(r) = self.get(j, class, "range") {
+            let limited = match self.get(j, class, "limited") {
+                Some("true") => true,
+                Some("false") => false,
+                _ => self.autolimits,
+            };
+            let [lo, hi] = <[f64; 2]>::try_from(nums(r)?)
+                .map_err(|_| MjcfError(format!("joint '{name}': range needs 2 numbers")))?;
+            match kind {
+                _ if !limited || lo >= hi => {}
+                JointKind::Ball => self.warn("ball joint limits are ignored".into()),
+                JointKind::Hinge => model.set_joint_range(jnt, lo * self.angle, hi * self.angle),
+                _ => model.set_joint_range(jnt, lo, hi),
+            }
+        }
+        Ok(())
+    }
+
+    /// Size, centre and orientation of a geom; `fromto` sets all three for capsules,
+    /// cylinders, boxes and ellipsoids (the shape then runs along its local z).
+    fn geom_frame(
+        &self,
+        g: Node<'a, 'a>,
+        class: &str,
+        shift: Vec3,
+    ) -> Result<(Vec<f64>, Vec3, Quat)> {
+        let mut size = match self.get(g, class, "size") {
+            Some(s) => nums(s)?,
+            None => vec![],
+        };
+        if let Some(ft) = self.get(g, class, "fromto") {
+            let v = nums(ft)?;
+            if v.len() != 6 {
+                return err("geom fromto needs 6 numbers");
+            }
+            let (a, b) = ([v[0], v[1], v[2]], [v[3], v[4], v[5]]);
+            let d = sub(b, a);
+            let half = 0.5 * dot(d, d).sqrt();
+            size.resize(3, 0.0);
+            let ty = self.get(g, class, "type").unwrap_or("sphere");
+            if ty == "box" || ty == "ellipsoid" {
+                size[2] = half;
+            } else {
+                size[1] = half;
+            }
+            let quat = if half > 0.0 {
+                quat_z_to(scale(d, 0.5 / half))
+            } else {
+                [1.0, 0.0, 0.0, 0.0]
+            };
+            return Ok((size, sub(scale(add(a, b), 0.5), shift), quat));
+        }
+        Ok((
+            size,
+            sub(self.vec(g, class, "pos", [0.0; 3])?, shift),
+            self.orientation(g, class)?,
+        ))
+    }
+
+    /// Mass properties of a geom, the way MuJoCo computes them (`None` for massless ones).
+    fn geom_mass(
+        &mut self,
+        g: Node<'a, 'a>,
+        class: &str,
+        shift: Vec3,
+        body: &str,
+    ) -> Result<Option<GeomMass>> {
+        let group = self.num(g, class, "group", 0.0)?;
+        if !(0.0..=5.0).contains(&group) {
+            return Ok(None);
+        }
+        let (size, pos, quat) = self.geom_frame(g, class, shift)?;
+        let s = |k: usize| size.get(k).copied().unwrap_or(0.0);
+        let pi = std::f64::consts::PI;
+        let ty = self.get(g, class, "type").unwrap_or("sphere");
+        // Volume, and principal moments per unit mass.
+        let (volume, unit_inertia) = match ty {
+            "sphere" => {
+                let r = s(0);
+                (4.0 / 3.0 * pi * r.powi(3), [0.4 * r * r; 3])
+            }
+            "box" => {
+                let [a, b, c] = [s(0), s(1), s(2)].map(|h| 2.0 * h);
+                (
+                    a * b * c,
+                    [
+                        (b * b + c * c) / 12.0,
+                        (a * a + c * c) / 12.0,
+                        (a * a + b * b) / 12.0,
+                    ],
+                )
+            }
+            "cylinder" => {
+                let (r, h) = (s(0), 2.0 * s(1));
+                let side = (3.0 * r * r + h * h) / 12.0;
+                (pi * r * r * h, [side, side, r * r / 2.0])
+            }
+            "capsule" => {
+                let (r, h) = (s(0), 2.0 * s(1));
+                let volume = pi * r * r * h + 4.0 / 3.0 * pi * r.powi(3);
+                // Split into the cylinder and the two end caps (as fractions of the mass).
+                let caps = 4.0 * r / (4.0 * r + 3.0 * h);
+                let cyl = 1.0 - caps;
+                let sphere = caps * 0.4 * r * r;
+                let side = cyl * (3.0 * r * r + h * h) / 12.0
+                    + sphere
+                    + caps * h * (3.0 * r + 2.0 * h) / 8.0;
+                (volume, [side, side, cyl * r * r / 2.0 + sphere])
+            }
+            "ellipsoid" => {
+                let [a, b, c] = [s(0), s(1), s(2)];
+                (
+                    4.0 / 3.0 * pi * a * b * c,
+                    [
+                        (b * b + c * c) / 5.0,
+                        (a * a + c * c) / 5.0,
+                        (a * a + b * b) / 5.0,
+                    ],
+                )
+            }
+            "plane" | "hfield" => return Ok(None),
+            other => {
+                self.warn(format!(
+                    "body '{body}': mass of <geom type=\"{other}\"> not computed; give the body an <inertial>"
+                ));
+                return Ok(None);
+            }
+        };
+        let mass = match self.get(g, class, "mass") {
+            Some(m) => parse_num(m)?,
+            None => self.num(g, class, "density", 1000.0)? * volume,
+        };
+        Ok((mass > 0.0).then(|| (mass, pos, quat, unit_inertia.map(|i| i * mass))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn geom(
+        &mut self,
+        model: &mut Model,
+        body: usize,
+        g: Node<'a, 'a>,
+        class: &str,
+        shift: Vec3,
+        moves: bool,
+        is_object: bool,
+        body_name: &str,
+    ) -> Result<()> {
+        let ty = self.get(g, class, "type").unwrap_or("sphere");
+        let (size, pos, quat) = self.geom_frame(g, class, shift)?;
+        let s = |k: usize| size.get(k).copied().unwrap_or(0.0);
+        let collides = self.num(g, class, "contype", 1.0)? != 0.0
+            || self.num(g, class, "conaffinity", 1.0)? != 0.0;
+        let visible = self.num(g, class, "group", 0.0)? <= 2.0;
+
+        if collides {
+            let shapes = self.opts.collision_shapes;
+            match ty {
+                "box" if !moves => {
+                    model.add_geom_box(body, pos, quat, [s(0), s(1), s(2)]);
+                }
+                _ if !moves => self.warn(format!(
+                    "body '{body_name}': fixed <geom type=\"{ty}\"> is not touchable (only boxes, planes and heightfields are)"
+                )),
+                "sphere" => {
+                    model.add_sphere(body, pos, s(0));
+                }
+                "box" if shapes || is_object => {
+                    let half = [s(0), s(1), s(2)];
+                    let r = (0.2 * half.iter().copied().fold(f64::MAX, f64::min)).min(0.01);
+                    model.add_box_points(body, pos, quat, half, r);
+                    if is_object {
+                        // A free box is also something others can rest on and push.
+                        model.add_geom_box(body, pos, quat, half);
+                    }
+                }
+                "capsule" | "cylinder" if shapes => {
+                    // A cylinder's flat ends get rounded off.
+                    let (r, half) = (s(0), s(1));
+                    let h = if ty == "capsule" { half } else { (half - r).max(0.0) };
+                    let end = |z: f64| add(pos, quat_rotate(quat, [0.0, 0.0, z]));
+                    if h > 0.0 {
+                        model.add_capsule_points(body, end(-h), end(h), r);
+                    } else {
+                        model.add_sphere(body, pos, r);
+                    }
+                }
+                "ellipsoid" if shapes => {
+                    self.warn("ellipsoid collisions are approximated by spheres".into());
+                    model.add_sphere(body, pos, (s(0) * s(1) * s(2)).cbrt());
+                }
+                "mesh" => self.warn(format!(
+                    "body '{body_name}': mesh collisions are skipped (spheres, boxes, capsules and cylinders collide)"
+                )),
+                _ => {}
+            }
+        }
+
+        // Fixed boxes are drawn as terrain already.
+        if !visible || ty == "plane" || (collides && ty == "box" && !moves) {
+            return Ok(());
+        }
+        let shape = match ty {
+            "sphere" => VisualShape::Sphere { radius: s(0) },
+            "ellipsoid" => VisualShape::Sphere {
+                radius: (s(0) * s(1) * s(2)).cbrt(),
+            },
+            "box" => VisualShape::Box {
+                half: [s(0), s(1), s(2)],
+            },
+            "capsule" => VisualShape::Capsule {
+                radius: s(0),
+                length: 2.0 * s(1),
+            },
+            "cylinder" => VisualShape::Cylinder {
+                radius: s(0),
+                length: 2.0 * s(1),
+            },
+            "mesh" => {
+                let Some(name) = self.get(g, class, "mesh") else {
+                    return Ok(());
+                };
+                let Some((path, sc)) = self.meshes.get(name).cloned() else {
+                    self.warn(format!("mesh '{name}' is not defined in <asset>"));
+                    return Ok(());
+                };
+                if !path.exists() {
+                    self.warn(format!("mesh files not found, e.g. {}", path.display()));
+                    return Ok(());
+                }
+                VisualShape::Mesh {
+                    path: path.to_string_lossy().into_owned(),
+                    scale: sc,
+                }
+            }
+            _ => return Ok(()),
+        };
+        // Colour: the geom's own (or its class's) rgba, else its material's, else grey.
+        let rgba = match (g.attribute("rgba"), self.get(g, class, "material")) {
+            (Some(c), _) => rgba4(c)?,
+            (None, Some(m)) if self.materials.contains_key(m) => self.materials[m],
+            _ => match self.get(g, class, "rgba") {
+                Some(c) => rgba4(c)?,
+                None => [0.5, 0.5, 0.5, 1.0],
+            },
+        };
+        model.add_visual(body, pos, quat, shape, rgba);
+        Ok(())
+    }
+
+    /// A geom directly in `<worldbody>`: the ground plane, or terrain.
+    fn world_geom(&mut self, model: &mut Model, g: Node<'a, 'a>) -> Result<()> {
+        let ty = self.get(g, "main", "type").unwrap_or("sphere");
+        if ty == "plane" {
+            let (_, pos, quat) = self.geom_frame(g, "main", [0.0; 3])?;
+            if quat_rotate(quat, [0.0, 0.0, 1.0])[2] < 1.0 - 1e-9 {
+                self.warn("tilted ground planes are not supported: using a flat one".into());
+            }
+            let mut ground = self.opts.contact;
+            ground.height = pos[2];
+            if let Some(f) = self.get(g, "main", "friction") {
+                ground.friction = nums(f)?.first().copied().unwrap_or(ground.friction);
+            }
+            model.ground = Some(ground);
+            return Ok(());
+        }
+        self.geom(model, WORLD, g, "main", [0.0; 3], false, false, "world")
+    }
+
+    fn actuator(&mut self, model: &mut Model, a: Node<'a, 'a>) -> Result<()> {
+        let tag = a.tag_name().name();
+        let name = a.attribute("name").unwrap_or(tag).to_string();
+        let class = "main";
+        let Some(joint) = a.attribute("joint") else {
+            self.warn(format!(
+                "actuator '{name}': only joint actuators are supported"
+            ));
+            return Ok(());
+        };
+        let Some(jnt) = model.joint_id(joint) else {
+            return err(format!("actuator '{name}': unknown joint '{joint}'"));
+        };
+        if !matches!(model.joints.kind[jnt], JointKind::Hinge | JointKind::Slide) {
+            self.warn(format!(
+                "actuator '{name}': only hinge and slide joints can be driven"
+            ));
+            return Ok(());
+        }
+        if model.joint_actuator(jnt).is_some() {
+            self.warn(format!(
+                "actuator '{name}': joint '{joint}' already has one, skipped"
+            ));
+            return Ok(());
+        }
+        let gear = match self.get(a, class, "gear") {
+            Some(g) => nums(g)?.first().copied().unwrap_or(1.0),
+            None => 1.0,
+        };
+        let range = |key: &str, limited_key: &str| -> Result<Option<[f64; 2]>> {
+            let Some(r) = self.get(a, class, key) else {
+                return Ok(None);
+            };
+            let on = match self.get(a, class, limited_key) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => self.autolimits,
+            };
+            let v = nums(r)?;
+            Ok((on && v.len() == 2 && v[0] < v[1]).then(|| [v[0], v[1]]))
+        };
+        let ctrl = range("ctrlrange", "ctrllimited")?;
+        let force = range("forcerange", "forcelimited")?;
+        let biggest = |r: [f64; 2]| r[0].abs().max(r[1].abs());
+        // No force limit given: effectively none (a finite number keeps the GPU code simple).
+        const UNLIMITED: f64 = 1e9;
+        match tag {
+            "motor" => {
+                let limit = match (force, ctrl) {
+                    (Some(f), _) => biggest(f),
+                    (None, Some(c)) => gear.abs() * biggest(c),
+                    _ => UNLIMITED,
+                };
+                model.add_motor(jnt, gear, limit);
+            }
+            "position" => {
+                if gear != 1.0 {
+                    self.warn(format!("actuator '{name}': position gear is ignored"));
+                }
+                let kp = self.num(a, class, "kp", 1.0)?;
+                let kv = self.num(a, class, "kv", 0.0)?;
+                model.add_position_actuator(jnt, kp, kv, force.map_or(UNLIMITED, biggest));
+            }
+            other => self.warn(format!("<{other}> actuators are not supported")),
+        }
+        Ok(())
+    }
+
+    fn vec(&self, el: Node<'a, 'a>, class: &str, key: &str, default: Vec3) -> Result<Vec3> {
+        self.get(el, class, key).map_or(Ok(default), vec3)
+    }
+}
+
+fn is_actuator(tag: &str) -> bool {
+    matches!(
+        tag,
+        "motor"
+            | "position"
+            | "velocity"
+            | "general"
+            | "intvelocity"
+            | "damper"
+            | "cylinder"
+            | "muscle"
+            | "adhesion"
+    )
+}
+
+/// Total mass, centre of mass and principal inertia of several geoms, into `desc`.
+fn combine_inertia(parts: &[GeomMass], desc: &mut BodyDesc) {
+    let mass: f64 = parts.iter().map(|p| p.0).sum();
+    if mass <= 0.0 {
+        return;
+    }
+    let com = scale(
+        parts.iter().fold([0.0; 3], |c, p| add(c, scale(p.1, p.0))),
+        1.0 / mass,
+    );
+    let mut i = [[0.0; 3]; 3];
+    for &(m, pos, quat, diag) in parts {
+        // Rotate the geom's principal inertia into the body frame: R diag Rᵀ...
+        let r = [0, 1, 2].map(|c| {
+            let mut e = [0.0; 3];
+            e[c] = 1.0;
+            quat_rotate(quat, e) // column c of R
+        });
+        let d = sub(pos, com);
+        for a in 0..3 {
+            for b in 0..3 {
+                i[a][b] += (0..3).map(|k| r[k][a] * diag[k] * r[k][b]).sum::<f64>()
+                    // ...plus the parallel axis term m (|d|² I − d dᵀ).
+                    + m * (if a == b { dot(d, d) } else { 0.0 } - d[a] * d[b]);
+            }
+        }
+    }
+    let (moments, axes) = sym_eigen(i);
+    desc.mass = mass;
+    desc.ipos = com;
+    desc.inertia = moments.map(|m| m.max(0.0));
+    desc.iquat = quat_from_matrix(axes);
+}
+
+/// The rotation taking the z axis to unit vector `v` (the shortest one).
+fn quat_z_to(v: Vec3) -> Quat {
+    let z = [0.0, 0.0, 1.0];
+    let c = dot(z, v);
+    if c < -1.0 + 1e-12 {
+        return [0.0, 1.0, 0.0, 0.0]; // half a turn about x
+    }
+    let axis = cross(z, v);
+    // q = (1 + c, axis) normalized is the half-angle rotation from z to v.
+    quat_normalize([1.0 + c, axis[0], axis[1], axis[2]])
+}
+
+fn unit(v: Vec3) -> Result<Vec3> {
+    let n = dot(v, v).sqrt();
+    if n < 1e-12 {
+        return err("zero-length axis");
+    }
+    Ok(scale(v, 1.0 / n))
+}
+
+fn parse_num(s: &str) -> Result<f64> {
+    s.trim()
+        .parse()
+        .map_err(|_| MjcfError(format!("'{s}' is not a number")))
+}
+
+fn nums(s: &str) -> Result<Vec<f64>> {
+    s.split_whitespace().map(parse_num).collect()
+}
+
+fn vec3(s: &str) -> Result<Vec3> {
+    <[f64; 3]>::try_from(nums(s)?).map_err(|_| MjcfError(format!("'{s}' needs 3 numbers")))
+}
+
+fn rgba4(s: &str) -> Result<[f32; 4]> {
+    let v = nums(s)?;
+    if v.len() != 4 {
+        return err(format!("rgba '{s}' needs 4 numbers"));
+    }
+    Ok([v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::step;
+
+    #[test]
+    fn defaults_classes_and_frames() {
+        let xml = r#"
+<mujoco>
+  <compiler angle="degree"/>
+  <option timestep="0.001"/>
+  <default>
+    <joint damping="0.5"/>
+    <default class="leg">
+      <joint axis="0 1 0" range="-90 45" armature="0.02"/>
+      <geom type="capsule" size="0.03"/>
+    </default>
+  </default>
+  <worldbody>
+    <geom type="plane" size="5 5 0.1" friction="0.7"/>
+    <body name="torso" pos="0 0 1" euler="0 0 90">
+      <freejoint name="root"/>
+      <geom type="box" size="0.2 0.1 0.05"/>
+      <body name="leg" childclass="leg" pos="0.2 0 0">
+        <joint name="hip" pos="0 0 0.1"/>
+        <geom fromto="0 0 0 0 0 -0.4"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="hip" gear="20" ctrlrange="-1 1"/>
+  </actuator>
+  <keyframe><key name="home" qpos="0 0 0.8 1 0 0 0 0.3"/></keyframe>
+</mujoco>"#;
+        let m = load_mjcf(xml, None, &MjcfOptions::default()).unwrap();
+        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+        let model = &m.model;
+        assert_eq!(
+            (model.timestep, model.nq(), model.nv(), model.nu()),
+            (0.001, 8, 7, 1)
+        );
+        assert_eq!(model.ground.unwrap().friction, 0.7);
+        // The free body's pose is in qpos0: at z = 1, turned 90° about z.
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let q0 = &model.qpos0;
+        assert!(
+            (q0[2] - 1.0).abs() < 1e-12 && (q0[3] - s).abs() < 1e-12 && (q0[6] - s).abs() < 1e-12
+        );
+        // The hinge got its class's axis, range (degrees → radians), armature, and the
+        // main class's damping. Its pos moved the leg's frame up by 0.1.
+        let hip = model.joint_id("hip").unwrap();
+        assert_eq!(model.joints.axis[hip], [0.0, 1.0, 0.0]);
+        let [lo, hi] = model.joints.range[hip].unwrap();
+        assert!(
+            (lo + std::f64::consts::FRAC_PI_2).abs() < 1e-12
+                && (hi - std::f64::consts::FRAC_PI_4).abs() < 1e-12
+        );
+        let d = model.joints.dof_adr[hip];
+        assert_eq!((model.dof_damping[d], model.dof_armature[d]), (0.5, 0.02));
+        let leg = model.body_id("leg").unwrap();
+        assert_eq!(model.bodies.pos[leg], [0.2, 0.0, 0.1]);
+        // Capsule mass from density 1000, centred 0.3 below the new frame.
+        let r: f64 = 0.03;
+        let vol = std::f64::consts::PI * r * r * (0.4 + 4.0 / 3.0 * r);
+        assert!((model.bodies.mass[leg] - 1000.0 * vol).abs() < 1e-9);
+        assert!((model.bodies.ipos[leg][2] + 0.3).abs() < 1e-12);
+        // Motor: force = 20 · ctrl, at most 20.
+        assert_eq!(
+            (model.actuators.gain[0], model.actuators.force_limit[0]),
+            (20.0, 20.0)
+        );
+        // Collision spheres: 8 box corners, plus a row along the leg.
+        assert!(model.spheres.body.iter().filter(|&&b| b == leg).count() >= 2);
+        let mut data = Data::new(model);
+        m.keyframe("home").unwrap().apply(&mut data);
+        assert_eq!(data.qpos[7], 0.3);
+        for _ in 0..100 {
+            step(model, &mut data);
+        }
+        assert!(data.qpos.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn euler_sequences_and_xyaxes() {
+        // 90° about x, then about the new y (intrinsic "xyz"); and xyaxes for the same frame.
+        let xml = r#"
+<mujoco>
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="a" euler="1.5707963267948966 1.5707963267948966 0"><joint/><geom size="0.1"/></body>
+    <body name="b" xyaxes="0 1 0 0 0 1"><joint/><geom size="0.1"/></body>
+    <body name="c" zaxis="1 0 0"><joint/><geom size="0.1"/></body>
+  </worldbody>
+</mujoco>"#;
+        let m = load_mjcf(xml, None, &MjcfOptions::default()).unwrap().model;
+        let ex = |b: &str, v: Vec3| quat_rotate(m.bodies.quat[m.body_id(b).unwrap()], v);
+        let close = |a: Vec3, b: Vec3| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-9);
+        // Intrinsic x then y: local x ends up along world y, local y along world z.
+        for v in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            assert!(
+                close(ex("a", v), ex("b", v)),
+                "{v:?}: {:?} vs {:?}",
+                ex("a", v),
+                ex("b", v)
+            );
+        }
+        assert!(close(ex("c", [0.0, 0.0, 1.0]), [1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn includes_and_helpful_errors() {
+        let dir = std::env::temp_dir().join(format!("gk_mjcf_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("robot.xml"),
+            r#"<mujoco><worldbody><body name="arm"><joint/><geom size="0.1"/></body></worldbody></mujoco>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scene.xml"),
+            r#"<mujoco><include file="robot.xml"/><worldbody><geom type="plane" size="1 1 1"/></worldbody></mujoco>"#,
+        )
+        .unwrap();
+        let m = load_mjcf_file(dir.join("scene.xml"), &MjcfOptions::default()).unwrap();
+        assert!(m.model.body_id("arm").is_some() && m.model.ground.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+
+        let e = |x: &str| load_mjcf(x, None, &MjcfOptions::default()).unwrap_err().0;
+        assert!(e("<robot/>").contains("<mujoco>"));
+        assert!(
+            e(r#"<mujoco><worldbody><body><joint/></body></worldbody></mujoco>"#)
+                .contains("massless")
+        );
+        assert!(
+            e(r#"<mujoco><actuator><motor joint="nope"/></actuator></mujoco>"#)
+                .contains("unknown joint")
+        );
+    }
+}

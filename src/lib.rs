@@ -7,6 +7,7 @@ pub mod envs;
 pub mod gpu;
 pub mod kinematics;
 pub mod math;
+pub mod mjcf;
 pub mod model;
 pub mod models;
 #[cfg(feature = "rl")]

@@ -16,6 +16,8 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
 | `src/gpu.rs` | `GpuBatch` (feature `gpu`): WGSL compute shader generated from the model. |
 | `src/urdf.rs` | Load a robot from a URDF file: physics, collision shapes, and visual meshes. |
+| `src/mjcf.rs` | Load a model from MJCF (MuJoCo's XML), e.g. MuJoCo Menagerie robots. |
+| `tests/mujoco_match.rs` | Checks our dynamics against MuJoCo itself (see below). |
 | `src/envs.rs` | `Task` trait (your environment) + `VecEnv` (runs it in thousands of copies on any `BatchSim`). |
 | `src/tasks/` | Ready-made tasks: `walk` (quadruped trot with gait rewards). |
 | `src/rl.rs` | PPO with Burn (feature `rl`) for any task: actor-critic, GAE, clipped updates, `train` loop, save/load. |
@@ -40,6 +42,10 @@ cargo run --release --example quadruped --features viz        # drop, stand, tro
 ./scripts/fetch_go2.sh                                          # once: download meshes (26 MB)
 cargo run --release --example robot --features viz
 cargo run --release --example robot --features viz -- --urdf path/to/any_robot.urdf
+
+# The same, with a MuJoCo Menagerie model (MJCF)
+./scripts/fetch_menagerie.sh unitree_go2                        # once
+cargo run --release --example robot --features viz -- --mjcf assets/menagerie/unitree_go2/scene.xml
 ```
 
 ## Your own robot and task
@@ -126,18 +132,43 @@ The **world** they can touch:
 - static boxes for stairs, ramps, walls (`model.add_geom_box(WORLD, ..)`, or `world::stairs` etc.),
 - heightfields for rough or hilly ground (`model.add_heightfield`, `world::rough_ground`),
 - **objects**: free bodies with a box geom and corner spheres (`world::add_crate`), which rest
-  on the terrain, stack, and get pushed by robots. Balls (`world::add_ball`) roll on terrain
-  and push crates, but sphere–sphere contact is not modelled (no robot self-collision).
+  on the terrain, stack, and get pushed by robots; balls (`world::add_ball`),
+- **other spheres**: balls hit each other and robots, robots hit other robots. A robot's own
+  spheres touch each other only with `model.self_collision = true` (never parent and child).
 
 Each contact is a spring along the surface normal, plus smoothed Coulomb friction across it
 (stiffness, damping, friction from `model.contact_params()`). All dampers (joint damping,
 servos, contact, joint limits) are integrated *implicitly* — the solve uses `M + dt·C`
 instead of `M` — so stiff friction on light feet doesn't chatter or blow up. Stiffer ground
-needs a smaller `timestep`.
+needs a smaller `timestep`. When both touching bodies move, the damping couples their DOFs;
+a few extra solves with the same factorization (`dynamics::couple_contacts`) keep the
+impulses equal and opposite, so momentum is conserved.
+
+**Armature** (`model.set_joint_armature`, MJCF `armature`) adds a motor's rotor inertia to the
+mass matrix, as MuJoCo does.
 
 **Joint limits** (`model.set_joint_range`, read from URDF `<limit>`) are soft stops: past a
 limit, a critically damped spring scaled by the joint's own inertia pushes back, settling in
 about `model.limit_timeconst` (0.02 s) for any robot.
+
+## MJCF and matching MuJoCo
+
+`mjcf::load_mjcf_file` reads MuJoCo models: default classes, bodies with any orientation
+form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping and
+armature, collision geoms (turned into spheres), visual meshes and materials, `motor` and
+`position` actuators, and keyframes. What is ignored but would change the physics (tendons,
+equality constraints, `frictionloss`, ...) is listed in `Mjcf::warnings`.
+
+`tests/mujoco_match.rs` loads two models (Menagerie's Go2, and `tests/fixtures/features.xml`,
+which uses every supported feature) and compares with numbers from MuJoCo 4.1 itself, with
+contact and limits off: mass matrix, bias forces, damping and actuator forces at random
+states, and a 200-step trajectory. They agree to 1e-14 (rounding error). Contact is where we
+deliberately differ: soft penalty contact instead of MuJoCo's constraint solver. To make new
+reference numbers (needs `uv`, nothing is installed in the project):
+
+```bash
+uv run --no-project --with mujoco python scripts/mujoco_reference.py MODEL.xml OUT.json
+```
 
 ## Visualization
 

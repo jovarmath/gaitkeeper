@@ -3347,6 +3347,7 @@ dependencies = [
  "rayon",
  "rerun",
  "roxmltree",
+ "serde_json",
  "wgpu",
 ]
 

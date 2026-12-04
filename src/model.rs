@@ -201,10 +201,18 @@ pub struct Model {
     pub visuals: Visuals,
     /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
     pub limit_timeconst: f64,
+    /// Let one robot's collision spheres touch each other (never a parent and its child).
+    /// Off by default: it costs time, and most robots are designed not to self-collide.
+    /// Spheres of *different* robots and objects always touch (see
+    /// `collision::sphere_pairs`).
+    pub self_collision: bool,
     /// Starting joint positions used by `Data::new` (length `nq`). Edit to change the initial pose.
     pub qpos0: Vec<f64>,
     /// Damping per DOF: adds a force `-dof_damping * qvel` (length `nv`).
     pub dof_damping: Vec<f64>,
+    /// Armature per DOF (length `nv`): extra inertia added to the mass matrix diagonal, as
+    /// MuJoCo does. Models the spinning rotor of a geared motor (rotor inertia × gear²).
+    pub dof_armature: Vec<f64>,
     /// For each velocity DOF, the body it moves (length `nv`).
     pub dof_body: Vec<usize>,
     /// For each DOF, the next DOF up the tree towards the root (`None` at the root).
@@ -229,8 +237,10 @@ impl Model {
             geoms: Geoms::default(),
             visuals: Visuals::default(),
             limit_timeconst: 0.02,
+            self_collision: false,
             qpos0: Vec::new(),
             dof_damping: Vec::new(),
+            dof_armature: Vec::new(),
             dof_body: Vec::new(),
             dof_parent: Vec::new(),
             nq: 0,
@@ -370,6 +380,8 @@ impl Model {
         self.nv += kind.nv();
         self.dof_body.extend(std::iter::repeat_n(body, kind.nv()));
         self.dof_damping.extend(std::iter::repeat_n(0.0, kind.nv()));
+        self.dof_armature
+            .extend(std::iter::repeat_n(0.0, kind.nv()));
 
         self.njoints() - 1
     }
@@ -431,6 +443,13 @@ impl Model {
         assert!(damping >= 0.0, "damping must not be negative");
         let adr = self.joints.dof_adr[jnt];
         self.dof_damping[adr..adr + self.joints.kind[jnt].nv()].fill(damping);
+    }
+
+    /// Set the armature (rotor inertia) of all DOFs of joint `jnt` (see `dof_armature`).
+    pub fn set_joint_armature(&mut self, jnt: usize, armature: f64) {
+        assert!(armature >= 0.0, "armature must not be negative");
+        let adr = self.joints.dof_adr[jnt];
+        self.dof_armature[adr..adr + self.joints.kind[jnt].nv()].fill(armature);
     }
 
     /// Contact stiffness, damping and friction for every contact.

@@ -33,6 +33,11 @@ pub struct Data {
     // ---- Outputs (computed by `forward`) ----
     /// Joint accelerations, length `nv`.
     pub qacc: Vec<f64>,
+    /// All forces together (applied + passive + actuator + contact − bias): what `qacc` is
+    /// solved from. Length `nv`.
+    pub qfrc_total: Vec<f64>,
+    /// Scratch space for `dynamics::couple_contacts`, length `nv`.
+    pub qfrc_coupling: Vec<f64>,
     /// Body frame positions in world, one per body.
     pub xpos: Vec<Vec3>,
     /// Body frame orientations in world `[w, x, y, z]`, one per body.
@@ -102,6 +107,8 @@ impl Data {
                 })
                 .collect(),
             qacc: vec![0.0; nv],
+            qfrc_total: vec![0.0; nv],
+            qfrc_coupling: vec![0.0; nv],
             xpos: vec![[0.0; 3]; nb],
             xquat: vec![[1.0, 0.0, 0.0, 0.0]; nb],
             xipos: vec![[0.0; 3]; nb],

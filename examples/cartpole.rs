@@ -202,7 +202,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while live || (i as f64) * dt < seconds {
         // A shove: suddenly spin the pole, alternating left and right.
         if push > 0.0 && i > 0 && i.is_multiple_of(push_every) {
-            let dir = if (i / push_every).is_multiple_of(2) { 1.0 } else { -1.0 };
+            let dir = if (i / push_every).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
             env.sim.envs[0].qvel[pole] += dir * push;
         }
         let r = env.step(&ppo.act_deterministic(&env.obs));
