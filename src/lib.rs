@@ -1,3 +1,16 @@
+pub mod batch;
+pub mod data;
+pub mod dynamics;
+#[cfg(feature = "gpu")]
+pub mod gpu;
+pub mod kinematics;
+pub mod math;
 pub mod model;
+pub mod models;
+#[cfg(feature = "viz")]
+pub mod viz;
 
-pub use model::{JointKind, Model, WORLD};
+pub use batch::{BatchSim, CpuBatch};
+pub use data::Data;
+pub use dynamics::{energy, forward, step};
+pub use model::{BodyDesc, JointKind, Model, WORLD};

@@ -4,3 +4,22 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bytemuck = { version = "1.25.2", optional = true }
+pollster = { version = "1.0.3", optional = true }
+rayon = "1.12.0"
+rerun = { version = "0.45", default-features = false, features = ["sdk"], optional = true }
+wgpu = { version = "30.0.2", optional = true }
+
+[features]
+# Rerun visualization. Off by default so the physics library builds fast.
+viz = ["dep:rerun"]
+# GPU batch backend (wgpu compute shaders: Vulkan / Metal / DX12).
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
+[[example]]
+name = "double_pendulum"
+required-features = ["viz"]
+
+[profile.dev.package."*"]
+# Optimize dependencies (rerun) even in debug builds.
+opt-level = 2

@@ -37,6 +37,12 @@ pub struct Bodies {
     pub quat: Vec<[f64; 4]>,
     pub ipos: Vec<[f64; 3]>,
     pub inertia: Vec<[f64; 3]>,
+    /// First joint of each body; its joints are `jnt_adr..jnt_adr + jnt_num`.
+    pub jnt_adr: Vec<usize>,
+    pub jnt_num: Vec<usize>,
+    /// First DOF of each body; its DOFs are `dof_adr..dof_adr + dof_num`.
+    pub dof_adr: Vec<usize>,
+    pub dof_num: Vec<usize>,
 }
 
 #[derive(Debug, PartialEq, Clone, Default)]
@@ -54,6 +60,11 @@ pub struct Model {
     pub gravity: [f64; 3],
     pub bodies: Bodies,
     pub joints: Joints,
+    /// For each velocity DOF, the body it moves (length `nv`).
+    pub dof_body: Vec<usize>,
+    /// For each DOF, the next DOF up the tree towards the root (`None` at the root).
+    /// Always smaller than the DOF itself, which is what makes the sparse solver work.
+    pub dof_parent: Vec<Option<usize>>,
     nq: usize,
     nv: usize,
 }
@@ -67,6 +78,8 @@ impl Model {
             gravity: [0.0, 0.0, -9.81],
             bodies: Bodies::default(),
             joints: Joints::default(),
+            dof_body: Vec::new(),
+            dof_parent: Vec::new(),
             nq: 0,
             nv: 0,
         };
@@ -94,13 +107,25 @@ impl Model {
         self.nv
     }
 
+    /// The joints of `body`.
+    pub fn body_joints(&self, body: usize) -> std::ops::Range<usize> {
+        let adr = self.bodies.jnt_adr[body];
+        adr..adr + self.bodies.jnt_num[body]
+    }
+
+    /// The velocity DOFs of `body`.
+    pub fn body_dofs(&self, body: usize) -> std::ops::Range<usize> {
+        let adr = self.bodies.dof_adr[body];
+        adr..adr + self.bodies.dof_num[body]
+    }
+
     /// Add a body attached to the parent and returns its index
     pub fn add_body(&mut self, name: &str, parent: usize, desc: BodyDesc) -> usize {
         assert!(parent < self.nbody(), "parent body {parent} does not exist");
         assert!(desc.mass >= 0.0, "mass must not be negative");
         assert!(
             desc.inertia.iter().all(|&i| i >= 0.0),
-            "intertia must not be negative"
+            "inertia must not be negative"
         );
 
         self.push_body(name, Some(parent), desc);
@@ -111,6 +136,43 @@ impl Model {
     pub fn add_joint(&mut self, body: usize, kind: JointKind, axis: [f64; 3]) -> usize {
         assert!(body != WORLD, "The world body cannot have a joint");
         assert!(body < self.nbody(), "body {body} does not exist");
+        if kind == JointKind::Free {
+            assert!(
+                self.bodies.parent[body] == Some(WORLD),
+                "a free joint's body must be a child of the world"
+            );
+        }
+        // Keeping joints in body order means DOFs are numbered from the root outwards.
+        if let Some(&last) = self.joints.body.last() {
+            assert!(
+                body >= last,
+                "joints must be added in body order: body {body} comes before body {last}, which already has a joint"
+            );
+        }
+
+        // Where this joint's DOFs hang in the tree: below the last DOF of this body,
+        // or else below the last DOF of the nearest ancestor that has any.
+        let mut above = None;
+        let mut b = Some(body);
+        while let Some(cur) = b {
+            if self.bodies.dof_num[cur] > 0 {
+                above = Some(self.bodies.dof_adr[cur] + self.bodies.dof_num[cur] - 1);
+                break;
+            }
+            b = self.bodies.parent[cur];
+        }
+        for k in 0..kind.nv() {
+            self.dof_parent
+                .push(if k == 0 { above } else { Some(self.nv + k - 1) });
+        }
+
+        let bodies = &mut self.bodies;
+        if bodies.jnt_num[body] == 0 {
+            bodies.jnt_adr[body] = self.joints.kind.len();
+            bodies.dof_adr[body] = self.nv;
+        }
+        bodies.jnt_num[body] += 1;
+        bodies.dof_num[body] += kind.nv();
 
         self.joints.kind.push(kind);
         self.joints.body.push(body);
@@ -121,6 +183,7 @@ impl Model {
 
         self.nq += kind.nq();
         self.nv += kind.nv();
+        self.dof_body.extend(std::iter::repeat_n(body, kind.nv()));
 
         self.njoints() - 1
     }
@@ -133,6 +196,10 @@ impl Model {
         self.bodies.mass.push(desc.mass);
         self.bodies.ipos.push(desc.ipos);
         self.bodies.inertia.push(desc.inertia);
+        self.bodies.jnt_adr.push(0);
+        self.bodies.jnt_num.push(0);
+        self.bodies.dof_adr.push(0);
+        self.bodies.dof_num.push(0);
     }
 }
 
@@ -165,7 +232,7 @@ impl Default for BodyDesc {
 
 fn normalize<const N: usize>(v: [f64; N]) -> [f64; N] {
     let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-    assert!(norm > 1e-12, "cannot normalize a zro length vector");
+    assert!(norm > 1e-12, "cannot normalize a zero length vector");
     v.map(|x| x / norm)
 }
 
@@ -196,6 +263,38 @@ mod tests {
 
         assert_eq!(model.bodies.parent[base], Some(WORLD));
         assert_eq!(model.bodies.parent[thigh], Some(base));
+    }
+
+    #[test]
+    fn dof_parents_follow_the_tree() {
+        // world ─ base(free, dofs 0-5) ─┬─ left(hinge, dof 6)
+        //                               └─ right(hinge, dof 7)
+        let mut model = Model::new(0.002);
+        let base = model.add_body("base", WORLD, BodyDesc::default());
+        model.add_joint(base, JointKind::Free, [0.0, 0.0, 1.0]);
+        let left = model.add_body("left", base, BodyDesc::default());
+        model.add_joint(left, JointKind::Hinge, [0.0, 1.0, 0.0]);
+        let right = model.add_body("right", base, BodyDesc::default());
+        model.add_joint(right, JointKind::Hinge, [0.0, 1.0, 0.0]);
+
+        assert_eq!(model.dof_parent[0], None);
+        assert_eq!(model.dof_parent[5], Some(4));
+        assert_eq!(model.dof_parent[6], Some(5));
+        assert_eq!(model.dof_parent[7], Some(5)); // sibling, not dof 6
+        assert_eq!(
+            (model.bodies.dof_adr[right], model.bodies.dof_num[right]),
+            (7, 1)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "joints must be added in body order")]
+    fn joints_out_of_body_order_panic() {
+        let mut model = Model::new(0.002);
+        let a = model.add_body("a", WORLD, BodyDesc::default());
+        let b = model.add_body("b", a, BodyDesc::default());
+        model.add_joint(b, JointKind::Hinge, [0.0, 1.0, 0.0]);
+        model.add_joint(a, JointKind::Hinge, [0.0, 1.0, 0.0]);
     }
 
     #[test]
