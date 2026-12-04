@@ -80,11 +80,34 @@ pub fn help() -> String {
     s
 }
 
-/// Add one item, e.g. `"ball pos=1,0,0.5 radius=0.1"`. Errors say what was wrong.
-pub fn add(model: &mut Model, spec: &str) -> Result<(), String> {
+/// One kind of item: `(kind, [(key, default)], description)`.
+pub type KindInfo = (
+    &'static str,
+    Vec<(&'static str, &'static str)>,
+    &'static str,
+);
+
+/// Every kind of item (see `KindInfo`); a default of `-` means the
+/// key is required. For building forms (see `panel`).
+pub fn kinds() -> Vec<KindInfo> {
+    KINDS
+        .iter()
+        .map(|&(kind, keys, what)| {
+            let keys = keys
+                .split_whitespace()
+                .map(|kv| kv.split_once('=').unwrap())
+                .collect();
+            (kind, keys, what)
+        })
+        .collect()
+}
+
+/// Add one item, e.g. `"ball pos=1,0,0.5 radius=0.1"`. Returns the name of the body it made
+/// (crates and balls), so it can be found later. Errors say what was wrong.
+pub fn add(model: &mut Model, spec: &str) -> Result<Option<String>, String> {
     let mut words = spec.split_whitespace();
     let Some(kind) = words.next() else {
-        return Ok(()); // an empty line
+        return Ok(None); // an empty line
     };
     let Some(&(_, defaults, _)) = KINDS.iter().find(|k| k.0 == kind) else {
         let names: Vec<&str> = KINDS.iter().map(|k| k.0).collect();
@@ -167,6 +190,9 @@ pub fn add(model: &mut Model, spec: &str) -> Result<(), String> {
         "crate" => {
             let size: [f64; 3] = p.vec("size")?;
             let name = p.name(model, "crate");
+            if model.body_id(&name).is_some() {
+                return Err(format!("crate: there is already a body called '{name}'"));
+            }
             world::add_crate(
                 model,
                 &name,
@@ -174,9 +200,13 @@ pub fn add(model: &mut Model, spec: &str) -> Result<(), String> {
                 size.map(|s| 0.5 * s),
                 p.positive("mass")?,
             );
+            return Ok(Some(name));
         }
         "ball" => {
             let name = p.name(model, "ball");
+            if model.body_id(&name).is_some() {
+                return Err(format!("ball: there is already a body called '{name}'"));
+            }
             world::add_ball(
                 model,
                 &name,
@@ -184,10 +214,11 @@ pub fn add(model: &mut Model, spec: &str) -> Result<(), String> {
                 p.positive("radius")?,
                 p.positive("mass")?,
             );
+            return Ok(Some(name));
         }
         _ => unreachable!(),
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Add every line of a scene description (see the module docs). `#` starts a comment.

@@ -14,6 +14,7 @@ use rerun::{
     Arrows3D, Asset3D, Boxes3D, Capsules3D, Color, Cylinders3D, Ellipsoids3D, FillMode,
     LineStrips3D, Mesh3D, Quaternion, RecordingStream, Scalars, Transform3D,
 };
+use std::collections::HashMap;
 
 pub use rerun::RecordingStreamResult;
 
@@ -23,6 +24,10 @@ const PALETTE: [u32; 6] = [
 
 pub struct Viewer {
     rec: RecordingStream,
+    /// What has been drawn, per owner (a body's name, or "" for terrain and floor): a
+    /// fingerprint of its shapes, and the entity paths logged for it. When a model changes
+    /// (`set_model`), only owners whose fingerprint changed are cleared and drawn again.
+    drawn: HashMap<String, (String, Vec<String>)>,
 }
 
 fn quat(q: [f64; 4]) -> Quaternion {
@@ -36,6 +41,33 @@ fn f3(v: [f64; 3]) -> [f32; 3] {
 fn color(rgba: [f32; 4]) -> Color {
     let c = rgba.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
     Color::from_unmultiplied_rgba(c[0], c[1], c[2], c[3])
+}
+
+/// Logs static things and remembers their paths.
+struct Static<'a> {
+    rec: &'a RecordingStream,
+    paths: Vec<String>,
+}
+
+impl Static<'_> {
+    fn log(&mut self, path: String, what: &impl rerun::AsComponents) -> RecordingStreamResult<()> {
+        self.rec.log_static(path.as_str(), what)?;
+        if !self.paths.contains(&path) {
+            self.paths.push(path);
+        }
+        Ok(())
+    }
+
+    /// A shape placed at `pos`/`rot` (and `scale`) in its parent's frame.
+    fn shape(
+        &mut self,
+        path: String,
+        place: Transform3D,
+        what: &impl rerun::AsComponents,
+    ) -> RecordingStreamResult<()> {
+        self.log(path.clone(), &place)?;
+        self.log(path, what)
+    }
 }
 
 impl Viewer {
@@ -55,147 +87,53 @@ impl Viewer {
         )
     }
 
-    /// Log things that never change (shapes attached to bodies, terrain) once.
     fn init(model: &Model, rec: RecordingStream) -> RecordingStreamResult<Self> {
-        let b = &model.bodies;
-        let has_visual = |body: usize| model.visuals.body.contains(&body);
+        let mut v = Self {
+            rec,
+            drawn: HashMap::new(),
+        };
+        v.set_model(model)?;
+        Ok(v)
+    }
 
-        for body in 1..model.nbody() {
-            let name = &b.name[body];
-            if !has_visual(body) && b.mass[body] > 0.0 {
-                // Debug look: a ball at the centre of mass, volume ∝ mass.
-                let radius = 0.04 * b.mass[body].max(0.01).cbrt();
-                rec.log_static(
-                    format!("world/bodies/{name}/com"),
-                    &Ellipsoids3D::from_centers_and_radii([f3(b.ipos[body])], [radius as f32])
-                        .with_colors([Color::from_u32(PALETTE[body % PALETTE.len()])])
-                        .with_fill_mode(FillMode::Solid),
-                )?;
-            }
-            // Collision spheres; see-through when the body has a real look.
-            let sp = &model.spheres;
-            let mine: Vec<usize> = (0..sp.body.len()).filter(|&s| sp.body[s] == body).collect();
-            if !mine.is_empty() {
-                let c = if has_visual(body) {
-                    0x22222260
-                } else {
-                    0x333333FF
-                };
-                rec.log_static(
-                    format!("world/bodies/{name}/spheres"),
-                    &Ellipsoids3D::from_centers_and_radii(
-                        mine.iter().map(|&s| f3(sp.pos[s])),
-                        mine.iter().map(|&s| sp.radius[s] as f32),
-                    )
-                    .with_colors([Color::from_u32(c)])
-                    .with_fill_mode(FillMode::Solid),
-                )?;
+    /// Show a changed model (things added or removed while running, see `sandbox`). Only
+    /// what changed is sent again: a robot's meshes are not reloaded when a ball is added.
+    pub fn set_model(&mut self, model: &Model) -> RecordingStreamResult<()> {
+        let mut now: HashMap<String, String> = (1..model.nbody())
+            .map(|b| (model.bodies.name[b].clone(), body_fingerprint(model, b)))
+            .collect();
+        now.insert(String::new(), terrain_fingerprint(model));
+
+        // Clear what is gone or changed (one flat clear per entity, as Rerun recommends).
+        let stale: Vec<String> = self
+            .drawn
+            .iter()
+            .filter(|(owner, (fp, _))| now.get(*owner) != Some(fp))
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        for owner in stale {
+            let (_, paths) = self.drawn.remove(&owner).unwrap();
+            for p in paths {
+                self.rec.log_static(p, &rerun::Clear::flat())?;
             }
         }
-
-        // Visuals: each one a child entity, placed in its body's frame.
-        let v = &model.visuals;
-        for k in 0..v.body.len() {
-            let path = format!("world/bodies/{}/visual/{k}", b.name[v.body[k]]);
-            let mut place = Transform3D::from_translation_rotation(f3(v.pos[k]), quat(v.quat[k]));
-            let c = color(v.rgba[k]);
-            match &v.shape[k] {
-                VisualShape::Box { half } => {
-                    rec.log_static(path.as_str(), &place)?;
-                    rec.log_static(
-                        path,
-                        &Boxes3D::from_half_sizes([f3(*half)])
-                            .with_colors([c])
-                            .with_fill_mode(FillMode::Solid),
-                    )?;
-                }
-                VisualShape::Sphere { radius } => {
-                    rec.log_static(path.as_str(), &place)?;
-                    rec.log_static(
-                        path,
-                        &Ellipsoids3D::from_radii([*radius as f32])
-                            .with_colors([c])
-                            .with_fill_mode(FillMode::Solid),
-                    )?;
-                }
-                VisualShape::Cylinder { radius, length } => {
-                    rec.log_static(path.as_str(), &place)?;
-                    rec.log_static(
-                        path,
-                        &Cylinders3D::from_lengths_and_radii([*length as f32], [*radius as f32])
-                            .with_colors([c])
-                            .with_fill_mode(FillMode::Solid),
-                    )?;
-                }
-                VisualShape::Capsule { radius, length } => {
-                    rec.log_static(path.as_str(), &place)?;
-                    rec.log_static(
-                        path,
-                        &Capsules3D::from_lengths_and_radii([*length as f32], [*radius as f32])
-                            .with_translations([[0.0, 0.0, -0.5 * *length as f32]])
-                            .with_colors([c])
-                            .with_fill_mode(FillMode::Solid),
-                    )?;
-                }
-                VisualShape::Mesh { path: file, scale } => {
-                    place = place.with_scale(f3(*scale));
-                    rec.log_static(path.as_str(), &place)?;
-                    match Asset3D::from_file_path(file) {
-                        Ok(asset) => {
-                            // STL/OBJ carry no colour of their own: use the URDF's.
-                            let lower = file.to_lowercase();
-                            let asset = if lower.ends_with(".stl") || lower.ends_with(".obj") {
-                                asset.with_albedo_factor(c.0)
-                            } else {
-                                asset
-                            };
-                            rec.log_static(path, &asset)?;
-                        }
-                        Err(e) => eprintln!("viewer: cannot load mesh {file}: {e}"),
-                    }
-                }
+        // Draw what is new or changed.
+        for (owner, fp) in now {
+            if self.drawn.contains_key(&owner) {
+                continue;
             }
-        }
-
-        // Geoms: terrain (static, in the world) and object shapes (move with their body).
-        let gm = &model.geoms;
-        for g in 0..gm.body.len() {
-            let path = if gm.body[g] == WORLD {
-                format!("world/terrain/{g}")
-            } else if has_visual(gm.body[g]) {
-                continue; // the body's own look covers it
-            } else {
-                format!("world/bodies/{}/geom/{g}", b.name[gm.body[g]])
+            let mut st = Static {
+                rec: &self.rec,
+                paths: Vec::new(),
             };
-            match &gm.shape[g] {
-                GeomShape::Box { half } => {
-                    rec.log_static(
-                        path.as_str(),
-                        &Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g])),
-                    )?;
-                    rec.log_static(
-                        path,
-                        &Boxes3D::from_half_sizes([f3(*half)])
-                            .with_colors([color(gm.rgba[g])])
-                            .with_fill_mode(FillMode::Solid),
-                    )?;
-                }
-                GeomShape::Heightfield {
-                    nx,
-                    ny,
-                    cell,
-                    heights,
-                } => {
-                    rec.log_static(path.as_str(), &Transform3D::from_translation(f3(gm.pos[g])))?;
-                    rec.log_static(path, &heightfield_mesh(*nx, *ny, *cell, heights))?;
-                }
+            if owner.is_empty() {
+                log_terrain(&mut st, model)?;
+            } else {
+                log_body(&mut st, model, model.body_id(&owner).unwrap())?;
             }
+            self.drawn.insert(owner, (fp, st.paths));
         }
-
-        if let Some(g) = model.ground {
-            rec.log_static("world/ground", &checker_floor(g.height as f32))?;
-        }
-        Ok(Self { rec })
+        Ok(())
     }
 
     /// Log the current state. Call `forward(model, data)` (or `step`) first so poses and
@@ -254,6 +192,179 @@ impl Viewer {
         rec.log("plots/energy/total", &Scalars::new([kinetic + potential]))?;
         Ok(())
     }
+}
+
+/// Everything that decides how body `b` looks.
+fn body_fingerprint(model: &Model, b: usize) -> String {
+    let sp = &model.spheres;
+    let v = &model.visuals;
+    let gm = &model.geoms;
+    let spheres: Vec<_> = (0..sp.body.len())
+        .filter(|&s| sp.body[s] == b)
+        .map(|s| (sp.pos[s], sp.radius[s]))
+        .collect();
+    let visuals: Vec<_> = (0..v.body.len())
+        .filter(|&k| v.body[k] == b)
+        .map(|k| (v.pos[k], v.quat[k], &v.shape[k], v.rgba[k]))
+        .collect();
+    let geoms: Vec<_> = (0..gm.body.len())
+        .filter(|&g| gm.body[g] == b)
+        .map(|g| (gm.pos[g], gm.quat[g], &gm.shape[g], gm.rgba[g]))
+        .collect();
+    let bd = &model.bodies;
+    format!(
+        "{:?}{:?}{spheres:?}{visuals:?}{geoms:?}",
+        bd.mass[b], bd.ipos[b]
+    )
+}
+
+/// Everything that decides how the terrain and floor look.
+fn terrain_fingerprint(model: &Model) -> String {
+    let gm = &model.geoms;
+    let terrain: Vec<_> = (0..gm.body.len())
+        .filter(|&g| gm.body[g] == WORLD)
+        .map(|g| (gm.pos[g], gm.quat[g], &gm.shape[g], gm.rgba[g]))
+        .collect();
+    format!("{terrain:?}{:?}", model.ground.map(|g| g.height))
+}
+
+/// Shapes attached to body `body`: its visuals (or a debug ball at the centre of mass),
+/// collision spheres, and object boxes.
+fn log_body(st: &mut Static, model: &Model, body: usize) -> RecordingStreamResult<()> {
+    let b = &model.bodies;
+    let name = &b.name[body];
+    let has_visual = model.visuals.body.contains(&body);
+    if !has_visual && b.mass[body] > 0.0 {
+        // Debug look: a ball at the centre of mass, volume ∝ mass.
+        let radius = 0.04 * b.mass[body].max(0.01).cbrt();
+        st.log(
+            format!("world/bodies/{name}/com"),
+            &Ellipsoids3D::from_centers_and_radii([f3(b.ipos[body])], [radius as f32])
+                .with_colors([Color::from_u32(PALETTE[body % PALETTE.len()])])
+                .with_fill_mode(FillMode::Solid),
+        )?;
+    }
+    // Collision spheres; see-through when the body has a real look.
+    let sp = &model.spheres;
+    let mine: Vec<usize> = (0..sp.body.len()).filter(|&s| sp.body[s] == body).collect();
+    if !mine.is_empty() {
+        let c = if has_visual { 0x22222260 } else { 0x333333FF };
+        st.log(
+            format!("world/bodies/{name}/spheres"),
+            &Ellipsoids3D::from_centers_and_radii(
+                mine.iter().map(|&s| f3(sp.pos[s])),
+                mine.iter().map(|&s| sp.radius[s] as f32),
+            )
+            .with_colors([Color::from_u32(c)])
+            .with_fill_mode(FillMode::Solid),
+        )?;
+    }
+
+    // Visuals: each one a child entity, placed in the body's frame.
+    let v = &model.visuals;
+    for (i, k) in (0..v.body.len()).filter(|&k| v.body[k] == body).enumerate() {
+        let path = format!("world/bodies/{name}/visual/{i}");
+        let place = Transform3D::from_translation_rotation(f3(v.pos[k]), quat(v.quat[k]));
+        let c = color(v.rgba[k]);
+        match &v.shape[k] {
+            VisualShape::Box { half } => st.shape(
+                path,
+                place,
+                &Boxes3D::from_half_sizes([f3(*half)])
+                    .with_colors([c])
+                    .with_fill_mode(FillMode::Solid),
+            )?,
+            VisualShape::Sphere { radius } => st.shape(
+                path,
+                place,
+                &Ellipsoids3D::from_radii([*radius as f32])
+                    .with_colors([c])
+                    .with_fill_mode(FillMode::Solid),
+            )?,
+            VisualShape::Cylinder { radius, length } => st.shape(
+                path,
+                place,
+                &Cylinders3D::from_lengths_and_radii([*length as f32], [*radius as f32])
+                    .with_colors([c])
+                    .with_fill_mode(FillMode::Solid),
+            )?,
+            VisualShape::Capsule { radius, length } => st.shape(
+                path,
+                place,
+                &Capsules3D::from_lengths_and_radii([*length as f32], [*radius as f32])
+                    .with_translations([[0.0, 0.0, -0.5 * *length as f32]])
+                    .with_colors([c])
+                    .with_fill_mode(FillMode::Solid),
+            )?,
+            VisualShape::Mesh { path: file, scale } => match Asset3D::from_file_path(file) {
+                Ok(asset) => {
+                    // STL/OBJ carry no colour of their own: use the model's.
+                    let lower = file.to_lowercase();
+                    let asset = if lower.ends_with(".stl") || lower.ends_with(".obj") {
+                        asset.with_albedo_factor(c.0)
+                    } else {
+                        asset
+                    };
+                    st.shape(path, place.with_scale(f3(*scale)), &asset)?;
+                }
+                Err(e) => eprintln!("viewer: cannot load mesh {file}: {e}"),
+            },
+        }
+    }
+
+    // Object boxes (crates), unless the body's own look covers them.
+    let gm = &model.geoms;
+    if !has_visual {
+        for (i, g) in (0..gm.body.len())
+            .filter(|&g| gm.body[g] == body)
+            .enumerate()
+        {
+            if let GeomShape::Box { half } = &gm.shape[g] {
+                st.shape(
+                    format!("world/bodies/{name}/geom/{i}"),
+                    Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g])),
+                    &Boxes3D::from_half_sizes([f3(*half)])
+                        .with_colors([color(gm.rgba[g])])
+                        .with_fill_mode(FillMode::Solid),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Terrain (static boxes and heightfields) and the floor.
+fn log_terrain(st: &mut Static, model: &Model) -> RecordingStreamResult<()> {
+    let gm = &model.geoms;
+    for (i, g) in (0..gm.body.len())
+        .filter(|&g| gm.body[g] == WORLD)
+        .enumerate()
+    {
+        let path = format!("world/terrain/{i}");
+        match &gm.shape[g] {
+            GeomShape::Box { half } => st.shape(
+                path,
+                Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g])),
+                &Boxes3D::from_half_sizes([f3(*half)])
+                    .with_colors([color(gm.rgba[g])])
+                    .with_fill_mode(FillMode::Solid),
+            )?,
+            GeomShape::Heightfield {
+                nx,
+                ny,
+                cell,
+                heights,
+            } => st.shape(
+                path,
+                Transform3D::from_translation(f3(gm.pos[g])),
+                &heightfield_mesh(*nx, *ny, *cell, heights),
+            )?,
+        }
+    }
+    if let Some(g) = model.ground {
+        st.log("world/ground".into(), &checker_floor(g.height as f32))?;
+    }
+    Ok(())
 }
 
 /// A 20 m × 20 m checkerboard (0.5 m squares), so motion over the floor is easy to see.

@@ -10,8 +10,11 @@ pub mod math;
 pub mod mjcf;
 pub mod model;
 pub mod models;
+#[cfg(feature = "gui")]
+pub mod panel;
 #[cfg(feature = "rl")]
 pub mod rl;
+pub mod sandbox;
 pub mod scene;
 pub mod tasks;
 pub mod urdf;

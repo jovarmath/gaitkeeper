@@ -14,6 +14,8 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/collision.rs` | Where spheres touch the ground plane, boxes and heightfields. |
 | `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
 | `src/scene.rs` | The same as text, one item per line (`ball pos=1,0,0.5 radius=0.1`): scene files and `--add`. |
+| `src/sandbox.rs` | A running world you change while it runs: add, remove, throw, pause, reset, save. |
+| `src/panel.rs` | A control window for the sandbox, beside the Rerun viewer (`--features gui`). |
 | `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
 | `src/gpu.rs` | `GpuBatch` (feature `gpu`): WGSL compute shader generated from the model. |
 | `src/urdf.rs` | Load a robot from a URDF file: physics, collision shapes, and visual meshes. |
@@ -156,6 +158,27 @@ mass matrix, as MuJoCo does.
 **Joint limits** (`model.set_joint_range`, read from URDF `<limit>`) are soft stops: past a
 limit, a critically damped spring scaled by the joint's own inertia pushes back, settling in
 about `model.limit_timeconst` (0.02 s) for any robot.
+
+## Changing the world while it runs
+
+```bash
+cargo run --release --example robot --features viz            # type commands in the terminal
+cargo run --release --example robot --features gui -- --gui   # plus a control panel
+```
+
+In the terminal, type `help`. Any scene item adds it (`ball pos=0,0,2 radius=0.2`); also
+`throw speed=8`, `list`, `remove ball1`, `clear`, `pause`, `play`, `reset`,
+`save my.scene` (to start from it next time with `--world my.scene`) and `load my.scene`.
+
+The `--gui` panel is a separate window, next to Rerun's: forms for every kind of item, a
+throw button with speed/size/mass sliders, the list of what was added with remove buttons,
+and save/load. Rerun itself is not modified: it can only display, so the panel sends text
+commands to the simulation, which logs the changes to Rerun.
+
+Underneath it is `sandbox::Sandbox` (no extra dependencies): the robot plus a list of scene
+items. A change rebuilds the model and carries every body's position and velocity over by
+name, so nothing jumps; the viewer re-sends only what changed. Drive it from your own code
+with `sb.command("...")`.
 
 ## Scenes: describing an environment in text
 
