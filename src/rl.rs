@@ -1,4 +1,4 @@
-//! PPO (Proximal Policy Optimization) with Burn, for the vectorized `QuadrupedWalk` env.
+//! PPO (Proximal Policy Optimization) with Burn, for any `VecEnv` (any robot, any `Task`).
 //! Enable with `--features rl`.
 //!
 //! One training iteration:
@@ -9,7 +9,7 @@
 //!    stops the policy from changing too much in one iteration.
 
 use crate::batch::BatchSim;
-use crate::envs::{ACT, OBS, QuadrupedWalk};
+use crate::envs::{Task, VecEnv};
 use burn::module::Param;
 use burn::nn::{Linear, LinearConfig};
 use burn::optim::{
@@ -33,9 +33,9 @@ pub struct ActorCritic {
 }
 
 impl ActorCritic {
-    pub fn new(hidden: &[usize], init_std: f64, device: &Device) -> Self {
+    pub fn new(obs: usize, act: usize, hidden: &[usize], init_std: f64, device: &Device) -> Self {
         let mlp = |out: usize| {
-            let sizes: Vec<usize> = std::iter::once(OBS)
+            let sizes: Vec<usize> = std::iter::once(obs)
                 .chain(hidden.iter().copied())
                 .chain([out])
                 .collect();
@@ -44,9 +44,9 @@ impl ActorCritic {
                 .map(|w| LinearConfig::new(w[0], w[1]).init(device))
                 .collect()
         };
-        let log_std = Tensor::<1>::full([ACT], init_std.ln(), device);
+        let log_std = Tensor::<1>::full([act], init_std.ln(), device);
         Self {
-            actor: mlp(ACT),
+            actor: mlp(act),
             critic: mlp(1),
             log_std: Param::from_tensor(log_std),
         }
@@ -60,12 +60,12 @@ impl ActorCritic {
         })
     }
 
-    /// Mean action for each observation: `[.., OBS]` → `[.., ACT]`.
+    /// Mean action for each observation: `[.., obs]` → `[.., act]`.
     pub fn action_mean<const D: usize>(&self, obs: Tensor<D>) -> Tensor<D> {
         Self::run(&self.actor, obs)
     }
 
-    /// Predicted future reward: `[.., OBS]` → `[.., 1]`.
+    /// Predicted future reward: `[.., obs]` → `[.., 1]`.
     pub fn value<const D: usize>(&self, obs: Tensor<D>) -> Tensor<D> {
         Self::run(&self.critic, obs)
     }
@@ -76,17 +76,18 @@ impl ActorCritic {
 }
 
 /// Log-probability of `actions` under a Gaussian with `mean` and `log_std`, summed over
-/// action dimensions (the last one): `[.., ACT]` → `[.., 1]`.
+/// action dimensions (the last one): `[.., act]` → `[.., 1]`.
 fn gaussian_log_prob<const D: usize>(
     actions: Tensor<D>,
     mean: Tensor<D>,
     log_std: Tensor<1>,
 ) -> Tensor<D> {
+    let act = log_std.dims()[0];
     let log_std = log_std.unsqueeze::<D>(); // [1, .., ACT], broadcast over the batch
     let z = (actions - mean) / log_std.clone().exp();
     (z.square().mul_scalar(-0.5) - log_std)
         .sum_dim(D - 1)
-        .sub_scalar(ACT as f64 * 0.5 * (2.0 * std::f64::consts::PI).ln())
+        .sub_scalar(act as f64 * 0.5 * (2.0 * std::f64::consts::PI).ln())
 }
 
 /// Split a minibatch `[rows, cols]` into `[chunks, rows / chunks, cols]`.
@@ -122,19 +123,24 @@ pub struct ObsNorm {
 }
 
 impl ObsNorm {
-    pub fn new() -> Self {
+    pub fn new(obs: usize) -> Self {
         Self {
-            mean: vec![0.0; OBS],
-            var: vec![1.0; OBS],
+            mean: vec![0.0; obs],
+            var: vec![1.0; obs],
             count: 1e-4,
         }
     }
 
-    /// Merge the statistics of a batch (`n * OBS`) in (parallel Welford update).
+    pub fn dim(&self) -> usize {
+        self.mean.len()
+    }
+
+    /// Merge the statistics of a batch (`n * dim`) in (parallel Welford update).
     pub fn update(&mut self, batch: &[f32]) {
-        let n = (batch.len() / OBS) as f64;
-        for i in 0..OBS {
-            let col = batch.iter().skip(i).step_by(OBS).map(|&x| x as f64);
+        let d = self.dim();
+        let n = (batch.len() / d) as f64;
+        for i in 0..d {
+            let col = batch.iter().skip(i).step_by(d).map(|&x| x as f64);
             let mean = col.clone().sum::<f64>() / n;
             let var = col.map(|x| (x - mean).powi(2)).sum::<f64>() / n;
             let total = self.count + n;
@@ -149,8 +155,9 @@ impl ObsNorm {
 
     /// Normalize in place, clipped to ±5 standard deviations.
     pub fn apply(&self, obs: &mut [f32]) {
+        let d = self.dim();
         for (k, x) in obs.iter_mut().enumerate() {
-            let i = k % OBS;
+            let i = k % d;
             *x = (((*x as f64 - self.mean[i]) / (self.var[i] + 1e-8).sqrt()).clamp(-5.0, 5.0))
                 as f32;
         }
@@ -186,7 +193,7 @@ impl ObsNorm {
                 .collect()
         };
         let (mean, var, count) = (parse(), parse(), parse());
-        if mean.len() != OBS || var.len() != OBS || count.len() != 1 {
+        if mean.is_empty() || mean.len() != var.len() || count.len() != 1 {
             return Err(std::io::Error::other("bad normalizer file"));
         }
         Ok(Self {
@@ -194,12 +201,6 @@ impl ObsNorm {
             var,
             count: count[0],
         })
-    }
-}
-
-impl Default for ObsNorm {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -250,7 +251,8 @@ impl Default for PpoConfig {
 #[derive(Debug, Clone, Default)]
 pub struct IterStats {
     pub mean_reward: f64,
-    pub mean_speed: f64,
+    /// The task's `info_names` metrics, averaged over the rollout.
+    pub info: Vec<(String, f64)>,
     pub falls_per_episode: f64,
     pub mean_episode_len: f64,
     pub policy_loss: f64,
@@ -264,10 +266,22 @@ pub struct IterStats {
     pub update_secs: f64,
 }
 
+impl IterStats {
+    /// A task metric by name (NaN if the task does not report it).
+    pub fn info(&self, name: &str) -> f64 {
+        self.info
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or(f64::NAN, |&(_, v)| v)
+    }
+}
+
 pub struct Ppo {
     pub cfg: PpoConfig,
     pub model: ActorCritic,
     pub norm: ObsNorm,
+    obs_size: usize,
+    act_size: usize,
     optim: ModuleOptimizer,
     lr: f64,
     /// Plain device for rollouts; `train_device` adds gradient tracking for updates.
@@ -297,9 +311,11 @@ fn to_vec(t: Tensor<2>) -> Vec<f32> {
 }
 
 impl Ppo {
-    pub fn new(cfg: PpoConfig, device: Device) -> Self {
+    /// A fresh policy for `obs_size` inputs and `act_size` outputs (`Ppo::for_env` reads them
+    /// from an env).
+    pub fn new(cfg: PpoConfig, obs_size: usize, act_size: usize, device: Device) -> Self {
         let train_device = device.clone().autodiff();
-        let model = ActorCritic::new(&cfg.hidden, cfg.init_std, &train_device);
+        let model = ActorCritic::new(obs_size, act_size, &cfg.hidden, cfg.init_std, &train_device);
         let optim = AdamConfig::new()
             .with_grad_clipping(Some(GradientClippingConfig::Norm(cfg.max_grad_norm)))
             .init();
@@ -307,7 +323,9 @@ impl Ppo {
             lr: cfg.learning_rate,
             cfg,
             model,
-            norm: ObsNorm::new(),
+            norm: ObsNorm::new(obs_size),
+            obs_size,
+            act_size,
             optim,
             device,
             train_device,
@@ -316,12 +334,21 @@ impl Ppo {
         }
     }
 
+    /// A fresh policy sized for `env`'s task.
+    pub fn for_env<S: BatchSim, T: Task>(
+        cfg: PpoConfig,
+        env: &VecEnv<S, T>,
+        device: Device,
+    ) -> Self {
+        Self::new(cfg, env.task.obs_size(), env.task.action_size(), device)
+    }
+
     /// Mean actions (no exploration noise) for raw observations: what to run after training.
     pub fn act_deterministic(&self, raw_obs: &[f32]) -> Vec<f32> {
         let mut obs = raw_obs.to_vec();
         self.norm.apply(&mut obs);
         let policy = self.model.valid();
-        to_vec(policy.action_mean(to_tensor(obs, OBS, &self.device)))
+        to_vec(policy.action_mean(to_tensor(obs, self.obs_size, &self.device)))
     }
 
     /// Save the network (`<path>.bpk`) and the observation normalizer (`<path>.norm`).
@@ -335,24 +362,51 @@ impl Ppo {
             .map_err(|e| e.to_string())
     }
 
-    /// Load a policy saved with `save` (built with the same `hidden` sizes).
-    pub fn load(cfg: PpoConfig, device: Device, path: &str) -> Result<Self, String> {
-        let mut ppo = Self::new(cfg, device);
-        ppo.model = ppo.model.load_file(format!("{path}.bpk"));
-        ppo.norm = ObsNorm::load(&format!("{path}.norm")).map_err(|e| e.to_string())?;
+    /// Load a policy saved with `save`, for `env`'s task (same `hidden` sizes as in training).
+    pub fn load<S: BatchSim, T: Task>(
+        cfg: PpoConfig,
+        env: &VecEnv<S, T>,
+        device: Device,
+        path: &str,
+    ) -> Result<Self, String> {
+        let mut ppo = Self::for_env(cfg, env, device);
+        let norm =
+            ObsNorm::load(&format!("{path}.norm")).map_err(|e| format!("{path}.norm: {e}"))?;
+        if norm.dim() != ppo.obs_size {
+            return Err(format!(
+                "{path} was trained with {} observations, this task has {}",
+                norm.dim(),
+                ppo.obs_size
+            ));
+        }
+        ppo.norm = norm;
+        let bpk = format!("{path}.bpk");
+        if !std::path::Path::new(&bpk).exists() {
+            return Err(format!("{bpk} not found"));
+        }
+        ppo.model = ppo.model.load_file(bpk);
         Ok(ppo)
     }
 
     /// Run one PPO iteration: collect a rollout from `env`, then update the networks.
-    pub fn iterate<S: BatchSim>(&mut self, env: &mut QuadrupedWalk<S>) -> IterStats {
+    pub fn iterate<S: BatchSim, T: Task>(&mut self, env: &mut VecEnv<S, T>) -> IterStats {
         let start = Instant::now();
         let (n, t_max) = (env.n_envs(), self.cfg.horizon);
+        let (obs_n, act_n) = (self.obs_size, self.act_size);
+        assert_eq!(
+            (env.task.obs_size(), env.task.action_size()),
+            (obs_n, act_n),
+            "this policy was made for a different task"
+        );
+        let info_names = env.task.info_names();
+        let mut info_sum = vec![0.0f64; info_names.len()];
+        let mut info_count = vec![0usize; info_names.len()];
         if self.episode_len.len() != n {
             self.episode_len = vec![0; n];
         }
         let mut roll = Rollout {
-            obs: Vec::with_capacity(t_max * n * OBS),
-            actions: Vec::with_capacity(t_max * n * ACT),
+            obs: Vec::with_capacity(t_max * n * obs_n),
+            actions: Vec::with_capacity(t_max * n * act_n),
             log_probs: Vec::with_capacity(t_max * n),
             values: Vec::with_capacity(t_max * n),
             rewards: Vec::with_capacity(t_max * n),
@@ -369,9 +423,10 @@ impl Ppo {
             self.norm.update(&env.obs);
             let mut obs = env.obs.clone();
             self.norm.apply(&mut obs);
-            let obs_t = to_tensor(obs.clone(), OBS, &self.device);
+            let obs_t = to_tensor(obs.clone(), obs_n, &self.device);
             let mean = policy.action_mean(obs_t.clone());
-            let noise = Tensor::<2>::random([n, ACT], Distribution::Normal(0.0, 1.0), &self.device);
+            let noise =
+                Tensor::<2>::random([n, act_n], Distribution::Normal(0.0, 1.0), &self.device);
             let actions = mean.clone() + noise * std.clone().unsqueeze::<2>();
             let log_prob = gaussian_log_prob(actions.clone(), mean, policy.log_std());
             let values = to_vec(policy.value(obs_t));
@@ -382,8 +437,13 @@ impl Ppo {
             let dones: Vec<bool> = (0..n).map(|e| r.terminated[e] || r.truncated[e]).collect();
             stats.mean_reward +=
                 rewards.iter().map(|&x| x as f64).sum::<f64>() / (n * t_max) as f64;
-            stats.mean_speed +=
-                r.forward_speed.iter().map(|&x| x as f64).sum::<f64>() / (n * t_max) as f64;
+            // Task metrics: averaged over envs and steps, skipping NaN ("nothing to report").
+            for (k, &x) in r.info.iter().enumerate() {
+                if x.is_finite() {
+                    info_sum[k % info_names.len()] += x as f64;
+                    info_count[k % info_names.len()] += 1;
+                }
+            }
             falls += r.terminated.iter().filter(|&&x| x).count();
 
             // Timeouts are not real endings: add the value of the state we stopped in,
@@ -392,10 +452,10 @@ impl Ppo {
             if !truncated.is_empty() {
                 let mut fin: Vec<f32> = truncated
                     .iter()
-                    .flat_map(|&e| env.final_obs[e * OBS..(e + 1) * OBS].to_vec())
+                    .flat_map(|&e| env.final_obs[e * obs_n..(e + 1) * obs_n].to_vec())
                     .collect();
                 self.norm.apply(&mut fin);
-                let v = to_vec(policy.value(to_tensor(fin, OBS, &self.device)));
+                let v = to_vec(policy.value(to_tensor(fin, obs_n, &self.device)));
                 for (k, &e) in truncated.iter().enumerate() {
                     rewards[e] += (self.cfg.gamma as f32) * v[k];
                 }
@@ -418,7 +478,7 @@ impl Ppo {
         }
         let mut last_obs = env.obs.clone();
         self.norm.apply(&mut last_obs);
-        let last_values = to_vec(policy.value(to_tensor(last_obs, OBS, &self.device)));
+        let last_values = to_vec(policy.value(to_tensor(last_obs, obs_n, &self.device)));
         let rollout_secs = start.elapsed().as_secs_f64();
 
         // ---- 2. Advantages: GAE(λ), walking backwards in time ----
@@ -452,8 +512,8 @@ impl Ppo {
         let update_start = Instant::now();
         let dev = &self.train_device;
         let total = n * t_max;
-        let obs_t = to_tensor(roll.obs, OBS, dev);
-        let act_t = to_tensor(roll.actions, ACT, dev);
+        let obs_t = to_tensor(roll.obs, obs_n, dev);
+        let act_t = to_tensor(roll.actions, act_n, dev);
         let logp_t = to_tensor(roll.log_probs, 1, dev);
         let adv_t = to_tensor(adv, 1, dev);
         let ret_t = to_tensor(returns, 1, dev);
@@ -541,11 +601,99 @@ impl Ppo {
             self.finished_lens.iter().map(|&x| x as f64).sum::<f64>()
                 / self.finished_lens.len() as f64
         };
-        stats.env_steps_per_sec = (total * env.cfg.substeps) as f64 / rollout_secs;
+        stats.env_steps_per_sec = (total * env.task.substeps()) as f64 / rollout_secs;
+        stats.info = info_names
+            .into_iter()
+            .zip(info_sum.iter().zip(&info_count))
+            .map(|(name, (&s, &c))| (name, if c > 0 { s / c as f64 } else { f64::NAN }))
+            .collect();
         stats.rollout_secs = rollout_secs;
         stats.update_secs = update_start.elapsed().as_secs_f64();
         stats
     }
+}
+
+// ---------------------------------------------------------------------------
+// Training loop
+// ---------------------------------------------------------------------------
+
+/// Train for `iters` iterations: prints a progress line per iteration, logs everything to
+/// `<out>.csv`, and saves the policy to `<out>.bpk` / `<out>.norm` every 50 iterations and
+/// at the end. The task's `info_names` metrics get their own columns.
+pub fn train<S: BatchSim, T: Task>(
+    ppo: &mut Ppo,
+    env: &mut VecEnv<S, T>,
+    iters: usize,
+    out: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    if let Some(dir) = std::path::Path::new(out).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let names = env.task.info_names();
+    let mut csv = std::fs::File::create(format!("{out}.csv"))?;
+    writeln!(
+        csv,
+        "iter,seconds,mean_reward,episode_len,falls_per_episode,policy_loss,value_loss,kl,lr,action_std{}",
+        names.iter().map(|n| format!(",{n}")).collect::<String>()
+    )?;
+    println!(
+        "{:>5} {:>7} {:>8} {:>7} {:>6} {:>8} {:>6}{} {:>10} {:>13}",
+        "iter",
+        "time",
+        "reward",
+        "ep_len",
+        "falls",
+        "v_loss",
+        "std",
+        names
+            .iter()
+            .map(|n| format!(" {n:>10.10}"))
+            .collect::<String>(),
+        "steps/s",
+        "rollout/upd"
+    );
+    let start = Instant::now();
+    for it in 1..=iters {
+        let s = ppo.iterate(env);
+        let secs = start.elapsed().as_secs_f64();
+        println!(
+            "{it:>5} {secs:>6.0}s {:>8.3} {:>7.0} {:>6.2} {:>8.4} {:>6.3}{} {:>10.0} {:>6.2}s/{:.2}s",
+            s.mean_reward,
+            s.mean_episode_len,
+            s.falls_per_episode,
+            s.value_loss,
+            s.action_std,
+            s.info
+                .iter()
+                .map(|(_, v)| format!(" {v:>10.3}"))
+                .collect::<String>(),
+            s.env_steps_per_sec,
+            s.rollout_secs,
+            s.update_secs
+        );
+        writeln!(
+            csv,
+            "{it},{secs:.1},{},{},{},{},{},{},{},{}{}",
+            s.mean_reward,
+            s.mean_episode_len,
+            s.falls_per_episode,
+            s.policy_loss,
+            s.value_loss,
+            s.kl,
+            s.learning_rate,
+            s.action_std,
+            s.info
+                .iter()
+                .map(|(_, v)| format!(",{v}"))
+                .collect::<String>()
+        )?;
+        if it % 50 == 0 || it == iters {
+            ppo.save(out)?;
+        }
+    }
+    println!("saved policy to {out}.bpk / {out}.norm");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -555,6 +703,7 @@ mod tests {
     #[test]
     fn gaussian_log_prob_matches_formula() {
         let device = Device::flex();
+        const ACT: usize = 12;
         let a = Tensor::<2>::from_floats([[0.5; ACT]], &device);
         let mean = Tensor::<2>::zeros([1, ACT], &device);
         let log_std = Tensor::<1>::full([ACT], 0.0f32, &device); // std = 1
@@ -565,10 +714,10 @@ mod tests {
 
     #[test]
     fn obs_norm_learns_mean_and_variance() {
-        let mut norm = ObsNorm::new();
+        let mut norm = ObsNorm::new(5);
         // Column i has values {i, i + 2}: mean i + 1, variance 1.
         let batch: Vec<f32> = (0..2)
-            .flat_map(|k| (0..OBS).map(move |i| (i + 2 * k) as f32))
+            .flat_map(|k| (0..5).map(move |i| (i + 2 * k) as f32))
             .collect();
         for _ in 0..10 {
             norm.update(&batch);
@@ -580,12 +729,12 @@ mod tests {
     #[test]
     fn ppo_improves_a_tiny_problem() {
         // Smoke test on CPU: a few iterations with few envs must run and change the policy.
-        use crate::envs::{WalkConfig, walk_model};
-        let cfg = WalkConfig {
+        use crate::tasks::walk::QuadrupedWalk;
+        let task = QuadrupedWalk {
             max_episode_steps: 50,
             ..Default::default()
         };
-        let mut env = QuadrupedWalk::new(crate::CpuBatch::new(walk_model(&cfg), 16), cfg);
+        let mut env = VecEnv::new(crate::CpuBatch::new(task.model(), 16), task, 0);
         let ppo_cfg = PpoConfig {
             horizon: 8,
             epochs: 2,
@@ -593,7 +742,7 @@ mod tests {
             hidden: vec![32],
             ..Default::default()
         };
-        let mut ppo = Ppo::new(ppo_cfg, Device::flex());
+        let mut ppo = Ppo::for_env(ppo_cfg, &env, Device::flex());
         let before = ppo.act_deterministic(&env.obs);
         for _ in 0..3 {
             let s = ppo.iterate(&mut env);
@@ -601,6 +750,7 @@ mod tests {
                 s.policy_loss.is_finite() && s.value_loss.is_finite(),
                 "{s:?}"
             );
+            assert!(s.info("speed").is_finite(), "{s:?}");
         }
         let after = ppo.act_deterministic(&env.obs);
         assert!(

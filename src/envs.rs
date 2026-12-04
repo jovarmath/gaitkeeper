@@ -1,302 +1,452 @@
-//! Learning environments built on any `BatchSim` (CPU or GPU), vectorized over all envs.
+//! Learning environments: write a [`Task`], and [`VecEnv`] runs it in thousands of copies of
+//! any robot on any [`BatchSim`] backend (CPU or GPU).
+//!
+//! A task decides four things; everything else (stepping, kinematics, episode resets, time
+//! limits) is done here:
+//!
+//! | `Task` method   | Question it answers |
+//! |-----------------|---------------------|
+//! | `apply_action`  | How do the policy's numbers in [-1, 1] drive the motors (`ctrl`)? |
+//! | `observe`       | What does the policy see? |
+//! | `evaluate`      | How good was this step (reward), and did the episode end (fell)? |
+//! | `reset`         | Where does a new episode start? |
+//!
+//! See `tasks::walk` for a full example, and `examples/cartpole.rs` for one built from a URDF.
 
 use crate::batch::BatchSim;
-use crate::math::{quat_from_axis_angle, quat_rotate};
-use crate::models::{
-    QUADRUPED_KD, QUADRUPED_KP, QUADRUPED_STAND, QUADRUPED_TORQUE_LIMIT, quadruped,
-};
+use crate::kinematics::{fwd_position, fwd_velocity};
+use crate::math::{Vec3, add, cross, quat_rotate};
 use crate::{Data, Model};
+use rayon::prelude::*;
 
-/// Settings for `QuadrupedWalk`.
+/// What a task can look at: the robot's state *after* a control step, with kinematics done.
+pub struct Ctx<'a> {
+    pub model: &'a Model,
+    /// `qpos`, `qvel`, `ctrl`, plus body poses (`xpos`, `xquat`), velocities (`cvel`) and
+    /// collision-sphere positions (`sphere_xpos`). Forces are not computed.
+    pub data: &'a Data,
+    /// The action just applied (clamped to [-1, 1]); zeros right after a reset.
+    pub action: &'a [f32],
+    /// The action before that.
+    pub prev_action: &'a [f32],
+    /// Policy steps since the episode started (1 after the first step).
+    pub step: u32,
+    /// Seconds per policy step.
+    pub control_dt: f64,
+}
+
+impl Ctx<'_> {
+    /// Seconds since the episode started.
+    pub fn time(&self) -> f64 {
+        self.step as f64 * self.control_dt
+    }
+
+    /// A world vector `v` seen from body `b`'s frame.
+    pub fn to_body_frame(&self, b: usize, v: Vec3) -> Vec3 {
+        let q = self.data.xquat[b];
+        quat_rotate([q[0], -q[1], -q[2], -q[3]], v)
+    }
+
+    /// World "down" seen from body `b`: (0, 0, −1) when it is level. Tells a policy its tilt.
+    pub fn gravity_in_body(&self, b: usize) -> Vec3 {
+        self.to_body_frame(b, [0.0, 0.0, -1.0])
+    }
+
+    /// World velocity of a point fixed to body `b`, given in world coordinates.
+    pub fn point_velocity(&self, b: usize, world_point: Vec3) -> Vec3 {
+        let v = self.data.cvel[b]; // [ω; velocity of the point at the world origin]
+        add([v[3], v[4], v[5]], cross([v[0], v[1], v[2]], world_point))
+    }
+
+    /// Angular velocity of body `b` in the world frame.
+    pub fn angular_velocity(&self, b: usize) -> Vec3 {
+        let v = self.data.cvel[b];
+        [v[0], v[1], v[2]]
+    }
+
+    /// World velocity of collision sphere `s`'s centre.
+    pub fn sphere_velocity(&self, s: usize) -> Vec3 {
+        self.point_velocity(self.model.spheres.body[s], self.data.sphere_xpos[s])
+    }
+
+    /// Gap between sphere `s` and the ground (negative = pressed in). `inf` without ground.
+    pub fn sphere_clearance(&self, s: usize) -> f64 {
+        match self.model.ground {
+            Some(g) => self.data.sphere_xpos[s][2] - self.model.spheres.radius[s] - g.height,
+            None => f64::INFINITY,
+        }
+    }
+
+    /// Is sphere `s` touching the ground (within 2 mm)?
+    pub fn in_contact(&self, s: usize) -> bool {
+        self.sphere_clearance(s) < 2e-3
+    }
+
+    /// The force actuator `i` produces right now (same formula as the simulator).
+    pub fn actuator_force(&self, i: usize) -> f64 {
+        let (m, d) = (self.model, self.data);
+        let a = &m.actuators;
+        let jnt = a.joint[i];
+        let q = d.qpos[m.joints.qpos_adr[jnt]];
+        let v = d.qvel[m.joints.dof_adr[jnt]];
+        (a.gain[i] * d.ctrl[i] - a.kp[i] * q - a.kd[i] * v)
+            .clamp(-a.force_limit[i], a.force_limit[i])
+    }
+}
+
+/// The result of `Task::evaluate` for one step.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Outcome {
+    pub reward: f32,
+    /// The episode really ended (fell, failed, succeeded...): no future reward.
+    pub terminated: bool,
+}
+
+/// A small, fast random number generator (SplitMix64). Each env has its own.
 #[derive(Debug, Clone)]
-pub struct WalkConfig {
-    /// Physics timestep (s).
-    pub sim_dt: f64,
-    /// Physics steps per policy decision. Control rate = 1 / (sim_dt · substeps).
-    pub substeps: usize,
-    /// Forward speed to learn (m/s, along the torso's x axis).
-    pub target_speed: f64,
-    /// Actions in [-1, 1] are scaled by this (rad) and added to the standing pose.
-    pub action_scale: f64,
-    /// Episode length in policy steps before a timeout.
-    pub max_episode_steps: u32,
-    /// Steps per second of the gait clock given to the policy.
-    pub gait_frequency: f64,
-    pub seed: u64,
-}
+pub struct Rng(u64);
 
-impl Default for WalkConfig {
-    fn default() -> Self {
-        Self {
-            sim_dt: 1e-3,
-            substeps: 20, // 50 Hz control
-            target_speed: 0.5,
-            action_scale: 0.4,
-            max_episode_steps: 1000, // 20 s
-            gait_frequency: 2.0,
-            seed: 0,
-        }
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
     }
-}
-
-/// Result of one `QuadrupedWalk::step`, one entry per env.
-#[derive(Debug, Clone, Default)]
-pub struct StepResult {
-    pub reward: Vec<f32>,
-    /// The robot fell: the episode really ended (no future reward).
-    pub terminated: Vec<bool>,
-    /// The episode hit the time limit: it was cut off, the robot was still fine.
-    pub truncated: Vec<bool>,
-    /// Forward speed (m/s) of each env this step, for logging.
-    pub forward_speed: Vec<f32>,
-}
-
-/// Teach the quadruped (`models::quadruped`) to walk forward.
-///
-/// Observation (`OBS` = 48 per env):
-/// gravity in torso frame (3), torso angular velocity × 0.25 (3), torso linear velocity (3),
-/// height − 0.3 (1), joint angles − standing pose (12), joint velocities × 0.05 (12),
-/// previous action (12), gait clock sin/cos (2).
-pub struct QuadrupedWalk<S: BatchSim> {
-    pub sim: S,
-    pub cfg: WalkConfig,
-    /// Current observation of every env, `n_envs * OBS`. Ready after `new` and `step`.
-    pub obs: Vec<f32>,
-    /// For envs that were truncated in the last `step`: their observation *before* the reset,
-    /// so the learner can estimate what the episode would still have been worth.
-    pub final_obs: Vec<f32>,
-    qpos: Vec<f64>,
-    qvel: Vec<f64>,
-    ctrl: Vec<f64>,
-    prev_action: Vec<f32>,
-    episode_step: Vec<u32>,
-    qpos0: Vec<f64>,
-    rng: u64,
-    result: StepResult,
-}
-
-pub const OBS: usize = 48;
-pub const ACT: usize = 12;
-const NQ: usize = 19;
-const NV: usize = 18;
-
-/// The model the environment expects, at the configured timestep.
-pub fn walk_model(cfg: &WalkConfig) -> Model {
-    quadruped(cfg.sim_dt)
-}
-
-impl<S: BatchSim> QuadrupedWalk<S> {
-    /// Wrap a batch built from `walk_model(&cfg)` and reset every env.
-    pub fn new(mut sim: S, cfg: WalkConfig) -> Self {
-        let model = sim.model();
-        assert_eq!(
-            (model.nq(), model.nv(), model.nu()),
-            (NQ, NV, ACT),
-            "expected the quadruped model"
-        );
-        let n = sim.n_envs();
-        let qpos0 = Data::new(model).qpos;
-        let mut env = Self {
-            obs: vec![0.0; n * OBS],
-            final_obs: vec![0.0; n * OBS],
-            qpos: vec![0.0; n * NQ],
-            qvel: vec![0.0; n * NV],
-            ctrl: vec![0.0; n * ACT],
-            prev_action: vec![0.0; n * ACT],
-            episode_step: vec![0; n],
-            qpos0,
-            rng: cfg.seed ^ 0x9E37_79B9_7F4A_7C15,
-            result: StepResult {
-                reward: vec![0.0; n],
-                terminated: vec![false; n],
-                truncated: vec![false; n],
-                forward_speed: vec![0.0; n],
-            },
-            cfg,
-            sim: {
-                sim.step(0);
-                sim
-            },
-        };
-        let all: Vec<usize> = (0..n).collect();
-        env.reset(&all);
-        // Spread episode starts out, so not every env times out on the same step.
-        for e in 0..n {
-            env.episode_step[e] = (env.random() * env.cfg.max_episode_steps as f64) as u32;
-        }
-        for e in 0..n {
-            env.write_obs(e);
-        }
-        env
-    }
-
-    pub fn n_envs(&self) -> usize {
-        self.sim.n_envs()
-    }
-
-    /// Apply `actions` (`n_envs * ACT`, roughly in [-1, 1]) for one control period.
-    pub fn step(&mut self, actions: &[f32]) -> &StepResult {
-        let n = self.n_envs();
-        assert_eq!(actions.len(), n * ACT, "actions must be n_envs * ACT");
-
-        // Actions → servo targets around the standing pose.
-        for e in 0..n {
-            for j in 0..ACT {
-                let a = actions[e * ACT + j].clamp(-1.0, 1.0) as f64;
-                self.ctrl[e * ACT + j] = QUADRUPED_STAND[j] + self.cfg.action_scale * a;
-            }
-        }
-        self.sim.set_ctrl(&self.ctrl);
-        self.sim.step(self.cfg.substeps);
-        self.sim.get_state(&mut self.qpos, &mut self.qvel);
-
-        let mut done = Vec::new();
-        for e in 0..n {
-            self.episode_step[e] += 1;
-            let action = &actions[e * ACT..(e + 1) * ACT];
-            let (reward, fell, speed) = self.reward(e, action);
-            let timeout = self.episode_step[e] >= self.cfg.max_episode_steps;
-            self.result.reward[e] = reward;
-            self.result.terminated[e] = fell;
-            self.result.truncated[e] = timeout && !fell;
-            self.result.forward_speed[e] = speed;
-            for j in 0..ACT {
-                self.prev_action[e * ACT + j] = action[j].clamp(-1.0, 1.0);
-            }
-            if self.result.truncated[e] {
-                self.write_obs(e);
-                self.final_obs[e * OBS..(e + 1) * OBS]
-                    .copy_from_slice(&self.obs[e * OBS..(e + 1) * OBS]);
-            }
-            if fell || timeout {
-                done.push(e);
-            }
-        }
-        self.reset(&done);
-        for e in 0..n {
-            self.write_obs(e);
-        }
-        &self.result
-    }
-
-    /// Reward for env `e` after a step; also whether it fell, and its forward speed.
-    fn reward(&self, e: usize, action: &[f32]) -> (f32, bool, f32) {
-        let (q, v) = (
-            &self.qpos[e * NQ..(e + 1) * NQ],
-            &self.qvel[e * NV..(e + 1) * NV],
-        );
-        let gravity = self.gravity_in_torso(e);
-        let lin = self.torso_velocity(e);
-        let (height, spin_z) = (q[2], v[5]);
-
-        // Main goal: forward speed close to the target.
-        let speed_err = lin[0] - self.cfg.target_speed;
-        let mut r = 1.0 * (-speed_err * speed_err / 0.1).exp();
-        // Keep going straight, level, at a normal height.
-        r -= 0.5 * lin[1] * lin[1] + 0.2 * spin_z * spin_z;
-        r -= 1.0 * (gravity[0] * gravity[0] + gravity[1] * gravity[1]);
-        r -= 2.0 * (height - 0.32).powi(2);
-        // Smooth, efficient motion: penalize action changes and motor torque.
-        let mut rate = 0.0;
-        let mut torque = 0.0;
-        for j in 0..ACT {
-            let da = (action[j].clamp(-1.0, 1.0) - self.prev_action[e * ACT + j]) as f64;
-            rate += da * da;
-            let tau = (QUADRUPED_KP * (self.ctrl[e * ACT + j] - q[7 + j])
-                - QUADRUPED_KD * v[6 + j])
-                .clamp(-QUADRUPED_TORQUE_LIMIT, QUADRUPED_TORQUE_LIMIT);
-            torque += tau * tau;
-        }
-        r -= 0.01 * rate + 2e-5 * torque;
-
-        // Fell: torso too low, or tilted more than 60° (gravity's down component < cos 60°).
-        let fell = height < 0.18 || -gravity[2] < 0.5 || !q.iter().chain(v).all(|x| x.is_finite());
-        if fell {
-            r -= 2.0;
-        }
-        (r as f32, fell, lin[0] as f32)
-    }
-
-    /// Put the listed envs back at the standing pose, slightly randomized.
-    fn reset(&mut self, envs: &[usize]) {
-        if envs.is_empty() {
-            return;
-        }
-        let mut q = Vec::with_capacity(envs.len() * NQ);
-        let mut v = Vec::with_capacity(envs.len() * NV);
-        for &e in envs {
-            let mut qpos = self.qpos0.clone();
-            qpos[2] += 0.03 * self.random();
-            let yaw = 0.3 * (2.0 * self.random() - 1.0);
-            qpos[3..7].copy_from_slice(&quat_from_axis_angle([0.0, 0.0, 1.0], yaw));
-            for j in 0..ACT {
-                qpos[7 + j] += 0.1 * (2.0 * self.random() - 1.0);
-            }
-            self.qpos[e * NQ..(e + 1) * NQ].copy_from_slice(&qpos);
-            self.qvel[e * NV..(e + 1) * NV].fill(0.0);
-            self.prev_action[e * ACT..(e + 1) * ACT].fill(0.0);
-            self.episode_step[e] = 0;
-            q.extend_from_slice(&qpos);
-            v.extend(std::iter::repeat_n(0.0, NV));
-        }
-        self.sim.reset_envs(envs, &q, &v);
-    }
-
-    fn write_obs(&mut self, e: usize) {
-        let (q, v) = (
-            &self.qpos[e * NQ..(e + 1) * NQ],
-            &self.qvel[e * NV..(e + 1) * NV],
-        );
-        let g = self.gravity_in_torso(e);
-        let lin = self.torso_velocity(e);
-        let phase = 2.0
-            * std::f64::consts::PI
-            * self.cfg.gait_frequency
-            * self.episode_step[e] as f64
-            * self.cfg.sim_dt
-            * self.cfg.substeps as f64;
-        let o = &mut self.obs[e * OBS..(e + 1) * OBS];
-        let mut k = 0;
-        let mut put = |x: f64| {
-            o[k] = x as f32;
-            k += 1;
-        };
-        g.iter().for_each(|&x| put(x));
-        v[3..6].iter().for_each(|&x| put(0.25 * x)); // free-joint angular velocity is already local
-        lin.iter().for_each(|&x| put(x));
-        put(q[2] - 0.3);
-        (0..ACT).for_each(|j| put(q[7 + j] - QUADRUPED_STAND[j]));
-        (0..ACT).for_each(|j| put(0.05 * v[6 + j]));
-        (0..ACT).for_each(|j| put(self.prev_action[e * ACT + j] as f64));
-        put(phase.sin());
-        put(phase.cos());
-        debug_assert_eq!(k, OBS);
-    }
-
-    /// World "down" (0, 0, −1) seen from the torso: tells the policy how it is tilted.
-    fn gravity_in_torso(&self, e: usize) -> [f64; 3] {
-        quat_rotate(self.torso_quat_inv(e), [0.0, 0.0, -1.0])
-    }
-
-    /// Torso linear velocity in the torso's own frame (x = forward).
-    fn torso_velocity(&self, e: usize) -> [f64; 3] {
-        let v = &self.qvel[e * NV..e * NV + 3];
-        quat_rotate(self.torso_quat_inv(e), [v[0], v[1], v[2]])
-    }
-
-    fn torso_quat_inv(&self, e: usize) -> [f64; 4] {
-        let q = &self.qpos[e * NQ + 3..e * NQ + 7];
-        [q[0], -q[1], -q[2], -q[3]]
-    }
-
-    /// Uniform random number in [0, 1) (SplitMix64: tiny, fast, good enough here).
-    fn random(&mut self) -> f64 {
-        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng;
+    /// Uniform in [0, 1).
+    pub fn uniform(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+    /// Uniform in [lo, hi).
+    pub fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.uniform()
+    }
+    /// Standard normal (Box–Muller).
+    pub fn normal(&mut self) -> f64 {
+        let u = self.uniform().max(1e-300);
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * self.uniform()).cos()
+    }
+}
+
+/// A learning task for one robot. Implement this to make your own environment.
+///
+/// All methods see one env at a time and run in parallel across envs, so a task must be
+/// `Sync` (plain settings are). Anything that changes during an episode goes in `State`.
+pub trait Task: Sync {
+    /// Per-env memory kept between steps (e.g. how long each foot has been in the air).
+    /// Use `()` if you need none.
+    type State: Clone + Send + Sync + Default;
+
+    fn obs_size(&self) -> usize;
+    /// Number of policy outputs (often `model.nu()`).
+    fn action_size(&self) -> usize;
+    /// Physics steps per policy step.
+    fn substeps(&self) -> usize {
+        20
+    }
+    /// Episode length (policy steps) before a timeout.
+    fn max_episode_steps(&self) -> u32 {
+        1000
+    }
+    /// Names of extra numbers `evaluate` reports for logging (e.g. "speed").
+    fn info_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Start a new episode: `qpos` comes filled with `model.qpos0` and `qvel` with zeros;
+    /// change them (e.g. randomize), and reset `state`.
+    fn reset(
+        &self,
+        model: &Model,
+        rng: &mut Rng,
+        qpos: &mut [f64],
+        qvel: &mut [f64],
+        state: &mut Self::State,
+    );
+
+    /// Turn an action (`action_size` values, clamped to [-1, 1]) into actuator commands.
+    fn apply_action(&self, model: &Model, action: &[f32], ctrl: &mut [f64]);
+
+    /// Write the observation (`obs_size` values).
+    fn observe(&self, ctx: &Ctx, state: &Self::State, obs: &mut [f32]);
+
+    /// Score the step that just happened, and update `state`. `info` has one slot per
+    /// `info_names` entry.
+    fn evaluate(&self, ctx: &Ctx, state: &mut Self::State, info: &mut [f32]) -> Outcome;
+}
+
+/// One step's results, one entry per env.
+#[derive(Debug, Clone, Default)]
+pub struct StepResult {
+    pub reward: Vec<f32>,
+    /// The episode really ended (no future reward).
+    pub terminated: Vec<bool>,
+    /// The episode hit the time limit: cut off while the robot was still fine.
+    pub truncated: Vec<bool>,
+    /// `n_envs * info_names.len()` extra numbers from `Task::evaluate`.
+    pub info: Vec<f32>,
+}
+
+/// Per-env bookkeeping.
+#[derive(Clone)]
+struct Slot<St> {
+    data: Data,
+    state: St,
+    step: u32,
+    action: Vec<f32>,
+    prev_action: Vec<f32>,
+    rng: Rng,
+    outcome: Outcome,
+    truncated: bool,
+    info: Vec<f32>,
+}
+
+/// Many copies of a task, stepped together. This is what the RL code trains on.
+pub struct VecEnv<S: BatchSim, T: Task> {
+    pub sim: S,
+    pub task: T,
+    /// Current observation of every env, `n_envs * obs_size`. Ready after `new` and `step`.
+    pub obs: Vec<f32>,
+    /// For envs truncated in the last `step`: their observation *before* the reset, so the
+    /// learner can estimate what the rest of the episode would have been worth.
+    pub final_obs: Vec<f32>,
+    result: StepResult,
+    slots: Vec<Slot<T::State>>,
+    qpos: Vec<f64>,
+    qvel: Vec<f64>,
+    ctrl: Vec<f64>,
+    n_info: usize,
+}
+
+impl<S: BatchSim, T: Task> VecEnv<S, T> {
+    /// Wrap a batch of the task's robot, and start an episode in every env.
+    pub fn new(mut sim: S, task: T, seed: u64) -> Self {
+        let model = sim.model().clone();
+        let n = sim.n_envs();
+        let (nq, nv, nu) = (model.nq(), model.nv(), model.nu());
+        let (no, na, n_info) = (task.obs_size(), task.action_size(), task.info_names().len());
+        let mut root = Rng::new(seed);
+        let slots = (0..n)
+            .map(|e| Slot {
+                data: Data::new(&model),
+                state: T::State::default(),
+                step: 0,
+                action: vec![0.0; na],
+                prev_action: vec![0.0; na],
+                rng: Rng::new(
+                    seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+                        ^ (e as u64)
+                        ^ (root.uniform().to_bits()),
+                ),
+                outcome: Outcome::default(),
+                truncated: false,
+                info: vec![0.0; n_info],
+            })
+            .collect();
+        sim.step(0);
+        let mut env = Self {
+            sim,
+            obs: vec![0.0; n * no],
+            final_obs: vec![0.0; n * no],
+            result: StepResult {
+                reward: vec![0.0; n],
+                terminated: vec![false; n],
+                truncated: vec![false; n],
+                info: vec![0.0; n * n_info],
+            },
+            slots,
+            qpos: vec![0.0; n * nq],
+            qvel: vec![0.0; n * nv],
+            ctrl: vec![0.0; n * nu],
+            task,
+            n_info,
+        };
+        let all: Vec<usize> = (0..n).collect();
+        env.reset(&all);
+        // Spread episode starts out, so not every env times out on the same step.
+        let max = env.task.max_episode_steps();
+        for s in &mut env.slots {
+            s.step = (s.rng.uniform() * max as f64) as u32;
+        }
+        env.observe_all();
+        env
+    }
+
+    pub fn n_envs(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn model(&self) -> &Model {
+        self.sim.model()
+    }
+
+    /// Seconds per policy step.
+    pub fn control_dt(&self) -> f64 {
+        self.model().timestep * self.task.substeps() as f64
+    }
+
+    /// The full state of env `e` after the last step, kinematics included (for drawing,
+    /// debugging, or your own metrics).
+    pub fn data(&self, e: usize) -> &Data {
+        &self.slots[e].data
+    }
+
+    /// The task's memory of env `e`.
+    pub fn state(&self, e: usize) -> &T::State {
+        &self.slots[e].state
+    }
+
+    /// Apply `actions` (`n_envs * action_size`) for one policy step.
+    pub fn step(&mut self, actions: &[f32]) -> &StepResult {
+        let (n, na) = (self.n_envs(), self.task.action_size());
+        let (no, ni) = (self.task.obs_size(), self.n_info);
+        assert_eq!(
+            actions.len(),
+            n * na,
+            "actions must be n_envs * action_size"
+        );
+        let model = self.sim.model().clone();
+        let nu = model.nu();
+
+        // 1. Actions → actuator commands → physics.
+        let task = &self.task;
+        self.slots.par_iter_mut().enumerate().for_each(|(e, s)| {
+            std::mem::swap(&mut s.prev_action, &mut s.action);
+            for (a, &x) in s.action.iter_mut().zip(&actions[e * na..(e + 1) * na]) {
+                *a = if x.is_finite() {
+                    x.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            task.apply_action(&model, &s.action, &mut s.data.ctrl);
+        });
+        for (e, s) in self.slots.iter().enumerate() {
+            self.ctrl[e * nu..(e + 1) * nu].copy_from_slice(&s.data.ctrl);
+        }
+        self.sim.set_ctrl(&self.ctrl);
+        self.sim.step(task.substeps());
+        self.sim.get_state(&mut self.qpos, &mut self.qvel);
+
+        // 2. Score every env, in parallel.
+        let (nq, nv) = (model.nq(), model.nv());
+        let (dt, max) = (self.control_dt(), task.max_episode_steps());
+        let (qpos, qvel) = (&self.qpos, &self.qvel);
+        self.slots
+            .par_iter_mut()
+            .zip(self.final_obs.par_chunks_mut(no))
+            .enumerate()
+            .for_each(|(e, (s, final_obs))| {
+                s.data.qpos.copy_from_slice(&qpos[e * nq..(e + 1) * nq]);
+                s.data.qvel.copy_from_slice(&qvel[e * nv..(e + 1) * nv]);
+                kinematics(&model, &mut s.data);
+                s.step += 1;
+                let ctx = Ctx {
+                    model: &model,
+                    data: &s.data,
+                    action: &s.action,
+                    prev_action: &s.prev_action,
+                    step: s.step,
+                    control_dt: dt,
+                };
+                let mut out = task.evaluate(&ctx, &mut s.state, &mut s.info);
+                let finite = s
+                    .data
+                    .qpos
+                    .iter()
+                    .chain(&s.data.qvel)
+                    .all(|x| x.is_finite());
+                if !finite {
+                    // The simulation blew up: end the episode, never pass NaN to the learner.
+                    out = Outcome {
+                        reward: -1.0,
+                        terminated: true,
+                    };
+                }
+                s.outcome = out;
+                s.truncated = !out.terminated && s.step >= max;
+                if s.truncated {
+                    task.observe(&ctx, &s.state, final_obs);
+                }
+            });
+
+        // 3. Restart finished episodes.
+        let mut done = Vec::new();
+        for (e, s) in self.slots.iter().enumerate() {
+            self.result.reward[e] = s.outcome.reward;
+            self.result.terminated[e] = s.outcome.terminated;
+            self.result.truncated[e] = s.truncated;
+            self.result.info[e * ni..(e + 1) * ni].copy_from_slice(&s.info);
+            if s.outcome.terminated || s.truncated {
+                done.push(e);
+            }
+        }
+        self.reset(&done);
+        self.observe_all();
+        &self.result
+    }
+
+    /// Put the listed envs at the start of a new episode.
+    pub fn reset(&mut self, envs: &[usize]) {
+        if envs.is_empty() {
+            return;
+        }
+        let model = self.sim.model().clone();
+        let (nq, nv) = (model.nq(), model.nv());
+        let mut q = Vec::with_capacity(envs.len() * nq);
+        let mut v = Vec::with_capacity(envs.len() * nv);
+        for &e in envs {
+            let s = &mut self.slots[e];
+            s.data.qpos.copy_from_slice(&model.qpos0);
+            s.data.qvel.fill(0.0);
+            s.state = T::State::default();
+            self.task.reset(
+                &model,
+                &mut s.rng,
+                &mut s.data.qpos,
+                &mut s.data.qvel,
+                &mut s.state,
+            );
+            s.step = 0;
+            s.action.fill(0.0);
+            s.prev_action.fill(0.0);
+            kinematics(&model, &mut s.data);
+            q.extend_from_slice(&s.data.qpos);
+            v.extend_from_slice(&s.data.qvel);
+        }
+        self.sim.reset_envs(envs, &q, &v);
+    }
+
+    fn observe_all(&mut self) {
+        let no = self.task.obs_size();
+        let model = self.sim.model();
+        let task = &self.task;
+        let dt = model.timestep * task.substeps() as f64;
+        self.obs
+            .par_chunks_mut(no)
+            .zip(self.slots.par_iter())
+            .for_each(|(obs, s)| {
+                let ctx = Ctx {
+                    model,
+                    data: &s.data,
+                    action: &s.action,
+                    prev_action: &s.prev_action,
+                    step: s.step,
+                    control_dt: dt,
+                };
+                task.observe(&ctx, &s.state, obs);
+            });
+    }
+}
+
+/// Positions, velocities and sphere positions from `qpos` / `qvel`.
+fn kinematics(model: &Model, data: &mut Data) {
+    fwd_position(model, data);
+    fwd_velocity(model, data);
+    for s in 0..model.spheres.body.len() {
+        data.sphere_xpos[s] = crate::urdf::sphere_world_pos(model, data, s);
     }
 }
 
@@ -304,72 +454,107 @@ impl<S: BatchSim> QuadrupedWalk<S> {
 mod tests {
     use super::*;
     use crate::CpuBatch;
+    use crate::models::pendulum_chain;
 
-    fn env(n: usize) -> QuadrupedWalk<CpuBatch> {
-        let cfg = WalkConfig::default();
-        QuadrupedWalk::new(CpuBatch::new(walk_model(&cfg), n), cfg)
+    /// Minimal task: swing a motorized pendulum; reward = −angle².
+    struct Swing;
+    impl Task for Swing {
+        type State = u32; // counts steps, to check state is kept and reset
+        fn obs_size(&self) -> usize {
+            2
+        }
+        fn action_size(&self) -> usize {
+            1
+        }
+        fn max_episode_steps(&self) -> u32 {
+            10
+        }
+        fn info_names(&self) -> Vec<String> {
+            vec!["angle".into()]
+        }
+        fn reset(&self, _: &Model, rng: &mut Rng, qpos: &mut [f64], _: &mut [f64], _: &mut u32) {
+            qpos[0] = rng.range(-0.5, 0.5);
+        }
+        fn apply_action(&self, _: &Model, a: &[f32], ctrl: &mut [f64]) {
+            ctrl[0] = a[0] as f64;
+        }
+        fn observe(&self, ctx: &Ctx, _: &u32, obs: &mut [f32]) {
+            obs[0] = ctx.data.qpos[0] as f32;
+            obs[1] = ctx.data.qvel[0] as f32;
+        }
+        fn evaluate(&self, ctx: &Ctx, n: &mut u32, info: &mut [f32]) -> Outcome {
+            *n += 1;
+            let q = ctx.data.qpos[0];
+            info[0] = q as f32;
+            Outcome {
+                reward: -(q * q) as f32,
+                terminated: q.abs() > 3.0,
+            }
+        }
+    }
+
+    fn swing_env(n: usize) -> VecEnv<CpuBatch, Swing> {
+        let mut model = pendulum_chain(1, 1e-3);
+        model.add_motor(0, 1.0, 50.0);
+        VecEnv::new(CpuBatch::new(model, n), Swing, 7)
     }
 
     #[test]
-    fn standing_still_survives_and_is_rewarded_below_walking() {
-        let mut env = env(4);
-        let zero = vec![0.0; 4 * ACT];
-        let mut total = 0.0;
-        for _ in 0..250 {
-            let r = env.step(&zero);
-            assert!(
-                r.terminated.iter().all(|&t| !t),
-                "fell while standing still"
-            );
-            total += r.reward.iter().sum::<f32>() / 4.0;
+    fn episodes_time_out_reset_and_keep_state() {
+        let mut env = swing_env(3);
+        let mut truncations = 0;
+        for _ in 0..25 {
+            let r = env.step(&[0.0; 3]).clone();
+            assert!(r.reward.iter().all(|x| x.is_finite() && *x <= 0.0));
+            assert_eq!(r.info.len(), 3);
+            for e in 0..3 {
+                if r.truncated[e] {
+                    truncations += 1;
+                    // final_obs holds the state before the reset; obs the new start.
+                    assert_ne!(env.final_obs[e * 2], env.obs[e * 2]);
+                    assert_eq!(*env.state(e), 0);
+                }
+                assert!(*env.state(e) <= 10);
+            }
         }
-        // Standing still gets the speed term at error 0.5: exp(-2.5) ≈ 0.08 per step, minus
-        // small penalties. Clearly positive but far below the ~1 per step of walking well.
-        let per_step = total / 250.0;
         assert!(
-            (0.0..0.2).contains(&per_step),
-            "reward per step while standing: {per_step}"
+            truncations >= 3,
+            "each env times out at least once in 25 steps"
         );
     }
 
     #[test]
-    fn observations_have_expected_meaning() {
-        let env = env(2);
-        let o = &env.obs[..OBS];
-        // Standing level: gravity points straight down in the torso frame.
-        assert!((o[2] + 1.0).abs() < 0.05, "gravity z = {}", o[2]);
-        assert!(o.iter().all(|x| x.is_finite()));
-    }
-
-    #[test]
-    fn random_actions_never_produce_nan() {
-        let mut env = env(8);
-        let mut x = 0.3_f32;
-        for _ in 0..300 {
-            // Wild actions: deterministic pseudo-random in [-1, 1].
-            let actions: Vec<f32> = (0..8 * ACT)
-                .map(|_| {
-                    x = (x * 3.7 + 0.1).fract();
-                    2.0 * x - 1.0
-                })
-                .collect();
-            env.step(&actions);
-            assert!(env.obs.iter().all(|v| v.is_finite()), "NaN in observations");
+    fn actions_drive_the_motor_and_are_clamped() {
+        let mut env = swing_env(3);
+        env.reset(&[0, 1, 2]); // episode clocks at 0: no timeout during the 5 steps
+        env.sim.set_state(&[0.0; 3], &[0.0; 3]); // all hanging straight down, at rest
+        for _ in 0..5 {
+            env.step(&[5.0, -5.0, 0.0]); // clamped to ±1 N·m
         }
-        assert!(env.obs.iter().all(|v| v.abs() < 100.0));
+        assert_eq!(env.data(0).ctrl[0], 1.0);
+        assert_eq!(env.data(1).ctrl[0], -1.0);
+        let angle = |e: usize| env.obs[e * 2];
+        assert!(
+            angle(0) > 0.01 && angle(1) < -0.01,
+            "{} {}",
+            angle(0),
+            angle(1)
+        );
+        assert!(angle(2).abs() < 1e-6, "no torque: stays down");
     }
 
     #[test]
-    fn a_fall_terminates_and_resets_the_env() {
-        // Tip env 0 upside down: the next step must end its episode and put it back standing.
-        let mut env = env(2);
-        let (mut q, mut v) = (vec![0.0; 2 * NQ], vec![0.0; 2 * NV]);
-        env.sim.get_state(&mut q, &mut v);
-        q[3..7].copy_from_slice(&[0.0, 1.0, 0.0, 0.0]); // 180° about x
-        env.sim.set_state(&q, &v);
-        let r = env.step(&[0.0; 2 * ACT]).clone();
-        assert!(r.terminated[0] && !r.terminated[1]);
-        assert!(r.reward[0] < -1.0, "fall penalty missing: {}", r.reward[0]);
-        assert!((env.obs[2] + 1.0).abs() < 0.1, "env 0 not reset upright");
+    fn rng_is_uniform_and_normal() {
+        let mut r = Rng::new(1);
+        let n = 20000;
+        let m: f64 = (0..n).map(|_| r.uniform()).sum::<f64>() / n as f64;
+        assert!((m - 0.5).abs() < 0.01);
+        let xs: Vec<f64> = (0..n).map(|_| r.normal()).collect();
+        let mean = xs.iter().sum::<f64>() / n as f64;
+        let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n as f64;
+        assert!(
+            mean.abs() < 0.03 && (var - 1.0).abs() < 0.05,
+            "{mean} {var}"
+        );
     }
 }

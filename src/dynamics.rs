@@ -191,7 +191,7 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
     }
 }
 
-/// Position servos: `qfrc_actuator` from `ctrl`. The `kd` part is a damper, so it also
+/// Actuators: `qfrc_actuator` from `ctrl` (formula in `model::Actuators`). The `kd` part is a damper, so it also
 /// goes into the implicit matrix (see `implicit_mass_matrix`) while the motor isn't saturated.
 pub fn actuator_forces(model: &Model, data: &mut Data) {
     data.qfrc_actuator.fill(0.0);
@@ -202,8 +202,8 @@ pub fn actuator_forces(model: &Model, data: &mut Data) {
             data.qpos[model.joints.qpos_adr[jnt]],
             data.qvel[model.joints.dof_adr[jnt]],
         );
-        let torque =
-            (a.kp[i] * (data.ctrl[i] - q) - a.kd[i] * v).clamp(-a.force_limit[i], a.force_limit[i]);
+        let torque = (a.gain[i] * data.ctrl[i] - a.kp[i] * q - a.kd[i] * v)
+            .clamp(-a.force_limit[i], a.force_limit[i]);
         data.actuator_force[i] = torque;
         data.qfrc_actuator[model.joints.dof_adr[jnt]] += torque;
     }

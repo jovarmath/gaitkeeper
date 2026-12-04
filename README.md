@@ -13,8 +13,10 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, ground contact, implicit sparse LᵀDL solve, `step`. |
 | `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
 | `src/gpu.rs` | `GpuBatch` (feature `gpu`): WGSL compute shader generated from the model. |
-| `src/envs.rs` | `QuadrupedWalk`: vectorized walking task (observations, reward, resets) on any `BatchSim`. |
-| `src/rl.rs` | PPO with Burn (feature `rl`): actor-critic, GAE, clipped updates, save/load. |
+| `src/urdf.rs` | Load a robot from a URDF file. |
+| `src/envs.rs` | `Task` trait (your environment) + `VecEnv` (runs it in thousands of copies on any `BatchSim`). |
+| `src/tasks/` | Ready-made tasks: `walk` (quadruped trot with gait rewards). |
+| `src/rl.rs` | PPO with Burn (feature `rl`) for any task: actor-critic, GAE, clipped updates, `train` loop, save/load. |
 | `src/viz.rs` | Rerun logging (feature `viz`). |
 | `src/models.rs` | Test models: pendulum chain, quadruped (feet, ground, standing pose). |
 
@@ -32,18 +34,78 @@ cargo run --release --example double_pendulum --features viz -- --save out.rrd
 cargo run --release --example quadruped --features viz        # drop, stand, trot
 ```
 
-## Reinforcement learning
+## Your own robot and task
+
+`examples/cartpole.rs` is the template: a robot from URDF, a task, training, and playback in
+one file (trains in under a minute).
 
 ```bash
-# Train (physics + networks on the GPU). Progress in the terminal and policies/walk.csv.
-cargo run --release --example train --features rl,gpu -- --envs 4096 --iters 1000 --out policies/walk
-# Watch the result
-cargo run --release --example play --features rl,viz -- --policy policies/walk
+cargo run --release --example cartpole --features rl,viz
+```
+
+**1. The robot.** From a URDF file:
+
+```rust
+let robot = load_urdf_file("assets/my_robot.urdf", &UrdfOptions {
+    floating_base: true,                                  // legged robots: not bolted down
+    base_pos: [0.0, 0.0, 0.5],
+    actuation: Actuation::Position { kp: 50.0, kd: 1.0 }, // or Motor { gain }, or None
+    ground: Some(GroundContact::default()),
+    ..Default::default()
+})?;
+let model = robot.model; // robot.warnings lists anything in the file that was not used
+```
+
+Supported: links with inertia (full tensors are fine), `revolute` / `continuous` / `prismatic`
+/ `fixed` joints, joint limits, damping and effort limits, and **sphere** collisions. Only
+spheres touch the ground, so give your robot's feet `<sphere>` collisions; box and mesh
+collisions are skipped (with a warning). Or build a model in code: `Model::add_body`,
+`add_joint`, `add_sphere`, `add_position_actuator` / `add_motor` (see `models.rs`).
+Look things up by name: `model.joint_id("knee")`, `model.body_id("foot")`.
+
+**2. The task.** Implement `envs::Task`:
+
+| Method | What you decide |
+|---|---|
+| `obs_size`, `action_size` | Sizes of the policy's input and output. |
+| `apply_action` | Actions in [-1, 1] → actuator commands (`ctrl`). |
+| `observe` | What the policy sees. |
+| `evaluate` | Reward, and whether the episode ended (fell). Can report metrics via `info`. |
+| `reset` | Start state of a new episode (randomize it!). |
+| `State` | Per-env memory between steps, e.g. how long each foot has been in the air. |
+
+`observe` and `evaluate` get a `Ctx` with the full state, already processed: joint values
+(`data.qpos`), body poses (`data.xpos`, `data.xquat`), sphere positions, plus helpers like
+`gravity_in_body`, `to_body_frame`, `point_velocity`, `in_contact(sphere)`,
+`sphere_velocity`, `actuator_force`, `action` / `prev_action`, `time()`.
+
+**3. Train.**
+
+```rust
+let mut env = VecEnv::new(GpuBatch::new(model, 4096)?, my_task, 0); // or CpuBatch
+let mut ppo = Ppo::for_env(PpoConfig::default(), &env, Device::default());
+rl::train(&mut ppo, &mut env, 500, "policies/mine")?;              // table + CSV + saves
+```
+
+GPU physics pays off for bigger robots and thousands of envs; for small ones `CpuBatch` is
+simpler and fast. Tips: reward what you want *smoothly* (e.g. `exp(-error²)`), end episodes
+on failure, randomize resets, and log your reward terms through `info` to see what the
+policy is actually optimizing.
+
+## Reinforcement learning: the quadruped trot
+
+```bash
+# Train (physics + networks on the GPU). Progress in the terminal and policies/trot.csv.
+cargo run --release --example train --features rl,gpu -- --envs 4096 --iters 1000 --out policies/trot
+# Watch it, plus a gait report (time on the ground per foot)
+cargo run --release --example play --features rl,viz -- --policy policies/trot
 ```
 
 The policy outputs 12 joint-angle offsets at 50 Hz; position servos in the simulator
-(`model.add_position_actuator`) track them at every 1 ms physics step on the GPU.
-Reward: track 0.5 m/s forward, stay level and straight, smooth low-torque actions; −2 for a fall.
+track them at every 1 ms physics step on the GPU. Reward (`tasks::walk`): track 0.5 m/s
+forward, stay level and straight, smooth low-torque actions, −2 for a fall; plus gait
+shaping: diagonal feet follow a 2 Hz clock, long swings are rewarded at touchdown, and
+planted feet must not slide.
 
 ## Contact
 
@@ -59,3 +121,5 @@ Stiffer ground (`stiffness`) needs a smaller `timestep`.
 - A `Free` joint's body must be a direct child of the world.
 - Every body with a joint needs mass or inertia somewhere below it.
 - Set the starting pose with `model.qpos0`; `Data::new` and both batch backends start from it.
+- Actuators: `force = clamp(gain·ctrl − kp·q − kd·q̇, ±limit)`. A position servo is
+  `gain = kp`; a motor has `kp = kd = 0`. One actuator per joint.

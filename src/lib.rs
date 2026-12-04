@@ -10,10 +10,12 @@ pub mod model;
 pub mod models;
 #[cfg(feature = "rl")]
 pub mod rl;
+pub mod tasks;
+pub mod urdf;
 #[cfg(feature = "viz")]
 pub mod viz;
 
 pub use batch::{BatchSim, CpuBatch};
 pub use data::Data;
 pub use dynamics::{energy, forward, step};
-pub use model::{BodyDesc, GroundContact, JointKind, Model, WORLD};
+pub use model::{ActuatorKind, BodyDesc, GroundContact, JointKind, Model, WORLD};

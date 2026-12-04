@@ -157,6 +157,100 @@ pub fn spatial_inertia(m: f64, c: Vec3, q: Quat, diag: Vec3) -> Mat6 {
     out
 }
 
+/// Roll-pitch-yaw (URDF convention: rotate about fixed x, then y, then z) to a quaternion.
+pub fn quat_from_rpy(rpy: Vec3) -> Quat {
+    let qx = quat_from_axis_angle([1.0, 0.0, 0.0], rpy[0]);
+    let qy = quat_from_axis_angle([0.0, 1.0, 0.0], rpy[1]);
+    let qz = quat_from_axis_angle([0.0, 0.0, 1.0], rpy[2]);
+    quat_mul(qz, quat_mul(qy, qx))
+}
+
+/// Rotation matrix (rows) to a unit quaternion (Shepperd's method: numerically safe).
+pub fn quat_from_matrix(r: [[f64; 3]; 3]) -> Quat {
+    let tr = r[0][0] + r[1][1] + r[2][2];
+    let q = if tr > 0.0 {
+        let s = 2.0 * (tr + 1.0).sqrt();
+        [
+            0.25 * s,
+            (r[2][1] - r[1][2]) / s,
+            (r[0][2] - r[2][0]) / s,
+            (r[1][0] - r[0][1]) / s,
+        ]
+    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        let s = 2.0 * (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt();
+        [
+            (r[2][1] - r[1][2]) / s,
+            0.25 * s,
+            (r[0][1] + r[1][0]) / s,
+            (r[0][2] + r[2][0]) / s,
+        ]
+    } else if r[1][1] > r[2][2] {
+        let s = 2.0 * (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt();
+        [
+            (r[0][2] - r[2][0]) / s,
+            (r[0][1] + r[1][0]) / s,
+            0.25 * s,
+            (r[1][2] + r[2][1]) / s,
+        ]
+    } else {
+        let s = 2.0 * (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt();
+        [
+            (r[1][0] - r[0][1]) / s,
+            (r[0][2] + r[2][0]) / s,
+            (r[1][2] + r[2][1]) / s,
+            0.25 * s,
+        ]
+    };
+    quat_normalize(q)
+}
+
+/// Eigen-decomposition of a symmetric 3×3 matrix (cyclic Jacobi rotations).
+/// Returns `(values, vectors)` with `a = V · diag(values) · Vᵀ`; eigenvector `k` is column `k`
+/// of `vectors`, and `vectors` is a proper rotation (det = +1).
+/// Used to turn a full inertia tensor into principal moments + axes.
+#[allow(clippy::needless_range_loop)] // index form mirrors the textbook Jacobi update
+pub fn sym_eigen(mut a: [[f64; 3]; 3]) -> (Vec3, [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..50 {
+        let off = a[0][1].abs() + a[0][2].abs() + a[1][2].abs();
+        if off < 1e-15 * (a[0][0].abs() + a[1][1].abs() + a[2][2].abs() + 1e-300) {
+            break;
+        }
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            if a[p][q].abs() < 1e-300 {
+                continue;
+            }
+            // Rotation in the p-q plane that zeroes a[p][q].
+            let theta = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+            let (s, c) = theta.sin_cos();
+            for k in 0..3 {
+                let (akp, akq) = (a[k][p], a[k][q]);
+                a[k][p] = c * akp - s * akq;
+                a[k][q] = s * akp + c * akq;
+            }
+            for k in 0..3 {
+                let (apk, aqk) = (a[p][k], a[q][k]);
+                a[p][k] = c * apk - s * aqk;
+                a[q][k] = s * apk + c * aqk;
+            }
+            for row in v.iter_mut() {
+                let (vp, vq) = (row[p], row[q]);
+                row[p] = c * vp - s * vq;
+                row[q] = s * vp + c * vq;
+            }
+        }
+    }
+    let det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1])
+        - v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0])
+        + v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
+    if det < 0.0 {
+        for row in v.iter_mut() {
+            row[2] = -row[2];
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +282,60 @@ mod tests {
         let f = mat6_mul(&i, &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
         // Linear momentum m*v = (0,2,0); angular momentum c × p = (0,0,2).
         assert!(close(&f, &[0.0, 0.0, 2.0, 0.0, 2.0, 0.0]));
+    }
+
+    #[test]
+    fn rpy_matches_successive_rotations() {
+        // Pure yaw of 90° maps x to y; pure roll of 90° maps y to z.
+        let yaw = quat_from_rpy([0.0, 0.0, std::f64::consts::FRAC_PI_2]);
+        assert!(close(&quat_rotate(yaw, [1.0, 0.0, 0.0]), &[0.0, 1.0, 0.0]));
+        let roll = quat_from_rpy([std::f64::consts::FRAC_PI_2, 0.0, 0.0]);
+        let v = quat_rotate(roll, [0.0, 1.0, 0.0]);
+        assert!(
+            v.iter()
+                .zip([0.0, 0.0, 1.0])
+                .all(|(a, b)| (a - b).abs() < 1e-12)
+        );
+    }
+
+    #[test]
+    fn eigen_recovers_a_rotated_inertia() {
+        // Build R·diag(1,2,3)·Rᵀ for an arbitrary rotation, then decompose it again.
+        let q = quat_normalize([0.9, 0.2, -0.3, 0.25]);
+        let cols: Vec<Vec3> = (0..3)
+            .map(|k| {
+                quat_rotate(
+                    q,
+                    [
+                        (k == 0) as i32 as f64,
+                        (k == 1) as i32 as f64,
+                        (k == 2) as i32 as f64,
+                    ],
+                )
+            })
+            .collect();
+        let d = [1.0, 2.0, 3.0];
+        let mut a = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                a[i][j] = (0..3).map(|k| cols[k][i] * d[k] * cols[k][j]).sum();
+            }
+        }
+        let (vals, vecs) = sym_eigen(a);
+        // Reconstruct: V·diag·Vᵀ must equal a.
+        for i in 0..3 {
+            for j in 0..3 {
+                let x: f64 = (0..3).map(|k| vecs[i][k] * vals[k] * vecs[j][k]).sum();
+                assert!((x - a[i][j]).abs() < 1e-10);
+            }
+        }
+        let mut sorted = vals;
+        sorted.sort_by(f64::total_cmp);
+        assert!(close(&sorted.map(|x| (x * 1e9).round() / 1e9), &d));
+        // And the quaternion of V rotates the axes the same way.
+        let qv = quat_from_matrix(vecs);
+        let col0 = [vecs[0][0], vecs[1][0], vecs[2][0]];
+        let r = quat_rotate(qv, [1.0, 0.0, 0.0]);
+        assert!(r.iter().zip(col0).all(|(a, b)| (a - b).abs() < 1e-10));
     }
 }

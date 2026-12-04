@@ -436,10 +436,15 @@ fn generate_wgsl(model: &Model) -> String {
                 }
             }
         }
+        let iq = b.iquat[body];
         line!(
-            "let in{body} = body_inertia({}, p{body} + qrot(r{body}, {}), r{body}, {});",
+            "let in{body} = body_inertia({}, p{body} + qrot(r{body}, {}), qmul(r{body}, vec4f({}, {}, {}, {})), {});",
             num(b.mass[body]),
             v3(b.ipos[body]),
+            num(iq[0]),
+            num(iq[1]),
+            num(iq[2]),
+            num(iq[3]),
             v3(b.inertia[body])
         );
     }
@@ -517,15 +522,16 @@ fn generate_wgsl(model: &Model) -> String {
         }
     }
 
-    // -- Position servos: same as `dynamics::actuator_forces`; kd is implicit unless saturated --
+    // -- Actuators: same as `dynamics::actuator_forces`; kd is implicit unless saturated --
     let act = &model.actuators;
     for i in 0..model.nu() {
         let jnt = act.joint[i];
         let (qa, da) = (j.qpos_adr[jnt], j.dof_adr[jnt]);
         let (kd, lim) = (act.kd[i], num(act.force_limit[i]));
         line!(
-            "{{ let raw = {} * (ctrl[{i}] - q[{qa}]) - {} * v[{da}]; x{da} += clamp(raw, -{lim}, {lim}); \
+            "{{ let raw = {} * ctrl[{i}] - {} * q[{qa}] - {} * v[{da}]; x{da} += clamp(raw, -{lim}, {lim}); \
              m{da}_{da} += select(0.0, {}, abs(raw) < {lim}); }}",
+            num(act.gain[i]),
             num(act.kp[i]),
             num(kd),
             num(kd * model.timestep)
@@ -758,6 +764,24 @@ mod tests {
         let mut model = quadruped(1e-3);
         model.ground = None;
         compare_with_reset(model, 0, 150, 1e-3, true);
+    }
+
+    #[test]
+    fn gpu_matches_cpu_urdf_cartpole() {
+        // From URDF: a welded root and a welded tip link, a slide and a hinge, force motors,
+        // and a full (off-diagonal) inertia tensor on the pole.
+        use crate::urdf::{Actuation, UrdfOptions, load_urdf};
+        let xml = include_str!("../assets/cartpole.urdf").replace(
+            r#"ixx="0.00834" ixy="0" ixz="0" iyy="0.00834" iyz="0" izz="0.00001""#,
+            r#"ixx="0.00834" ixy="0.001" ixz="0.002" iyy="0.007" iyz="-0.001" izz="0.002""#,
+        );
+        let opts = UrdfOptions {
+            actuation: Actuation::Motor { gain: 10.0 },
+            ..Default::default()
+        };
+        let model = load_urdf(&xml, &opts).unwrap().model;
+        assert_eq!((model.nbody(), model.nq(), model.nu()), (5, 2, 2));
+        compare(model, 0, 200, 1e-3);
     }
 
     #[test]

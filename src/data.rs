@@ -1,5 +1,5 @@
 use crate::math::{Mat6, Quat, Spatial, Vec3};
-use crate::model::Model;
+use crate::model::{ActuatorKind, Model};
 
 /// Everything that changes while a simulation runs.
 /// Create one with `Data::new(&model)`; all memory is allocated here, once,
@@ -77,11 +77,13 @@ impl Data {
             qvel: vec![0.0; nv],
             qfrc_applied: vec![0.0; nv],
             // Servos start holding the initial pose.
-            ctrl: model
-                .actuators
-                .joint
-                .iter()
-                .map(|&j| model.qpos0[model.joints.qpos_adr[j]])
+            ctrl: (0..model.nu())
+                .map(|i| match model.actuators.kind[i] {
+                    ActuatorKind::Position => {
+                        model.qpos0[model.joints.qpos_adr[model.actuators.joint[i]]]
+                    }
+                    ActuatorKind::Motor => 0.0,
+                })
                 .collect(),
             qacc: vec![0.0; nv],
             xpos: vec![[0.0; 3]; nb],

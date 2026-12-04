@@ -69,7 +69,13 @@ pub fn fwd_position(model: &Model, data: &mut Data) {
         data.xpos[body] = pos;
         data.xquat[body] = quat;
         data.xipos[body] = add(pos, quat_rotate(quat, b.ipos[body]));
-        data.cinert[body] = spatial_inertia(b.mass[body], data.xipos[body], quat, b.inertia[body]);
+        let inertia_axes = quat_mul(quat, b.iquat[body]);
+        data.cinert[body] = spatial_inertia(
+            b.mass[body],
+            data.xipos[body],
+            inertia_axes,
+            b.inertia[body],
+        );
     }
 }
 

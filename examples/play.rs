@@ -1,11 +1,12 @@
-//! Watch a trained policy walk, in Rerun.
+//! Watch a trained quadruped policy in Rerun, and measure its gait.
 //!
-//!   cargo run --release --example play --features rl,viz -- --policy policies/walk
-//!   cargo run --release --example play --features rl,viz -- --policy policies/walk --save walk.rrd
+//!   cargo run --release --example play --features rl,viz -- --policy policies/trot
+//!   cargo run --release --example play --features rl,viz -- --policy policies/trot --save trot.rrd
 
 use burn::prelude::Device;
-use gaitkeeper::envs::{QuadrupedWalk, WalkConfig, walk_model};
+use gaitkeeper::envs::VecEnv;
 use gaitkeeper::rl::{Ppo, PpoConfig};
+use gaitkeeper::tasks::walk::{QuadrupedWalk, duty_factors};
 use gaitkeeper::viz::Viewer;
 use gaitkeeper::{CpuBatch, forward};
 
@@ -17,16 +18,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let policy = get("--policy").unwrap_or("policies/walk".into());
+    let policy = get("--policy").unwrap_or("policies/trot".into());
 
-    // One env on the CPU; long episodes so it keeps walking.
-    let cfg = WalkConfig {
+    // One env on the CPU; a long episode so it keeps walking.
+    let task = QuadrupedWalk {
         max_episode_steps: 100_000,
         ..Default::default()
     };
-    let model = walk_model(&cfg);
-    let mut env = QuadrupedWalk::new(CpuBatch::new(model.clone(), 1), cfg);
-    let ppo = Ppo::load(PpoConfig::default(), Device::flex(), &policy)?;
+    let model = task.model();
+    let mut env = VecEnv::new(CpuBatch::new(model.clone(), 1), task, 1);
+    env.reset(&[0]);
+    let ppo = Ppo::load(PpoConfig::default(), &env, Device::flex(), &policy)?;
 
     let viewer = match get("--save") {
         Some(path) => Viewer::save(&model, &path)?,
@@ -37,24 +39,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let seconds = 20.0;
-    let control_dt = env.cfg.sim_dt * env.cfg.substeps as f64;
-    let mut distance = 0.0;
-    for i in 0..(seconds / control_dt) as usize {
+    let dt = env.control_dt();
+    let (mut distance, mut states, mut gait) = (0.0, Vec::new(), (0.0, 0));
+    for i in 0..(seconds / dt) as usize {
         let actions = ppo.act_deterministic(&env.obs);
         let r = env.step(&actions);
-        distance += r.forward_speed[0] as f64 * control_dt;
-        if r.terminated[0] {
-            println!("fell at t = {:.1} s", i as f64 * control_dt);
+        distance += r.info[0] as f64 * dt;
+        if r.info[1].is_finite() {
+            gait = (gait.0 + r.info[1] as f64, gait.1 + 1);
         }
-        // `step` leaves kinematics from the start of the last substep: refresh before drawing.
-        let mut data = env.sim.envs[0].clone();
-        forward(&model, &mut data);
-        data.time = i as f64 * control_dt;
+        if r.terminated[0] {
+            println!("fell at t = {:.1} s", i as f64 * dt);
+        }
+        if i >= 100 {
+            states.push(env.data(0).clone()); // skip the start-up for the gait report
+        }
+        let mut data = env.data(0).clone();
+        forward(&model, &mut data); // contact forces too, for the arrows
+        data.time = i as f64 * dt;
         viewer.log(&model, &data)?;
     }
     println!(
         "walked {distance:.1} m in {seconds} s ({:.2} m/s)",
         distance / seconds
+    );
+    let duty = duty_factors(&model, &states);
+    println!(
+        "time on the ground  FL {:.0}%  FR {:.0}%  HL {:.0}%  HR {:.0}%   (trot: ~50% each)",
+        100.0 * duty[0],
+        100.0 * duty[1],
+        100.0 * duty[2],
+        100.0 * duty[3]
+    );
+    println!(
+        "feet following the gait clock: {:.0}%",
+        100.0 * gait.0 / gait.1.max(1) as f64
     );
     Ok(())
 }

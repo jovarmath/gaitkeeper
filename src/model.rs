@@ -36,6 +36,9 @@ pub struct Bodies {
     pub pos: Vec<[f64; 3]>,
     pub quat: Vec<[f64; 4]>,
     pub ipos: Vec<[f64; 3]>,
+    /// Orientation of the principal inertia axes in the body frame (`[w, x, y, z]`).
+    pub iquat: Vec<[f64; 4]>,
+    /// Principal moments of inertia about the centre of mass, along `iquat`'s axes.
     pub inertia: Vec<[f64; 3]>,
     /// First joint of each body; its joints are `jnt_adr..jnt_adr + jnt_num`.
     pub jnt_adr: Vec<usize>,
@@ -47,11 +50,15 @@ pub struct Bodies {
 
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct Joints {
+    pub name: Vec<String>,
     pub kind: Vec<JointKind>,
     pub body: Vec<usize>,
     pub qpos_adr: Vec<usize>,
     pub dof_adr: Vec<usize>,
     pub axis: Vec<[f64; 3]>,
+    /// Allowed position range `[lower, upper]`, if known (e.g. from a URDF). Not enforced by
+    /// the physics; tasks use it, e.g. to keep servo targets in range.
+    pub range: Vec<Option<[f64; 2]>>,
 }
 
 /// Spheres attached to bodies: what touches the ground (e.g. feet).
@@ -63,11 +70,23 @@ pub struct Spheres {
     pub radius: Vec<f64>,
 }
 
-/// Position-controlled motors (servos), one per hinge or slide joint.
-/// Torque: `clamp(kp · (ctrl − q) − kd · q̇, ±force_limit)`, applied at every substep.
+/// What an actuator's `ctrl` value means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActuatorKind {
+    /// A servo: `ctrl` is the target joint position.
+    Position,
+    /// A plain motor: `ctrl` is a force/torque command (scaled by `gain`).
+    Motor,
+}
+
+/// Actuators on hinge or slide joints. Every kind uses one formula, applied every substep:
+/// `force = clamp(gain · ctrl − kp · q − kd · q̇, ±force_limit)`.
+/// A position servo has `gain = kp` (so `kp · (ctrl − q) − kd · q̇`); a motor has `kp = kd = 0`.
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct Actuators {
+    pub kind: Vec<ActuatorKind>,
     pub joint: Vec<usize>,
+    pub gain: Vec<f64>,
     pub kp: Vec<f64>,
     pub kd: Vec<f64>,
     pub force_limit: Vec<f64>,
@@ -179,6 +198,32 @@ impl Model {
         adr..adr + self.bodies.dof_num[body]
     }
 
+    /// Index of the body called `name`.
+    pub fn body_id(&self, name: &str) -> Option<usize> {
+        self.bodies.name.iter().position(|n| n == name)
+    }
+
+    /// Index of the joint called `name`.
+    pub fn joint_id(&self, name: &str) -> Option<usize> {
+        self.joints.name.iter().position(|n| n == name)
+    }
+
+    /// Index of the actuator driving joint `jnt`, if any.
+    pub fn joint_actuator(&self, jnt: usize) -> Option<usize> {
+        self.actuators.joint.iter().position(|&j| j == jnt)
+    }
+
+    /// Rename joint `jnt` (joints are named after their body by default).
+    pub fn set_joint_name(&mut self, jnt: usize, name: &str) {
+        self.joints.name[jnt] = name.to_string();
+    }
+
+    /// Record the allowed range of a hinge/slide joint (see `Joints::range`).
+    pub fn set_joint_range(&mut self, jnt: usize, lower: f64, upper: f64) {
+        assert!(lower <= upper, "joint range must have lower <= upper");
+        self.joints.range[jnt] = Some([lower, upper]);
+    }
+
     /// Add a body attached to the parent and returns its index
     pub fn add_body(&mut self, name: &str, parent: usize, desc: BodyDesc) -> usize {
         assert!(parent < self.nbody(), "parent body {parent} does not exist");
@@ -226,6 +271,14 @@ impl Model {
         bodies.jnt_num[body] += 1;
         bodies.dof_num[body] += kind.nv();
 
+        // Default name: the body's name, plus a number if the body has several joints.
+        let n = self.bodies.jnt_num[body];
+        let name = match n {
+            1 => self.bodies.name[body].clone(),
+            _ => format!("{}_{}", self.bodies.name[body], n - 1),
+        };
+        self.joints.name.push(name);
+        self.joints.range.push(None);
         self.joints.kind.push(kind);
         self.joints.body.push(body);
         // This joints value starts where the previous joint ended.
@@ -252,7 +305,8 @@ impl Model {
         self.actuators.joint.len()
     }
 
-    /// Add a position servo on hinge/slide joint `jnt`. Returns its index in `Data::ctrl`.
+    /// Add a position servo on hinge/slide joint `jnt`: `ctrl` is the target position.
+    /// Returns its index in `Data::ctrl`.
     pub fn add_position_actuator(
         &mut self,
         jnt: usize,
@@ -260,19 +314,41 @@ impl Model {
         kd: f64,
         force_limit: f64,
     ) -> usize {
+        assert!(kp > 0.0 && kd >= 0.0, "a servo needs kp > 0 and kd >= 0");
+        self.push_actuator(ActuatorKind::Position, jnt, kp, kp, kd, force_limit)
+    }
+
+    /// Add a plain motor on hinge/slide joint `jnt`: force = `gain · ctrl` (clamped).
+    /// Returns its index in `Data::ctrl`.
+    pub fn add_motor(&mut self, jnt: usize, gain: f64, force_limit: f64) -> usize {
+        self.push_actuator(ActuatorKind::Motor, jnt, gain, 0.0, 0.0, force_limit)
+    }
+
+    fn push_actuator(
+        &mut self,
+        kind: ActuatorKind,
+        jnt: usize,
+        gain: f64,
+        kp: f64,
+        kd: f64,
+        limit: f64,
+    ) -> usize {
         assert!(
             matches!(self.joints.kind[jnt], JointKind::Hinge | JointKind::Slide),
-            "position actuators only drive hinge or slide joints"
+            "actuators only drive hinge or slide joints"
         );
+        assert!(limit > 0.0, "force limit must be positive");
         assert!(
-            kp >= 0.0 && kd >= 0.0 && force_limit > 0.0,
-            "gains must be >= 0, limit > 0"
+            self.joint_actuator(jnt).is_none(),
+            "joint {jnt} already has an actuator"
         );
         let a = &mut self.actuators;
+        a.kind.push(kind);
         a.joint.push(jnt);
+        a.gain.push(gain);
         a.kp.push(kp);
         a.kd.push(kd);
-        a.force_limit.push(force_limit);
+        a.force_limit.push(limit);
         a.joint.len() - 1
     }
 
@@ -312,6 +388,7 @@ impl Model {
         self.bodies.quat.push(normalize(desc.quat));
         self.bodies.mass.push(desc.mass);
         self.bodies.ipos.push(desc.ipos);
+        self.bodies.iquat.push(normalize(desc.iquat));
         self.bodies.inertia.push(desc.inertia);
         self.bodies.jnt_adr.push(0);
         self.bodies.jnt_num.push(0);
@@ -330,8 +407,10 @@ pub struct BodyDesc {
     pub mass: f64,
     /// Center of mass in body's own frame
     pub ipos: [f64; 3],
-    /// Diagonal rotational inertia about the center of mass
+    /// Principal moments of inertia about the centre of mass...
     pub inertia: [f64; 3],
+    /// ...along these axes (orientation in the body frame, `[w, x, y, z]`).
+    pub iquat: [f64; 4],
 }
 
 // We use this default because the #[derive(Default)] would make everything 0 for quaternion, so that is invalid
@@ -343,6 +422,7 @@ impl Default for BodyDesc {
             mass: 0.0,
             ipos: [0.0; 3],
             inertia: [0.0; 3],
+            iquat: [1.0, 0.0, 0.0, 0.0],
         }
     }
 }
