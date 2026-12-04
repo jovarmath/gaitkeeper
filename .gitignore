@@ -1,3 +1,5 @@
 /target
 /policies
 /recordings
+/assets/robots/*/dae/
+/assets/robots/*/meshes/

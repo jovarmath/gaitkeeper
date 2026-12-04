@@ -170,7 +170,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Watch one copy: in real time until stopped, or record a fixed time with --save.
     let save = get("--save");
-    let seconds: f64 = get("--seconds").and_then(|v| v.parse().ok()).unwrap_or(30.0);
+    let seconds: f64 = get("--seconds")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30.0);
     let push: f64 = get("--push").and_then(|v| v.parse().ok()).unwrap_or(2.0);
     let viewer = match &save {
         Some(path) => Viewer::save(&model, path)?,
@@ -199,8 +201,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0usize;
     while live || (i as f64) * dt < seconds {
         // A shove: suddenly spin the pole, alternating left and right.
-        if push > 0.0 && i > 0 && i % push_every == 0 {
-            let dir = if (i / push_every) % 2 == 0 { 1.0 } else { -1.0 };
+        if push > 0.0 && i > 0 && i.is_multiple_of(push_every) {
+            let dir = if (i / push_every).is_multiple_of(2) { 1.0 } else { -1.0 };
             env.sim.envs[0].qvel[pole] += dir * push;
         }
         let r = env.step(&ppo.act_deterministic(&env.obs));
@@ -219,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if ahead > 0.0 {
                 std::thread::sleep(std::time::Duration::from_secs_f64(ahead));
             }
-            if i % (10.0 / dt) as usize == 0 {
+            if i.is_multiple_of((10.0 / dt) as usize) {
                 println!(
                     "t = {:.0} s: {falls} falls, largest tilt {worst:.1}°",
                     i as f64 * dt

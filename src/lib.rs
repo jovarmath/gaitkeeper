@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod collision;
 pub mod data;
 pub mod dynamics;
 pub mod envs;
@@ -14,8 +15,11 @@ pub mod tasks;
 pub mod urdf;
 #[cfg(feature = "viz")]
 pub mod viz;
+pub mod world;
 
 pub use batch::{BatchSim, CpuBatch};
 pub use data::Data;
 pub use dynamics::{energy, forward, step};
-pub use model::{ActuatorKind, BodyDesc, GroundContact, JointKind, Model, WORLD};
+pub use model::{
+    ActuatorKind, BodyDesc, GeomShape, GroundContact, JointKind, Model, VisualShape, WORLD,
+};

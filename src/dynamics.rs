@@ -1,6 +1,6 @@
 //! Dynamics: solve `M qacc = applied + passive + contact - bias` and step time forward.
 
-use crate::data::Data;
+use crate::data::{ContactForce, Data};
 use crate::kinematics::{fwd_position, fwd_velocity};
 use crate::math::*;
 use crate::model::{JointKind, Model, WORLD};
@@ -106,26 +106,36 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
         }
     }
 
-    let Some(g) = model.ground else { return };
-    for s in 0..model.spheres.body.len() {
-        let [ct, cn] = data.sphere_damping[s];
+    for d in 0..nv {
+        data.qld[d * nv + d] += dt * data.limit_damping[d];
+    }
+
+    // Contacts: C += Jᵀ D J with D = ct (I − n nᵀ) + cn n nᵀ (damping across / along the
+    // normal), for the DOFs moving the sphere's body, and separately for those moving the
+    // touched body. (Cross terms between the two are left out: they would couple separate
+    // branches of the tree and break the sparse solve. What is kept still damps each side.)
+    for k in 0..data.contacts.len() {
+        let cf = data.contacts[k];
+        let (c, n) = (cf.contact.pos, cf.contact.normal);
+        let [ct, cn] = cf.damping;
         if ct == 0.0 && cn == 0.0 {
             continue;
         }
-        let x = data.sphere_xpos[s];
-        let c = [x[0], x[1], g.height];
-        // C += Jᵀ diag(ct, ct, cn) J, only for DOF pairs on the path to the root.
-        let mut i = model.body_last_dof(model.spheres.body[s]);
-        while let Some(ii) = i {
-            let ji = point_jacobian(&data.cdof[ii], c);
-            let mut j = Some(ii);
-            while let Some(jj) = j {
-                let jj_vec = point_jacobian(&data.cdof[jj], c);
-                let cij = ct * (ji[0] * jj_vec[0] + ji[1] * jj_vec[1]) + cn * ji[2] * jj_vec[2];
-                data.qld[ii * nv + jj] += dt * cij;
-                j = model.dof_parent[jj];
+        let bodies = [model.spheres.body[cf.contact.sphere], cf.contact.body];
+        for body in bodies {
+            let mut i = model.body_last_dof(body);
+            while let Some(ii) = i {
+                let ji = point_jacobian(&data.cdof[ii], c);
+                let jin = dot(ji, n);
+                let mut j = Some(ii);
+                while let Some(jj) = j {
+                    let jj_vec = point_jacobian(&data.cdof[jj], c);
+                    let cij = ct * dot(ji, jj_vec) + (cn - ct) * jin * dot(jj_vec, n);
+                    data.qld[ii * nv + jj] += dt * cij;
+                    j = model.dof_parent[jj];
+                }
+                i = model.dof_parent[ii];
             }
-            i = model.dof_parent[ii];
         }
     }
 }
@@ -184,11 +194,48 @@ pub fn solve_mass_matrix(model: &Model, qld: &[f64], x: &mut [f64]) {
     }
 }
 
-/// Joint damping: `qfrc_passive = -damping * qvel`.
+/// Joint damping (`-damping · qvel`), plus joint limits. Requires `mass_matrix`.
+///
+/// A joint past its `range` gets a critically damped spring pushing it back. Its stiffness
+/// is scaled by the joint's own inertia `M_jj`, so every joint, light or heavy, comes back
+/// within about `limit_timeconst` seconds, and the same setting is stable for any robot.
 pub fn passive_forces(model: &Model, data: &mut Data) {
-    for d in 0..model.nv() {
+    let nv = model.nv();
+    for d in 0..nv {
         data.qfrc_passive[d] = -model.dof_damping[d] * data.qvel[d];
+        data.limit_damping[d] = 0.0;
     }
+    let w = limit_rate(model);
+    let j = &model.joints;
+    for jnt in 0..model.njoints() {
+        let Some([lo, hi]) = j.range[jnt] else {
+            continue;
+        };
+        if !matches!(j.kind[jnt], JointKind::Hinge | JointKind::Slide) {
+            continue;
+        }
+        let (q, d) = (data.qpos[j.qpos_adr[jnt]], j.dof_adr[jnt]);
+        let v = data.qvel[d];
+        let m = data.qm[d * nv + d];
+        // Signed distance past the limit, and the direction to push back.
+        let (past, dir) = if q < lo {
+            (lo - q, 1.0)
+        } else if q > hi {
+            (q - hi, -1.0)
+        } else {
+            continue;
+        };
+        let force = (m * w * w * past - m * 2.0 * w * v * dir).max(0.0);
+        if force > 0.0 {
+            data.qfrc_passive[d] += dir * force;
+            data.limit_damping[d] = m * 2.0 * w;
+        }
+    }
+}
+
+/// Joint-limit spring rate ω (1/s): `1 / limit_timeconst`, kept slow enough for the timestep.
+pub fn limit_rate(model: &Model) -> f64 {
+    (1.0 / model.limit_timeconst).min(0.3 / model.timestep)
 }
 
 /// Actuators: `qfrc_actuator` from `ctrl` (formula in `model::Actuators`). The `kd` part is a damper, so it also
@@ -209,55 +256,74 @@ pub fn actuator_forces(model: &Model, data: &mut Data) {
     }
 }
 
-/// Ground contact: fill `sphere_xpos`, `sphere_force` and `qfrc_contact`.
+/// Contact: fill `sphere_xpos`, `sphere_force`, `contacts` and `qfrc_contact`.
 /// Requires `fwd_position` and `fwd_velocity`.
+///
+/// Each contact is a spring-damper along the surface normal (it can only push), plus
+/// friction across it that opposes sliding, smoothly reaching `μ × normal force`. Speeds are
+/// *relative* to the touched body, which gets the equal and opposite force.
 pub fn contact_forces(model: &Model, data: &mut Data) {
     data.qfrc_contact.fill(0.0);
+    data.contacts.clear();
     let sp = &model.spheres;
+    let p = model.contact_params();
     for s in 0..sp.body.len() {
         let body = sp.body[s];
-        let center = add(data.xpos[body], quat_rotate(data.xquat[body], sp.pos[s]));
-        data.sphere_xpos[s] = center;
+        data.sphere_xpos[s] = add(data.xpos[body], quat_rotate(data.xquat[body], sp.pos[s]));
         data.sphere_force[s] = [0.0; 3];
         data.sphere_damping[s] = [0.0; 2];
+        let mut found = std::mem::take(&mut data.contacts);
+        crate::collision::sphere_contacts(model, data, s, |c| {
+            found.push(ContactForce {
+                contact: c,
+                force: [0.0; 3],
+                damping: [0.0; 2],
+            })
+        });
+        data.contacts = found;
+    }
 
-        let Some(g) = model.ground else { continue };
-        let depth = g.height - (center[2] - sp.radius[s]);
-        if depth <= 0.0 {
-            continue; // not touching
-        }
-
-        // Contact point: where the sphere meets the ground. Its velocity: v0 + ω × c.
-        let c = [center[0], center[1], g.height];
-        let v = &data.cvel[body];
-        let vel = add([v[3], v[4], v[5]], cross([v[0], v[1], v[2]], c));
-
-        // Normal: spring + damper, but the ground can only push.
-        let normal = (g.stiffness * depth - g.damping * vel[2]).max(0.0);
-        // Friction: opposes sliding, magnitude → μ·normal once sliding faster than slip_velocity.
-        let slip = (vel[0] * vel[0] + vel[1] * vel[1] + g.slip_velocity * g.slip_velocity).sqrt();
-        let force = [
-            -g.friction * normal * vel[0] / slip,
-            -g.friction * normal * vel[1] / slip,
-            normal,
+    for k in 0..data.contacts.len() {
+        let c = data.contacts[k].contact;
+        let (a, b, n) = (sp.body[c.sphere], c.body, c.normal);
+        // Velocity of the contact point on the sphere's body, relative to the other body.
+        let vel = sub(
+            point_velocity(&data.cvel[a], c.pos),
+            point_velocity(&data.cvel[b], c.pos),
+        );
+        let vn = dot(vel, n);
+        let normal = (p.stiffness * c.depth - p.damping * vn).max(0.0);
+        let vt = sub(vel, scale(n, vn)); // sliding velocity
+        let slip = (dot(vt, vt) + p.slip_velocity * p.slip_velocity).sqrt();
+        let force = sub(scale(n, normal), scale(vt, p.friction * normal / slip));
+        let damping = [
+            p.friction * normal / slip,
+            if normal > 0.0 { p.damping } else { 0.0 },
         ];
-        data.sphere_force[s] = force;
-        // Damping coefficients for the implicit solve: force / velocity of each part.
-        data.sphere_damping[s] = [
-            g.friction * normal / slip,
-            if normal > 0.0 { g.damping } else { 0.0 },
-        ];
+        data.contacts[k].force = force;
+        data.contacts[k].damping = damping;
+        data.sphere_force[c.sphere] = add(data.sphere_force[c.sphere], force);
+        let sd = &mut data.sphere_damping[c.sphere];
+        sd[0] += damping[0];
+        sd[1] += damping[1];
 
-        // A force F at point c is the spatial force [c × F; F]. Each DOF that moves
-        // the body feels its projection onto that DOF's axis.
-        let n = cross(c, force);
-        let f = [n[0], n[1], n[2], force[0], force[1], force[2]];
-        let mut d = model.body_last_dof(body);
-        while let Some(dd) = d {
-            data.qfrc_contact[dd] += sp_dot(&data.cdof[dd], &f);
-            d = model.dof_parent[dd];
+        // A force F at point c is the spatial force [c × F; F]. Each DOF moving a body feels
+        // its projection on that DOF's axis: + on the sphere's body, − on the other one.
+        let m = cross(c.pos, force);
+        let f = [m[0], m[1], m[2], force[0], force[1], force[2]];
+        for (body, sign) in [(a, 1.0), (b, -1.0)] {
+            let mut d = model.body_last_dof(body);
+            while let Some(dd) = d {
+                data.qfrc_contact[dd] += sign * sp_dot(&data.cdof[dd], &f);
+                d = model.dof_parent[dd];
+            }
         }
     }
+}
+
+/// Velocity of the world point `p` moving with a body whose spatial velocity is `v`.
+fn point_velocity(v: &Spatial, p: Vec3) -> Vec3 {
+    add([v[3], v[4], v[5]], cross([v[0], v[1], v[2]], p))
 }
 
 /// Compute everything for the current state, ending with `qacc`.
@@ -467,6 +533,170 @@ mod tests {
             "not rolling: ω r = {}",
             spin * 0.1
         );
+    }
+
+    /// A free 1 kg box of half size 0.1 with corner points (it can rest on things) and a
+    /// box geom (other spheres can hit it).
+    fn add_free_box(model: &mut Model, name: &str, pos: Vec3) -> usize {
+        let i = 1.0 / 12.0 * 1.0 * (0.2f64.powi(2) * 2.0);
+        let b = model.add_body(
+            name,
+            WORLD,
+            BodyDesc {
+                mass: 1.0,
+                inertia: [i; 3],
+                ..Default::default()
+            },
+        );
+        model.add_joint(b, JointKind::Free, [0.0, 0.0, 1.0]);
+        let jnt = model.njoints() - 1;
+        let qa = model.joints.qpos_adr[jnt];
+        model.qpos0[qa..qa + 3].copy_from_slice(&pos);
+        model.add_box_points(b, [0.0; 3], [1.0, 0.0, 0.0, 0.0], [0.1; 3], 0.005);
+        model.add_geom_box(b, [0.0; 3], [1.0, 0.0, 0.0, 0.0], [0.1; 3]);
+        b
+    }
+
+    #[test]
+    fn ball_rests_on_a_static_platform() {
+        let mut model = ball(1.0);
+        model.add_geom_box(
+            WORLD,
+            [0.0, 0.0, 0.25],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.25],
+        );
+        let mut data = Data::new(&model);
+        data.qpos[2] = 0.7;
+        for _ in 0..30_000 {
+            step(&model, &mut data);
+        }
+        // On top of the 0.5 m platform, sunk in by its weight / stiffness.
+        let expected = 0.5 + 0.1 - 9.81 / model.contact_params().stiffness;
+        assert!(
+            (data.qpos[2] - expected).abs() < 1e-4,
+            "z = {}",
+            data.qpos[2]
+        );
+    }
+
+    /// A box on a ramp tilted by `deg`: (start x, x after 1 s).
+    fn box_on_ramp(deg: f64, friction: f64) -> (f64, f64) {
+        let mut model = Model::new(2e-4);
+        model.ground = None;
+        let p = crate::GroundContact {
+            friction,
+            ..Default::default()
+        };
+        model.ground = Some(crate::GroundContact { height: -10.0, ..p });
+        let tilt = deg.to_radians();
+        // Ramp: a long thin box rotated about y; its top surface goes down along +x.
+        model.add_geom_box(
+            WORLD,
+            [0.0; 3],
+            quat_from_axis_angle([0.0, 1.0, 0.0], tilt),
+            [3.0, 1.0, 0.1],
+        );
+        add_free_box(&mut model, "crate", [0.0; 3]);
+        let mut data = Data::new(&model);
+        // Place the box resting on the ramp surface, tilted with it.
+        let n = quat_rotate(quat_from_axis_angle([0.0, 1.0, 0.0], tilt), [0.0, 0.0, 1.0]);
+        data.qpos[0..3].copy_from_slice(&scale(n, 0.2));
+        data.qpos[3..7].copy_from_slice(&quat_from_axis_angle([0.0, 1.0, 0.0], tilt));
+        for _ in 0..2500 {
+            step(&model, &mut data); // settle for 0.5 s
+        }
+        let x0 = data.qpos[0];
+        for _ in 0..5000 {
+            step(&model, &mut data);
+        }
+        (x0, data.qpos[0])
+    }
+
+    #[test]
+    fn box_sticks_on_a_gentle_ramp_and_slides_on_a_steep_one() {
+        // μ = 0.5: holds if tan(tilt) < 0.5 (26.6°).
+        let (x0, x1) = box_on_ramp(15.0, 0.5);
+        assert!((x1 - x0).abs() < 0.01, "should stick, moved {}", x1 - x0);
+        // At 35°: a = g (sin θ − μ cos θ) = 1.61 m/s² down the slope. It already slides
+        // during the 0.5 s settle (v = 0.5 a), so in the next second: 0.5 a + a / 2 = a.
+        let (x0, x1) = box_on_ramp(35.0, 0.5);
+        let slide = (x1 - x0) / 35f64.to_radians().cos();
+        let t = 35f64.to_radians();
+        let a = 9.81 * (t.sin() - 0.5 * t.cos());
+        assert!(
+            (slide - a).abs() < 0.05,
+            "slid {slide} m along the ramp, expected {a}"
+        );
+    }
+
+    #[test]
+    fn a_thrown_ball_pushes_a_box() {
+        let mut model = ball(0.5);
+        let crate_body = add_free_box(&mut model, "crate", [0.5, 0.0, 0.1]);
+        let mut data = Data::new(&model);
+        let nq_ball = 7;
+        data.qpos[2] = 0.1;
+        data.qvel[0] = 3.0; // ball rolls/slides towards the box at 3 m/s
+        for _ in 0..5000 {
+            step(&model, &mut data); // 0.5 s
+        }
+        let crate_x = data.qpos[nq_ball];
+        assert!(crate_x > 0.55, "box should be pushed: x = {crate_x}");
+        assert!(
+            data.qvel[0] < 2.0,
+            "ball should slow down: {}",
+            data.qvel[0]
+        );
+        assert_eq!(model.bodies.name[crate_body], "crate");
+        assert!(data.qpos.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn ball_rolls_down_a_hill() {
+        // Heightfield sloping down along +x: h = 0.5 − 0.2 x, over 0..2.5 m.
+        let mut model = ball(1.0);
+        let (nx, ny, cell) = (11, 5, 0.25);
+        let heights = (0..ny)
+            .flat_map(|_| (0..nx).map(|i| 0.5 - 0.2 * 0.25 * i as f64))
+            .collect();
+        model.add_heightfield([0.0, -0.5, 0.0], cell, nx, ny, heights);
+        let mut data = Data::new(&model);
+        data.qpos[0] = 0.5;
+        data.qpos[2] = 0.5 - 0.1 + 0.1 * (1.0 + 0.04f64).sqrt() + 0.01;
+        for _ in 0..5000 {
+            step(&model, &mut data); // 0.5 s
+        }
+        // Rolling down a slope of angle θ: a = (5/7) g sin θ; v = a t ≈ 0.69 m/s.
+        let a = 5.0 / 7.0 * 9.81 * (0.2f64.atan()).sin();
+        assert!(
+            (data.qvel[0] - a * 0.5).abs() < 0.1,
+            "vx = {}, expected ≈ {}",
+            data.qvel[0],
+            a * 0.5
+        );
+    }
+
+    #[test]
+    fn joint_limits_stop_a_pendulum() {
+        // A hanging pendulum, released at 0.8 rad but limited to [0.3, 1.0]: gravity pulls it
+        // towards 0, the limit stops it at 0.3 (minus a small sag of the soft stop).
+        let mut model = crate::models::pendulum_chain(1, 1e-3);
+        model.set_joint_range(0, 0.3, 1.0);
+        let mut data = Data::new(&model);
+        data.qpos[0] = 0.8;
+        let mut lowest = f64::MAX;
+        for _ in 0..3000 {
+            step(&model, &mut data);
+            lowest = lowest.min(data.qpos[0]);
+        }
+        assert!(
+            (data.qpos[0] - 0.3).abs() < 0.01,
+            "rests at {}",
+            data.qpos[0]
+        );
+        assert!(lowest > 0.25, "overshoot to {lowest}");
+        assert!(data.qvel[0].abs() < 1e-3);
     }
 
     #[test]

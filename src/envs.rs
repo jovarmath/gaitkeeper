@@ -69,15 +69,13 @@ impl Ctx<'_> {
         self.point_velocity(self.model.spheres.body[s], self.data.sphere_xpos[s])
     }
 
-    /// Gap between sphere `s` and the ground (negative = pressed in). `inf` without ground.
+    /// Gap between sphere `s` and whatever is under it: ground, terrain or objects
+    /// (negative = pressed in).
     pub fn sphere_clearance(&self, s: usize) -> f64 {
-        match self.model.ground {
-            Some(g) => self.data.sphere_xpos[s][2] - self.model.spheres.radius[s] - g.height,
-            None => f64::INFINITY,
-        }
+        crate::collision::sphere_clearance(self.model, self.data, s)
     }
 
-    /// Is sphere `s` touching the ground (within 2 mm)?
+    /// Is sphere `s` touching anything (within 2 mm)?
     pub fn in_contact(&self, s: usize) -> bool {
         self.sphere_clearance(s) < 2e-3
     }

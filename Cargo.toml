@@ -37,6 +37,10 @@ name = "cartpole"
 required-features = ["rl", "viz"]
 
 [[example]]
+name = "robot"
+required-features = ["viz"]
+
+[[example]]
 name = "play"
 required-features = ["rl", "viz"]
 

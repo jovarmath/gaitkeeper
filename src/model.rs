@@ -120,6 +120,70 @@ impl Default for GroundContact {
     }
 }
 
+/// Shape of a world geom: something spheres can touch (besides the ground plane).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeomShape {
+    /// A box with these half sizes, centred on the geom frame.
+    Box { half: [f64; 3] },
+    /// A height grid: `heights[iy * nx + ix]` is the surface height at
+    /// `(ix · cell, iy · cell)` relative to the geom frame's origin (its rotation is ignored).
+    /// Smoothly interpolated in between: for rough or hilly ground. Only on the world body.
+    Heightfield {
+        nx: usize,
+        ny: usize,
+        cell: f64,
+        heights: Vec<f64>,
+    },
+}
+
+/// Geometry collision spheres can touch. On the world body it is static terrain (stairs,
+/// ramps, walls, hills); on a moving body it is a solid object, e.g. a box to push.
+#[derive(Debug, PartialEq, Clone, Default)]
+pub struct Geoms {
+    pub body: Vec<usize>,
+    pub pos: Vec<[f64; 3]>,
+    pub quat: Vec<[f64; 4]>,
+    pub shape: Vec<GeomShape>,
+    /// RGBA colour for the viewer.
+    pub rgba: Vec<[f32; 4]>,
+}
+
+/// What a visual looks like. Visuals are only drawn, never simulated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VisualShape {
+    Box {
+        half: [f64; 3],
+    },
+    Sphere {
+        radius: f64,
+    },
+    /// Along the local z axis, centred.
+    Cylinder {
+        radius: f64,
+        length: f64,
+    },
+    /// Along the local z axis, centred; `length` excludes the round ends.
+    Capsule {
+        radius: f64,
+        length: f64,
+    },
+    /// A mesh file (`.stl`, `.obj`, `.glb`, `.gltf`, `.dae`), scaled per axis.
+    Mesh {
+        path: String,
+        scale: [f64; 3],
+    },
+}
+
+/// How each body looks in the viewer (e.g. the meshes of a URDF).
+#[derive(Debug, PartialEq, Clone, Default)]
+pub struct Visuals {
+    pub body: Vec<usize>,
+    pub pos: Vec<[f64; 3]>,
+    pub quat: Vec<[f64; 4]>,
+    pub shape: Vec<VisualShape>,
+    pub rgba: Vec<[f32; 4]>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub timestep: f64,
@@ -130,6 +194,13 @@ pub struct Model {
     pub actuators: Actuators,
     /// Ground plane, if any.
     pub ground: Option<GroundContact>,
+    /// Terrain and objects that spheres can touch (see `Geoms`). They use the ground's
+    /// stiffness, damping and friction (or the defaults if there is no ground).
+    pub geoms: Geoms,
+    /// What the viewer draws for each body.
+    pub visuals: Visuals,
+    /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
+    pub limit_timeconst: f64,
     /// Starting joint positions used by `Data::new` (length `nq`). Edit to change the initial pose.
     pub qpos0: Vec<f64>,
     /// Damping per DOF: adds a force `-dof_damping * qvel` (length `nv`).
@@ -155,6 +226,9 @@ impl Model {
             spheres: Spheres::default(),
             actuators: Actuators::default(),
             ground: None,
+            geoms: Geoms::default(),
+            visuals: Visuals::default(),
+            limit_timeconst: 0.02,
             qpos0: Vec::new(),
             dof_damping: Vec::new(),
             dof_body: Vec::new(),
@@ -357,6 +431,132 @@ impl Model {
         assert!(damping >= 0.0, "damping must not be negative");
         let adr = self.joints.dof_adr[jnt];
         self.dof_damping[adr..adr + self.joints.kind[jnt].nv()].fill(damping);
+    }
+
+    /// Contact stiffness, damping and friction for every contact.
+    pub fn contact_params(&self) -> GroundContact {
+        self.ground.unwrap_or_default()
+    }
+
+    /// Add a solid box spheres can touch. On `WORLD` it is fixed terrain (a step, wall,
+    /// ramp...); on a moving body, it is that body's solid shape (give that body
+    /// `add_box_points` too, so it rests on the ground and terrain itself).
+    pub fn add_geom_box(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        half: [f64; 3],
+    ) -> usize {
+        assert!(body < self.nbody(), "body {body} does not exist");
+        assert!(
+            half.iter().all(|&h| h > 0.0),
+            "box half sizes must be positive"
+        );
+        self.push_geom(
+            body,
+            pos,
+            quat,
+            GeomShape::Box { half },
+            [0.55, 0.57, 0.6, 1.0],
+        )
+    }
+
+    /// Add rough or hilly ground: a grid of `nx × ny` heights, `cell` m apart, with
+    /// corner (0, 0) at `origin`. See `GeomShape::Heightfield`.
+    pub fn add_heightfield(
+        &mut self,
+        origin: [f64; 3],
+        cell: f64,
+        nx: usize,
+        ny: usize,
+        heights: Vec<f64>,
+    ) -> usize {
+        assert!(
+            nx >= 2 && ny >= 2 && cell > 0.0,
+            "heightfield needs at least 2×2 points"
+        );
+        assert_eq!(heights.len(), nx * ny, "heights must have nx * ny values");
+        let shape = GeomShape::Heightfield {
+            nx,
+            ny,
+            cell,
+            heights,
+        };
+        self.push_geom(
+            crate::WORLD,
+            origin,
+            [1.0, 0.0, 0.0, 0.0],
+            shape,
+            [0.45, 0.5, 0.42, 1.0],
+        )
+    }
+
+    fn push_geom(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        shape: GeomShape,
+        rgba: [f32; 4],
+    ) -> usize {
+        let g = &mut self.geoms;
+        g.body.push(body);
+        g.pos.push(pos);
+        g.quat.push(normalize(quat));
+        g.shape.push(shape);
+        g.rgba.push(rgba);
+        g.body.len() - 1
+    }
+
+    /// Make a box-shaped part of `body` touch things: a contact sphere of radius `r` in each
+    /// corner (so the box's outer extent is exactly `half`).
+    pub fn add_box_points(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        half: [f64; 3],
+        r: f64,
+    ) {
+        let r = r.min(half[0]).min(half[1]).min(half[2]);
+        for corner in 0..8 {
+            let sign = |k: usize| if corner >> k & 1 == 1 { 1.0 } else { -1.0 };
+            let local = [0, 1, 2].map(|k| sign(k) * (half[k] - r));
+            let p = crate::math::quat_rotate(normalize(quat), local);
+            self.add_sphere(body, [pos[0] + p[0], pos[1] + p[1], pos[2] + p[2]], r);
+        }
+    }
+
+    /// Make a capsule (or cylinder) part of `body` touch things: spheres of radius `r` along
+    /// the segment `a`–`b`, spaced at most one radius apart. Returns how many were added.
+    pub fn add_capsule_points(&mut self, body: usize, a: [f64; 3], b: [f64; 3], r: f64) -> usize {
+        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        let n = ((len / r).ceil() as usize + 1).max(2);
+        for i in 0..n {
+            let t = i as f64 / (n - 1) as f64;
+            self.add_sphere(body, [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k])), r);
+        }
+        n
+    }
+
+    /// Add something for the viewer to draw on `body`.
+    pub fn add_visual(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        shape: VisualShape,
+        rgba: [f32; 4],
+    ) -> usize {
+        assert!(body < self.nbody(), "body {body} does not exist");
+        let v = &mut self.visuals;
+        v.body.push(body);
+        v.pos.push(pos);
+        v.quat.push(normalize(quat));
+        v.shape.push(shape);
+        v.rgba.push(rgba);
+        v.body.len() - 1
     }
 
     /// Attach a collision sphere to `body`, centred at `pos` in the body's frame.

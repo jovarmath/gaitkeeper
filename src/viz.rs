@@ -1,15 +1,18 @@
 //! Stream a simulation to the Rerun viewer (enable with `--features viz`).
 //!
 //! What gets logged:
-//! - `world/bodies/<name>`: each body's pose, with a sphere at its centre of mass.
-//! - `world/skeleton`: lines joining parent → child → centre of mass.
-//! - `world/ground`, `world/contact_forces`: the ground and the force arrows on it.
+//! - `world/bodies/<name>`: each body's pose. Under it: its `visual/<k>` shapes and meshes
+//!   (from URDF `<visual>` or `model.add_visual`), its collision `spheres`, its object
+//!   `geom/<k>` boxes, and, for bodies without visuals, a ball at the centre of mass.
+//! - `world/terrain/<k>`: static boxes and heightfields; `world/ground`: the floor.
+//! - `world/skeleton` (models without visuals), `world/contact_forces` (arrows).
 //! - `plots/qpos/<i>`, `plots/qvel/<i>`, `plots/energy/*`: time series.
 
+use crate::model::{GeomShape, VisualShape};
 use crate::{Data, Model, WORLD, energy};
 use rerun::{
-    Arrows3D, Boxes3D, Color, Ellipsoids3D, FillMode, LineStrips3D, Quaternion, RecordingStream,
-    Scalars, Transform3D,
+    Arrows3D, Asset3D, Boxes3D, Capsules3D, Color, Cylinders3D, Ellipsoids3D, FillMode,
+    LineStrips3D, Mesh3D, Quaternion, RecordingStream, Scalars, Transform3D,
 };
 
 pub use rerun::RecordingStreamResult;
@@ -20,6 +23,19 @@ const PALETTE: [u32; 6] = [
 
 pub struct Viewer {
     rec: RecordingStream,
+}
+
+fn quat(q: [f64; 4]) -> Quaternion {
+    Quaternion::from_xyzw([q[1] as f32, q[2] as f32, q[3] as f32, q[0] as f32])
+}
+
+fn f3(v: [f64; 3]) -> [f32; 3] {
+    v.map(|x| x as f32)
+}
+
+fn color(rgba: [f32; 4]) -> Color {
+    let c = rgba.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+    Color::from_unmultiplied_rgba(c[0], c[1], c[2], c[3])
 }
 
 impl Viewer {
@@ -39,100 +55,192 @@ impl Viewer {
         )
     }
 
-    /// Log things that never change (the shapes attached to each body) once.
+    /// Log things that never change (shapes attached to bodies, terrain) once.
     fn init(model: &Model, rec: RecordingStream) -> RecordingStreamResult<Self> {
         let b = &model.bodies;
+        let has_visual = |body: usize| model.visuals.body.contains(&body);
+
         for body in 1..model.nbody() {
-            // Sphere volume ∝ mass, so heavier bodies look bigger.
-            let radius = 0.04 * b.mass[body].max(0.01).cbrt();
-            let ipos = b.ipos[body].map(|x| x as f32);
-            rec.log_static(
-                format!("world/bodies/{}/com", b.name[body]),
-                &Ellipsoids3D::from_centers_and_radii([ipos], [radius as f32])
-                    .with_colors([Color::from_u32(PALETTE[body % PALETTE.len()])])
-                    .with_fill_mode(FillMode::Solid),
-            )?;
-        }
-
-        // Collision spheres (e.g. feet), grouped per body so they move with it.
-        let sp = &model.spheres;
-        for (body, name) in b.name.iter().enumerate().skip(1) {
-            let mine: Vec<usize> = (0..sp.body.len()).filter(|&s| sp.body[s] == body).collect();
-            if mine.is_empty() {
-                continue;
+            let name = &b.name[body];
+            if !has_visual(body) && b.mass[body] > 0.0 {
+                // Debug look: a ball at the centre of mass, volume ∝ mass.
+                let radius = 0.04 * b.mass[body].max(0.01).cbrt();
+                rec.log_static(
+                    format!("world/bodies/{name}/com"),
+                    &Ellipsoids3D::from_centers_and_radii([f3(b.ipos[body])], [radius as f32])
+                        .with_colors([Color::from_u32(PALETTE[body % PALETTE.len()])])
+                        .with_fill_mode(FillMode::Solid),
+                )?;
             }
-            rec.log_static(
-                format!("world/bodies/{name}/spheres"),
-                &Ellipsoids3D::from_centers_and_radii(
-                    mine.iter().map(|&s| sp.pos[s].map(|x| x as f32)),
-                    mine.iter().map(|&s| sp.radius[s] as f32),
-                )
-                .with_colors([Color::from_u32(0x333333FF)])
-                .with_fill_mode(FillMode::Solid),
-            )?;
+            // Collision spheres; see-through when the body has a real look.
+            let sp = &model.spheres;
+            let mine: Vec<usize> = (0..sp.body.len()).filter(|&s| sp.body[s] == body).collect();
+            if !mine.is_empty() {
+                let c = if has_visual(body) {
+                    0x22222260
+                } else {
+                    0x333333FF
+                };
+                rec.log_static(
+                    format!("world/bodies/{name}/spheres"),
+                    &Ellipsoids3D::from_centers_and_radii(
+                        mine.iter().map(|&s| f3(sp.pos[s])),
+                        mine.iter().map(|&s| sp.radius[s] as f32),
+                    )
+                    .with_colors([Color::from_u32(c)])
+                    .with_fill_mode(FillMode::Solid),
+                )?;
+            }
         }
 
-        // Ground: a thin 10 m × 10 m slab with its top at the ground height.
+        // Visuals: each one a child entity, placed in its body's frame.
+        let v = &model.visuals;
+        for k in 0..v.body.len() {
+            let path = format!("world/bodies/{}/visual/{k}", b.name[v.body[k]]);
+            let mut place = Transform3D::from_translation_rotation(f3(v.pos[k]), quat(v.quat[k]));
+            let c = color(v.rgba[k]);
+            match &v.shape[k] {
+                VisualShape::Box { half } => {
+                    rec.log_static(path.as_str(), &place)?;
+                    rec.log_static(
+                        path,
+                        &Boxes3D::from_half_sizes([f3(*half)])
+                            .with_colors([c])
+                            .with_fill_mode(FillMode::Solid),
+                    )?;
+                }
+                VisualShape::Sphere { radius } => {
+                    rec.log_static(path.as_str(), &place)?;
+                    rec.log_static(
+                        path,
+                        &Ellipsoids3D::from_radii([*radius as f32])
+                            .with_colors([c])
+                            .with_fill_mode(FillMode::Solid),
+                    )?;
+                }
+                VisualShape::Cylinder { radius, length } => {
+                    rec.log_static(path.as_str(), &place)?;
+                    rec.log_static(
+                        path,
+                        &Cylinders3D::from_lengths_and_radii([*length as f32], [*radius as f32])
+                            .with_colors([c])
+                            .with_fill_mode(FillMode::Solid),
+                    )?;
+                }
+                VisualShape::Capsule { radius, length } => {
+                    rec.log_static(path.as_str(), &place)?;
+                    rec.log_static(
+                        path,
+                        &Capsules3D::from_lengths_and_radii([*length as f32], [*radius as f32])
+                            .with_translations([[0.0, 0.0, -0.5 * *length as f32]])
+                            .with_colors([c])
+                            .with_fill_mode(FillMode::Solid),
+                    )?;
+                }
+                VisualShape::Mesh { path: file, scale } => {
+                    place = place.with_scale(f3(*scale));
+                    rec.log_static(path.as_str(), &place)?;
+                    match Asset3D::from_file_path(file) {
+                        Ok(asset) => {
+                            // STL/OBJ carry no colour of their own: use the URDF's.
+                            let lower = file.to_lowercase();
+                            let asset = if lower.ends_with(".stl") || lower.ends_with(".obj") {
+                                asset.with_albedo_factor(c.0)
+                            } else {
+                                asset
+                            };
+                            rec.log_static(path, &asset)?;
+                        }
+                        Err(e) => eprintln!("viewer: cannot load mesh {file}: {e}"),
+                    }
+                }
+            }
+        }
+
+        // Geoms: terrain (static, in the world) and object shapes (move with their body).
+        let gm = &model.geoms;
+        for g in 0..gm.body.len() {
+            let path = if gm.body[g] == WORLD {
+                format!("world/terrain/{g}")
+            } else if has_visual(gm.body[g]) {
+                continue; // the body's own look covers it
+            } else {
+                format!("world/bodies/{}/geom/{g}", b.name[gm.body[g]])
+            };
+            match &gm.shape[g] {
+                GeomShape::Box { half } => {
+                    rec.log_static(
+                        path.as_str(),
+                        &Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g])),
+                    )?;
+                    rec.log_static(
+                        path,
+                        &Boxes3D::from_half_sizes([f3(*half)])
+                            .with_colors([color(gm.rgba[g])])
+                            .with_fill_mode(FillMode::Solid),
+                    )?;
+                }
+                GeomShape::Heightfield {
+                    nx,
+                    ny,
+                    cell,
+                    heights,
+                } => {
+                    rec.log_static(path.as_str(), &Transform3D::from_translation(f3(gm.pos[g])))?;
+                    rec.log_static(path, &heightfield_mesh(*nx, *ny, *cell, heights))?;
+                }
+            }
+        }
+
         if let Some(g) = model.ground {
-            rec.log_static(
-                "world/ground",
-                &Boxes3D::from_centers_and_half_sizes(
-                    [[0.0, 0.0, g.height as f32 - 0.005]],
-                    [[5.0, 5.0, 0.005]],
-                )
-                .with_colors([Color::from_u32(0x8A9A7BFF)])
-                .with_fill_mode(FillMode::Solid),
-            )?;
+            rec.log_static("world/ground", &checker_floor(g.height as f32))?;
         }
         Ok(Self { rec })
     }
 
-    /// Log the current state. Call `forward(model, data)` (or `step`) first so poses are fresh.
+    /// Log the current state. Call `forward(model, data)` (or `step`) first so poses and
+    /// contacts are fresh.
     pub fn log(&self, model: &Model, data: &Data) -> RecordingStreamResult<()> {
         let rec = &self.rec;
         rec.set_duration_secs("sim_time", data.time);
-        let f = |v: [f64; 3]| v.map(|x| x as f32);
 
         let mut segments = Vec::new();
         for body in 1..model.nbody() {
-            let [w, x, y, z] = data.xquat[body];
             rec.log(
                 format!("world/bodies/{}", model.bodies.name[body]),
                 &Transform3D::from_translation_rotation(
-                    f(data.xpos[body]),
-                    Quaternion::from_xyzw([x as f32, y as f32, z as f32, w as f32]),
+                    f3(data.xpos[body]),
+                    quat(data.xquat[body]),
                 ),
             )?;
             let parent = model.bodies.parent[body].unwrap_or(WORLD);
             segments.push(vec![
-                f(data.xpos[parent]),
-                f(data.xpos[body]),
-                f(data.xipos[body]),
+                f3(data.xpos[parent]),
+                f3(data.xpos[body]),
+                f3(data.xipos[body]),
             ]);
         }
-        rec.log(
-            "world/skeleton",
-            &LineStrips3D::new(segments)
-                .with_radii([0.01])
-                .with_colors([Color::from_u32(0xCCCCCCFF)]),
-        )?;
-
-        // Contact forces as arrows from the contact point (1 cm per 5 N).
-        if let Some(g) = model.ground {
-            let (mut origins, mut vectors) = (Vec::new(), Vec::new());
-            for (x, force) in data.sphere_xpos.iter().zip(&data.sphere_force) {
-                if force.iter().any(|&c| c != 0.0) {
-                    origins.push([x[0] as f32, x[1] as f32, g.height as f32]);
-                    vectors.push(force.map(|c| (c * 0.002) as f32));
-                }
-            }
+        if model.visuals.body.is_empty() {
             rec.log(
-                "world/contact_forces",
-                &Arrows3D::from_vectors(vectors)
-                    .with_origins(origins)
-                    .with_colors([Color::from_u32(0xE45756FF)]),
+                "world/skeleton",
+                &LineStrips3D::new(segments)
+                    .with_radii([0.01])
+                    .with_colors([Color::from_u32(0xCCCCCCFF)]),
             )?;
         }
+
+        // Contact forces as arrows from the contact point (1 cm per 5 N).
+        let (origins, vectors): (Vec<_>, Vec<_>) = data
+            .contacts
+            .iter()
+            .map(|c| (f3(c.contact.pos), c.force.map(|x| (x * 0.002) as f32)))
+            .unzip();
+        rec.log(
+            "world/contact_forces",
+            &Arrows3D::from_vectors(vectors)
+                .with_origins(origins)
+                .with_colors([Color::from_u32(0xE45756FF)]),
+        )?;
 
         for (i, q) in data.qpos.iter().enumerate() {
             rec.log(format!("plots/qpos/{i}"), &Scalars::new([*q]))?;
@@ -146,4 +254,77 @@ impl Viewer {
         rec.log("plots/energy/total", &Scalars::new([kinetic + potential]))?;
         Ok(())
     }
+}
+
+/// A 20 m × 20 m checkerboard (0.5 m squares), so motion over the floor is easy to see.
+fn checker_floor(z: f32) -> Mesh3D {
+    let (n, size) = (40, 0.5f32);
+    let (mut pos, mut tri, mut col) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (
+                (i as f32 - n as f32 / 2.0) * size,
+                (j as f32 - n as f32 / 2.0) * size,
+            );
+            let k = pos.len() as u32;
+            pos.extend([
+                [x, y, z],
+                [x + size, y, z],
+                [x + size, y + size, z],
+                [x, y + size, z],
+            ]);
+            let c = if (i + j) % 2 == 0 {
+                Color::from_u32(0xB8BFB0FF)
+            } else {
+                Color::from_u32(0x9CA694FF)
+            };
+            col.extend([c; 4]);
+            tri.extend([[k, k + 1, k + 2], [k, k + 2, k + 3]]);
+        }
+    }
+    Mesh3D::new(pos)
+        .with_triangle_indices(tri)
+        .with_vertex_colors(col)
+        .with_vertex_normals(vec![[0.0f32, 0.0, 1.0]; (n * n * 4) as usize])
+}
+
+/// A heightfield as a triangle mesh, coloured from green (low) to brown (high).
+fn heightfield_mesh(nx: usize, ny: usize, cell: f64, heights: &[f64]) -> Mesh3D {
+    let (lo, hi) = heights
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), &h| (a.min(h), b.max(h)));
+    let span = (hi - lo).max(1e-9);
+    let h = |i: usize, j: usize| heights[j.min(ny - 1) * nx + i.min(nx - 1)];
+    let (mut pos, mut nrm, mut col, mut tri) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for j in 0..ny {
+        for i in 0..nx {
+            pos.push([
+                (i as f64 * cell) as f32,
+                (j as f64 * cell) as f32,
+                h(i, j) as f32,
+            ]);
+            let dx = (h(i + 1, j) - h(i.saturating_sub(1), j)) / (2.0 * cell);
+            let dy = (h(i, j + 1) - h(i, j.saturating_sub(1))) / (2.0 * cell);
+            let l = (1.0 + dx * dx + dy * dy).sqrt();
+            nrm.push([(-dx / l) as f32, (-dy / l) as f32, (1.0 / l) as f32]);
+            let t = ((h(i, j) - lo) / span) as f32;
+            let mix = |a: f32, b: f32| (a + (b - a) * t) * 255.0;
+            col.push(Color::from_rgb(
+                mix(0.42, 0.60) as u8,
+                mix(0.55, 0.45) as u8,
+                mix(0.35, 0.30) as u8,
+            ));
+        }
+    }
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let k = (j * nx + i) as u32;
+            let n = nx as u32;
+            tri.extend([[k, k + 1, k + n + 1], [k, k + n + 1, k + n]]);
+        }
+    }
+    Mesh3D::new(pos)
+        .with_triangle_indices(tri)
+        .with_vertex_normals(nrm)
+        .with_vertex_colors(col)
 }

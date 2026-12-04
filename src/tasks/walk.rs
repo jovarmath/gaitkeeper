@@ -215,8 +215,7 @@ pub fn duty_factors(model: &Model, states: &[Data]) -> [f64; FEET] {
         let mut d = d.clone();
         crate::kinematics::fwd_position(model, &mut d);
         for (f, x) in on.iter_mut().enumerate() {
-            let z = crate::urdf::sphere_world_pos(model, &d, f)[2] - model.spheres.radius[f];
-            if z < 2e-3 {
+            if crate::collision::sphere_clearance(model, &d, f) < 2e-3 {
                 *x += 1.0 / states.len() as f64;
             }
         }

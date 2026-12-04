@@ -108,6 +108,7 @@ impl GpuBatch {
             .flat_map(|_| init.ctrl.iter().map(|&x| x as f32))
             .collect();
         let ctrl = make("ctrl", &ctrl0);
+        let world = make("world", &world_layout(&model).data);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
             size: 16,
@@ -143,6 +144,10 @@ impl GpuBatch {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: ctrl.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: world.as_entire_binding(),
                 },
             ],
         });
@@ -309,6 +314,8 @@ struct Params { n_envs: u32, n_steps: u32 }
 @group(0) @binding(2) var<storage, read_write> qfrc_buf: array<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
 @group(0) @binding(4) var<storage, read_write> ctrl_buf: array<f32>;
+// Static world geometry (terrain): boxes, then heightfield headers, then heights.
+@group(0) @binding(5) var<storage, read> world_buf: array<f32>;
 
 const SPZERO = Sp(vec3f(0.0), vec3f(0.0));
 
@@ -339,6 +346,108 @@ fn quat_integrate(q: vec4f, w: vec3f, dt: f32) -> vec4f {
     return normalize(qmul(q, dq));
 }
 
+// ---- Contact (same as collision.rs + dynamics::contact_forces) ----
+// A hit: contact point on the other surface, normal towards the sphere, depth (<= 0: none).
+struct Hit { c: vec3f, n: vec3f, depth: f32 }
+const NOHIT = Hit(vec3f(0.0), vec3f(0.0, 0.0, 1.0), -1.0);
+// Contact damping as a 6×6 spatial matrix, in blocks (see `kadd`).
+struct Kmat { ww: mat3x3f, vw: mat3x3f, vv: mat3x3f }
+const KZERO = Kmat(mat3x3f(), mat3x3f(), mat3x3f());
+
+fn hit_plane(center: vec3f, r: f32, h: f32) -> Hit {
+    let depth = h - (center.z - r);
+    if (depth <= 0.0) { return NOHIT; }
+    return Hit(vec3f(center.xy, h), vec3f(0.0, 0.0, 1.0), depth);
+}
+
+fn hit_box(center: vec3f, r: f32, bp: vec3f, bq: vec4f, half: vec3f) -> Hit {
+    let l = qrot(vec4f(bq.x, -bq.yzw), center - bp);
+    if (any(abs(l) > half + vec3f(r))) { return NOHIT; }
+    let cl = clamp(l, -half, half);
+    let d = l - cl;
+    let dist = length(d);
+    if (dist > 1e-6) {
+        if (dist >= r) { return NOHIT; }
+        return Hit(bp + qrot(bq, cl), qrot(bq, d / dist), r - dist);
+    }
+    // Centre inside: out through the nearest face.
+    let pen = half - abs(l);
+    var k = 0;
+    if (pen.y < pen.x) { k = 1; }
+    if (pen.z < pen[k]) { k = 2; }
+    let sgn = select(-1.0, 1.0, l[k] >= 0.0);
+    var n = vec3f(0.0);
+    n[k] = sgn;
+    var p = l;
+    p[k] = sgn * half[k];
+    return Hit(bp + qrot(bq, p), qrot(bq, n), r + pen[k]);
+}
+
+fn hit_static_box(center: vec3f, r: f32, g: u32) -> Hit {
+    let o = g * 12u;
+    let w = &world_buf;
+    return hit_box(center, r, vec3f((*w)[o], (*w)[o + 1u], (*w)[o + 2u]),
+        vec4f((*w)[o + 3u], (*w)[o + 4u], (*w)[o + 5u], (*w)[o + 6u]),
+        vec3f((*w)[o + 7u], (*w)[o + 8u], (*w)[o + 9u]));
+}
+
+fn hit_heightfield(center: vec3f, r: f32, header: u32) -> Hit {
+    let w = &world_buf;
+    let origin = vec3f((*w)[header], (*w)[header + 1u], (*w)[header + 2u]);
+    let cell = (*w)[header + 3u];
+    let nx = u32((*w)[header + 4u]);
+    let ny = u32((*w)[header + 5u]);
+    let base = u32((*w)[header + 6u]);
+    let f = (center.xy - origin.xy) / cell;
+    if (f.x < 0.0 || f.y < 0.0 || f.x > f32(nx - 1u) || f.y > f32(ny - 1u)) { return NOHIT; }
+    let ix = min(u32(floor(f.x)), nx - 2u);
+    let iy = min(u32(floor(f.y)), ny - 2u);
+    let t = f - vec2f(f32(ix), f32(iy));
+    let i00 = base + iy * nx + ix;
+    let h00 = (*w)[i00]; let h10 = (*w)[i00 + 1u];
+    let h01 = (*w)[i00 + nx]; let h11 = (*w)[i00 + nx + 1u];
+    let h = mix(mix(h00, h10, t.x), mix(h01, h11, t.x), t.y) + origin.z;
+    let dx = ((h10 - h00) * (1.0 - t.y) + (h11 - h01) * t.y) / cell;
+    let dy = ((h01 - h00) * (1.0 - t.x) + (h11 - h10) * t.x) / cell;
+    let n = normalize(vec3f(-dx, -dy, 1.0));
+    let gap = (center.z - h) * n.z;
+    let depth = r - gap;
+    if (depth <= 0.0) { return NOHIT; }
+    return Hit(center - n * gap, n, depth);
+}
+
+fn ptvel(cv: Sp, c: vec3f) -> vec3f { return cv.v + cross(cv.w, c); }
+fn spforce(c: vec3f, f: vec3f) -> Sp { return Sp(cross(c, f), f); }
+
+// Add D = ct (I − n nᵀ) + cn n nᵀ seen through the point Jacobian at c: K += Φᵀ D Φ with
+// Φ = [−[c]× | I], so that s_iᵀ K s_j = J_i(c)ᵀ D J_j(c).
+fn kadd(k: Kmat, c: vec3f, n: vec3f, ct: f32, cn: f32) -> Kmat {
+    let eye = mat3x3f(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+    let d = eye * ct + mat3x3f(n * n.x, n * n.y, n * n.z) * (cn - ct);
+    let x = mat3x3f(vec3f(0.0, c.z, -c.y), vec3f(-c.z, 0.0, c.x), vec3f(c.y, -c.x, 0.0)); // x w = c × w
+    let dx = d * x;
+    return Kmat(k.ww + transpose(x) * dx, k.vw + dx, k.vv + d);
+}
+fn kquad(k: Kmat, a: Sp, b: Sp) -> f32 {
+    return dot(a.v, k.vv * b.v) - dot(a.v, k.vw * b.w) - dot(b.v, k.vw * a.w) + dot(a.w, k.ww * b.w);
+}
+
+// Contact force for a hit with relative velocity `vel`; accumulates the spatial force and
+// the (dt-scaled) damping matrix of the sphere's body. Returns the force and its damping.
+struct Touch { f: vec3f, ct: f32, cn: f32 }
+fn touch(h: Hit, vel: vec3f, fs: ptr<function, Sp>, k: ptr<function, Kmat>) -> Touch {
+    let vn = dot(vel, h.n);
+    let fnorm = max(0.0, CK * h.depth - CD * vn);
+    let vt = vel - h.n * vn;
+    let slip = sqrt(dot(vt, vt) + CSLIP2);
+    let force = h.n * fnorm - vt * (CMU * fnorm / slip);
+    let ct = DT * CMU * fnorm / slip;
+    let cn = select(0.0, DT * CD, fnorm > 0.0);
+    *fs = spadd(*fs, spforce(h.c, force));
+    *k = kadd(*k, h.c, h.n, ct, cn);
+    return Touch(force, ct, cn);
+}
+
 fn body_inertia(m: f32, c: vec3f, q: vec4f, diag: vec3f) -> Inr {
     let r = mat3x3f(qrot(q, vec3f(1.0, 0.0, 0.0)), qrot(q, vec3f(0.0, 1.0, 0.0)), qrot(q, vec3f(0.0, 0.0, 1.0)));
     let ic = r * mat3x3f(diag.x, 0.0, 0.0, 0.0, diag.y, 0.0, 0.0, 0.0, diag.z) * transpose(r);
@@ -348,6 +457,85 @@ fn body_inertia(m: f32, c: vec3f, q: vec4f, diag: vec3f) -> Inr {
     return Inr(ic + (eye * dot(c, c) - outer) * m, c * m, m);
 }
 "#;
+
+/// Static world geometry packed for the shader: 12 floats per box (position, rotation,
+/// half sizes), then 8 per heightfield header (origin, cell, nx, ny, start of its heights),
+/// then all heights.
+struct WorldLayout {
+    data: Vec<f32>,
+    n_boxes: usize,
+    /// Index of each heightfield's header in `data`.
+    heightfields: Vec<usize>,
+}
+
+fn world_layout(model: &Model) -> WorldLayout {
+    use crate::model::GeomShape;
+    let gm = &model.geoms;
+    let statics: Vec<usize> = (0..gm.body.len())
+        .filter(|&g| gm.body[g] == crate::WORLD)
+        .collect();
+    let mut data = Vec::new();
+    let mut n_boxes = 0;
+    for &g in &statics {
+        if let GeomShape::Box { half } = gm.shape[g] {
+            let (p, q) = (gm.pos[g], gm.quat[g]);
+            data.extend(
+                [
+                    p[0], p[1], p[2], q[0], q[1], q[2], q[3], half[0], half[1], half[2], 0.0, 0.0,
+                ]
+                .map(|x| x as f32),
+            );
+            n_boxes += 1;
+        }
+    }
+    let fields: Vec<usize> = statics
+        .iter()
+        .copied()
+        .filter(|&g| matches!(gm.shape[g], GeomShape::Heightfield { .. }))
+        .collect();
+    let mut heightfields = Vec::new();
+    let mut next = data.len() + 8 * fields.len();
+    for &g in &fields {
+        let GeomShape::Heightfield {
+            nx,
+            ny,
+            cell,
+            ref heights,
+        } = gm.shape[g]
+        else {
+            unreachable!()
+        };
+        heightfields.push(data.len());
+        let o = gm.pos[g];
+        data.extend(
+            [
+                o[0],
+                o[1],
+                o[2],
+                cell,
+                nx as f64,
+                ny as f64,
+                next as f64,
+                0.0,
+            ]
+            .map(|x| x as f32),
+        );
+        next += heights.len();
+    }
+    for &g in &fields {
+        if let GeomShape::Heightfield { ref heights, .. } = gm.shape[g] {
+            data.extend(heights.iter().map(|&h| h as f32));
+        }
+    }
+    if data.is_empty() {
+        data.push(0.0); // buffers can't be empty
+    }
+    WorldLayout {
+        data,
+        n_boxes,
+        heightfields,
+    }
+}
 
 fn num(x: f64) -> String {
     format!("{:?}", x as f32)
@@ -509,6 +697,26 @@ fn generate_wgsl(model: &Model) -> String {
         line!("var x{d} = tau[{d}] - spdot(s{d}, f{});", model.dof_body[d]);
     }
 
+    // -- Joint limits: same as `dynamics::passive_forces` (stiffness ∝ the joint's inertia) --
+    let wl = crate::dynamics::limit_rate(model);
+    for jnt in 0..model.njoints() {
+        let (Some([lo, hi]), JointKind::Hinge | JointKind::Slide) = (j.range[jnt], j.kind[jnt])
+        else {
+            continue;
+        };
+        let (qa, d) = (j.qpos_adr[jnt], j.dof_adr[jnt]);
+        line!(
+            "{{ let mjj = m{d}_{d}; let qj = q[{qa}]; var past = 0.0; var dir = 0.0; \
+             if (qj < {lo}) {{ past = {lo} - qj; dir = 1.0; }} else if (qj > {hi}) {{ past = qj - {hi}; dir = -1.0; }} \
+             let fl = max(0.0, mjj * {w2} * past - mjj * {w1} * v[{d}] * dir); \
+             if (fl > 0.0) {{ x{d} += dir * fl; m{d}_{d} += mjj * {w1} * DT; }} }}",
+            lo = num(lo),
+            hi = num(hi),
+            w2 = num(wl * wl),
+            w1 = num(2.0 * wl),
+        );
+    }
+
     // -- Joint damping, implicit: force -c·v, and c·dt added to the matrix --
     let dt = num(model.timestep);
     for d in 0..nv {
@@ -538,52 +746,98 @@ fn generate_wgsl(model: &Model) -> String {
         );
     }
 
-    // -- Ground contact: same model as `dynamics::contact_forces`, with implicit damping --
-    if let Some(g) = model.ground {
-        let sp = &model.spheres;
-        for s in 0..sp.body.len() {
-            let body = sp.body[s];
-            let Some(last) = model.body_last_dof(body) else {
+    // -- Contact: same model as `dynamics::contact_forces`, with implicit damping --
+    // Per sphere: collect all its contacts into one spatial force `fs` and one damping
+    // matrix `kc`, then project them on the DOFs moving its body once.
+    let sp = &model.spheres;
+    let gm = &model.geoms;
+    let world = world_layout(model);
+    for s in 0..sp.body.len() {
+        let a = sp.body[s];
+        let last_a = model.body_last_dof(a);
+        line!(
+            "{{ let c0 = p{a} + qrot(r{a}, {}); let rad = {};",
+            v3(sp.pos[s]),
+            num(sp.radius[s])
+        );
+        line!("  var fs = SPZERO; var kc = KZERO; var touched = false;");
+        if last_a.is_some() {
+            let static_hit = |expr: &str| {
+                format!(
+                    "  {{ let h = {expr}; if (h.depth > 0.0) {{ _ = touch(h, ptvel(cv{a}, h.c), &fs, &kc); touched = true; }} }}"
+                )
+            };
+            if let Some(g) = model.ground {
+                line!(
+                    "{}",
+                    static_hit(&format!("hit_plane(c0, rad, {})", num(g.height)))
+                );
+            }
+            if world.n_boxes > 0 {
+                line!("  for (var g = 0u; g < {}u; g++) {{", world.n_boxes);
+                line!("{}", static_hit("hit_static_box(c0, rad, g)"));
+                line!("  }}");
+            }
+            for &header in &world.heightfields {
+                line!(
+                    "{}",
+                    static_hit(&format!("hit_heightfield(c0, rad, {header}u)"))
+                );
+            }
+        }
+        // Moving geoms (objects): both bodies feel the force.
+        for g in 0..gm.body.len() {
+            let bb = gm.body[g];
+            let crate::model::GeomShape::Box { half } = gm.shape[g] else {
                 continue;
             };
-            let h = num(g.height);
-            line!("{{ let c0 = p{body} + qrot(r{body}, {});", v3(sp.pos[s]));
-            line!("  let depth = {h} - (c0.z - {});", num(sp.radius[s]));
-            line!("  if (depth > 0.0) {{");
-            line!("    let c = vec3f(c0.x, c0.y, {h});");
-            line!("    let vel = cv{body}.v + cross(cv{body}.w, c);");
+            if bb == crate::WORLD || !crate::collision::pair_allowed(model, a, bb) {
+                continue;
+            }
+            let q = gm.quat[g];
             line!(
-                "    let fnorm = max(0.0, {} * depth - {} * vel.z);",
-                num(g.stiffness),
-                num(g.damping)
+                "  {{ let h = hit_box(c0, rad, p{bb} + qrot(r{bb}, {}), qmul(r{bb}, vec4f({}, {}, {}, {})), {});",
+                v3(gm.pos[g]),
+                num(q[0]),
+                num(q[1]),
+                num(q[2]),
+                num(q[3]),
+                v3(half)
             );
+            line!("    if (h.depth > 0.0) {{");
             line!(
-                "    let slip = sqrt(dot(vel.xy, vel.xy) + {});",
-                num(g.slip_velocity * g.slip_velocity)
+                "      let t = touch(h, ptvel(cv{a}, h.c) - ptvel(cv{bb}, h.c), &fs, &kc); touched = true;"
             );
-            line!(
-                "    let force = vec3f(-{} * fnorm * vel.xy / slip, fnorm);",
-                num(g.friction)
-            );
-            line!("    let fs = Sp(cross(c, force), force);");
-            line!("    let ct = {dt} * {} * fnorm / slip;", num(g.friction));
-            line!(
-                "    let cn = select(0.0, {}, fnorm > 0.0);",
-                num(g.damping * model.timestep)
-            );
+            if let Some(last_b) = model.body_last_dof(bb) {
+                // The touched body gets the opposite force, and the same damping.
+                line!(
+                    "      let fb = spforce(h.c, -t.f); let kb = kadd(KZERO, h.c, h.n, t.ct, t.cn);"
+                );
+                for d in chain(model, last_b) {
+                    line!("      x{d} += spdot(s{d}, fb);");
+                }
+                for i in chain(model, last_b) {
+                    for jj in chain(model, i) {
+                        line!("      m{i}_{jj} += kquad(kb, s{i}, s{jj});");
+                    }
+                }
+            }
+            line!("    }}");
+            line!("  }}");
+        }
+        if let Some(last) = last_a {
+            line!("  if (touched) {{");
             for d in chain(model, last) {
-                line!("    let j{d} = s{d}.v + cross(s{d}.w, c); x{d} += spdot(s{d}, fs);");
+                line!("    x{d} += spdot(s{d}, fs);");
             }
             for i in chain(model, last) {
                 for jj in chain(model, i) {
-                    line!(
-                        "    m{i}_{jj} += ct * (j{i}.x * j{jj}.x + j{i}.y * j{jj}.y) + cn * j{i}.z * j{jj}.z;"
-                    );
+                    line!("    m{i}_{jj} += kquad(kc, s{i}, s{jj});");
                 }
             }
             line!("  }}");
-            line!("}}");
         }
+        line!("}}");
     }
 
     // -- Sparse LᵀDL factor and solve: x = (M + dt·C)⁻¹ (tau + passive + contact - bias) --
@@ -647,11 +901,17 @@ fn generate_wgsl(model: &Model) -> String {
         r#"{PRELUDE}
 const NQ: u32 = {nq}u;
 const NV: u32 = {nv}u;
+const DT: f32 = {dt};
+const CK: f32 = {ck};
+const CD: f32 = {cd};
+const CMU: f32 = {cmu};
+const CSLIP2: f32 = {cslip2};
 
 @compute @workgroup_size({WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {{
     let e = gid.x;
     if (e >= params.n_envs) {{ return; }}
+    _ = world_buf[0];
     var q: array<f32, {nq_arr}>;
     var v: array<f32, {nv_arr}>;
     var tau: array<f32, {nv_arr}>;
@@ -669,6 +929,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {{
 }}
 "#,
         nq_arr = nq.max(1),
+        dt = num(model.timestep),
+        ck = num(model.contact_params().stiffness),
+        cd = num(model.contact_params().damping),
+        cmu = num(model.contact_params().friction),
+        cslip2 = num(model.contact_params().slip_velocity.powi(2)),
         nv_arr = nv.max(1),
         nu = model.nu(),
         nu_arr = model.nu().max(1),
@@ -782,6 +1047,102 @@ mod tests {
         let model = load_urdf(&xml, &opts).unwrap().model;
         assert_eq!((model.nbody(), model.nq(), model.nu()), (5, 2, 2));
         compare(model, 0, 200, 1e-3);
+    }
+
+    /// Terrain, objects and joint limits, all in contact at once.
+    fn contact_scene() -> Model {
+        use crate::{BodyDesc, GroundContact, JointKind, WORLD};
+        let mut m = Model::new(5e-4);
+        m.ground = Some(GroundContact::default());
+        let id = [1.0, 0.0, 0.0, 0.0];
+        let ball = |m: &mut Model, name: &str, pos: [f64; 3]| {
+            let b = m.add_body(
+                name,
+                WORLD,
+                BodyDesc {
+                    mass: 1.0,
+                    inertia: [4e-3; 3],
+                    ..Default::default()
+                },
+            );
+            m.add_joint(b, JointKind::Free, [0.0, 0.0, 1.0]);
+            let qa = m.joints.qpos_adr[m.njoints() - 1];
+            m.qpos0[qa..qa + 3].copy_from_slice(&pos);
+            m.add_sphere(b, [0.0; 3], 0.1);
+            b
+        };
+        // A ball on a platform (static box).
+        m.add_geom_box(WORLD, [0.0, 0.0, 0.2], id, [0.4, 0.4, 0.2]);
+        ball(&mut m, "on_box", [0.0, 0.0, 0.5]);
+        // A ball on a hill (heightfield sloping down along x).
+        let heights = (0..5)
+            .flat_map(|_| (0..9).map(|i| 0.4 - 0.05 * i as f64))
+            .collect();
+        m.add_heightfield([2.0, -1.0, 0.0], 0.25, 9, 5, heights);
+        ball(&mut m, "on_hill", [2.5, -0.5, 0.45]);
+        // A wide crate resting on the ground, with a ball sitting on top of it.
+        let crate_b = m.add_body(
+            "crate",
+            WORLD,
+            BodyDesc {
+                mass: 2.0,
+                inertia: [0.01; 3],
+                ..Default::default()
+            },
+        );
+        m.add_joint(crate_b, JointKind::Free, [0.0, 0.0, 1.0]);
+        let qa = m.joints.qpos_adr[m.njoints() - 1];
+        m.qpos0[qa..qa + 3].copy_from_slice(&[-2.0, 0.0, 0.15]);
+        m.add_box_points(crate_b, [0.0; 3], id, [0.4, 0.4, 0.15], 0.01);
+        m.add_geom_box(crate_b, [0.0; 3], id, [0.4, 0.4, 0.15]);
+        ball(&mut m, "rider", [-2.0, 0.0, 0.4]);
+        // A pendulum with a tight joint range, so it sits on a limit.
+        let arm = m.add_body(
+            "arm",
+            WORLD,
+            BodyDesc {
+                pos: [0.0, 3.0, 1.5],
+                mass: 1.0,
+                ipos: [0.0, 0.0, -0.4],
+                inertia: [0.05, 0.05, 1e-3],
+                ..Default::default()
+            },
+        );
+        let hinge = m.add_joint(arm, JointKind::Hinge, [1.0, 0.0, 0.0]);
+        m.set_joint_range(hinge, 0.2, 0.5);
+        m
+    }
+
+    #[test]
+    fn gpu_matches_cpu_terrain_objects_and_limits() {
+        let model = contact_scene();
+        // Warm up 400 steps on the CPU (things settle into contact), then compare.
+        // Light balls on friction amplify f32 rounding quickly (~4e-5 per step), so compare
+        // 2 steps. A real bug shows up at once: a flipped heightfield normal gives 1.0, a
+        // missing damping term 0.08, after a single step.
+        let Some(mut cpu) = compare(model.clone(), 400, 2, 1e-4) else {
+            return;
+        };
+        // The comparison only means something if every kind of contact was active.
+        let mut d = cpu.envs[0].clone();
+        crate::forward(&model, &mut d);
+        let touches = |pred: &dyn Fn(&crate::collision::Contact) -> bool| {
+            d.contacts.iter().any(|c| pred(&c.contact))
+        };
+        let crate_b = model.body_id("crate").unwrap();
+        assert!(touches(&|c| c.geom == Some(0)), "ball on the platform");
+        assert!(touches(&|c| c.geom == Some(1)), "ball on the heightfield");
+        assert!(touches(&|c| c.body == crate_b), "ball on the crate");
+        assert!(
+            touches(&|c| model.spheres.body[c.sphere] == crate_b && c.geom.is_none()),
+            "crate on the ground"
+        );
+        let q = d.qpos[model.joints.qpos_adr[model.joint_id("arm").unwrap()]];
+        assert!(
+            !(0.2..=0.5).contains(&q),
+            "pendulum should press on a limit of [0.2, 0.5]: {q}"
+        );
+        cpu.step(0);
     }
 
     #[test]

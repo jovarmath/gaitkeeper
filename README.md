@@ -10,10 +10,12 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/model.rs` | Body tree and joints (`Free`, `Ball`, `Hinge`, `Slide`). Fixed once built. |
 | `src/data.rs` | Everything that changes while simulating. Allocated once. |
 | `src/kinematics.rs` | `qpos` → body poses; `qvel` → body velocities. |
-| `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, ground contact, implicit sparse LᵀDL solve, `step`. |
+| `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL solve, `step`. |
+| `src/collision.rs` | Where spheres touch the ground plane, boxes and heightfields. |
+| `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
 | `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
 | `src/gpu.rs` | `GpuBatch` (feature `gpu`): WGSL compute shader generated from the model. |
-| `src/urdf.rs` | Load a robot from a URDF file. |
+| `src/urdf.rs` | Load a robot from a URDF file: physics, collision shapes, and visual meshes. |
 | `src/envs.rs` | `Task` trait (your environment) + `VecEnv` (runs it in thousands of copies on any `BatchSim`). |
 | `src/tasks/` | Ready-made tasks: `walk` (quadruped trot with gait rewards). |
 | `src/rl.rs` | PPO with Burn (feature `rl`) for any task: actor-critic, GAE, clipped updates, `train` loop, save/load. |
@@ -32,6 +34,12 @@ cargo run --release --example bench --features gpu
 cargo run --release --example double_pendulum --features viz
 cargo run --release --example double_pendulum --features viz -- --save out.rrd
 cargo run --release --example quadruped --features viz        # drop, stand, trot
+
+# A real robot (Unitree Go2, from its URDF with meshes) in a world with stairs, a ramp,
+# rough ground and objects, live in real time
+./scripts/fetch_go2.sh                                          # once: download meshes (26 MB)
+cargo run --release --example robot --features viz
+cargo run --release --example robot --features viz -- --urdf path/to/any_robot.urdf
 ```
 
 ## Your own robot and task
@@ -107,13 +115,38 @@ forward, stay level and straight, smooth low-torque actions, −2 for a fall; pl
 shaping: diagonal feet follow a 2 Hz clock, long swings are rewarded at touchdown, and
 planted feet must not slide.
 
-## Contact
+## Contact, terrain and objects
 
-Spheres (`model.add_sphere`) touch a flat ground (`model.ground = Some(GroundContact::default())`).
-Contact is soft: a spring-damper pushes back on penetration, plus smoothed Coulomb friction.
-All dampers (joint damping, contact) are integrated *implicitly* — the solve uses
-`M + dt·C` instead of `M` — so stiff friction on light feet doesn't chatter or blow up.
-Stiffer ground (`stiffness`) needs a smaller `timestep`.
+Robots touch the world through **collision spheres** on their bodies (`model.add_sphere`).
+URDF `<box>` and `<cylinder>` collisions become spheres too: one in each corner of a box, a
+row along a cylinder (`add_box_points`, `add_capsule_points`).
+
+The **world** they can touch:
+- the ground plane (`model.ground = Some(GroundContact::default())`),
+- static boxes for stairs, ramps, walls (`model.add_geom_box(WORLD, ..)`, or `world::stairs` etc.),
+- heightfields for rough or hilly ground (`model.add_heightfield`, `world::rough_ground`),
+- **objects**: free bodies with a box geom and corner spheres (`world::add_crate`), which rest
+  on the terrain, stack, and get pushed by robots. Balls (`world::add_ball`) roll on terrain
+  and push crates, but sphere–sphere contact is not modelled (no robot self-collision).
+
+Each contact is a spring along the surface normal, plus smoothed Coulomb friction across it
+(stiffness, damping, friction from `model.contact_params()`). All dampers (joint damping,
+servos, contact, joint limits) are integrated *implicitly* — the solve uses `M + dt·C`
+instead of `M` — so stiff friction on light feet doesn't chatter or blow up. Stiffer ground
+needs a smaller `timestep`.
+
+**Joint limits** (`model.set_joint_range`, read from URDF `<limit>`) are soft stops: past a
+limit, a critically damped spring scaled by the joint's own inertia pushes back, settling in
+about `model.limit_timeconst` (0.02 s) for any robot.
+
+## Visualization
+
+The viewer draws each body's **visuals**: URDF `<visual>` meshes (`.stl`, `.obj`, `.dae`,
+`.glb`), boxes, spheres and cylinders with their colours, or anything added with
+`model.add_visual`. Terrain is drawn as boxes and a height-coloured mesh, the floor as a
+checkerboard, and contact forces as red arrows. Bodies without visuals get the debug look
+(a ball at the centre of mass, plus a skeleton). Rerun can also open a URDF on its own
+(`rerun robot.urdf`) to check that it looks right.
 
 ## Rules when building a model
 

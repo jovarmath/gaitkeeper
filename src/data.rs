@@ -1,5 +1,16 @@
+use crate::collision::Contact;
 use crate::math::{Mat6, Quat, Spatial, Vec3};
 use crate::model::{ActuatorKind, Model};
+
+/// A contact and the force it produces on the sphere's body (the touched body gets the
+/// opposite force).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactForce {
+    pub contact: Contact,
+    pub force: Vec3,
+    /// Damping across and along the normal (`force / velocity`), for the implicit solve.
+    pub damping: [f64; 2],
+}
 
 /// Everything that changes while a simulation runs.
 /// Create one with `Data::new(&model)`; all memory is allocated here, once,
@@ -50,8 +61,11 @@ pub struct Data {
     pub qld: Vec<f64>,
     /// Coriolis, centrifugal and gravity forces, length `nv`.
     pub qfrc_bias: Vec<f64>,
-    /// Joint damping forces, length `nv`.
+    /// Joint damping and joint-limit forces, length `nv`.
     pub qfrc_passive: Vec<f64>,
+    /// Damping of each DOF's joint-limit spring while it is past a limit (for the implicit
+    /// solve), length `nv`.
+    pub limit_damping: Vec<f64>,
     /// Actuator torques mapped onto the joints, length `nv`.
     pub qfrc_actuator: Vec<f64>,
     /// Torque of each actuator after the force limit, length `nu`.
@@ -62,8 +76,10 @@ pub struct Data {
     pub sphere_xpos: Vec<Vec3>,
     /// Ground force on each sphere (zero when not touching), applied at its lowest point.
     pub sphere_force: Vec<Vec3>,
-    /// Contact damping `[tangential, normal]` per sphere, for the implicit solve.
+    /// Total contact damping `[tangential, normal]` per sphere (for inspection).
     pub sphere_damping: Vec<[f64; 2]>,
+    /// Every contact this step, with its force (for the solver and the viewer).
+    pub contacts: Vec<ContactForce>,
 }
 
 impl Data {
@@ -106,6 +122,8 @@ impl Data {
             sphere_xpos: vec![[0.0; 3]; ns],
             sphere_force: vec![[0.0; 3]; ns],
             sphere_damping: vec![[0.0; 2]; ns],
+            contacts: Vec::new(),
+            limit_damping: vec![0.0; nv],
         }
     }
 }

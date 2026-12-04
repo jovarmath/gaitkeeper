@@ -23,8 +23,8 @@
 //!
 //! Visual meshes are ignored; the viewer draws bodies, joints and spheres.
 
-use crate::math::{Vec3, quat_from_matrix, quat_from_rpy, quat_mul, quat_rotate, sym_eigen};
-use crate::model::GroundContact;
+use crate::math::{Vec3, add, quat_from_matrix, quat_from_rpy, quat_mul, quat_rotate, sym_eigen};
+use crate::model::{GroundContact, VisualShape};
 use crate::{BodyDesc, JointKind, Model, WORLD};
 use std::collections::HashMap;
 
@@ -52,6 +52,15 @@ pub struct UrdfOptions {
     pub default_effort: f64,
     /// Add a ground plane.
     pub ground: Option<GroundContact>,
+    /// Turn `<box>` and `<cylinder>` collisions into contact spheres too (corners / a row
+    /// along the axis). `false`: only `<sphere>` collisions touch things (faster).
+    pub collision_shapes: bool,
+    /// Extra folders to look for `package://name/...` meshes: either the package folder
+    /// itself or a folder containing it. The URDF's own folder and its parents are searched
+    /// anyway.
+    pub package_paths: Vec<std::path::PathBuf>,
+    /// Folder that relative mesh paths start from. Set by `load_urdf_file`.
+    pub base_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for UrdfOptions {
@@ -63,6 +72,9 @@ impl Default for UrdfOptions {
             actuation: Actuation::None,
             default_effort: 100.0,
             ground: None,
+            collision_shapes: true,
+            package_paths: Vec::new(),
+            base_dir: None,
         }
     }
 }
@@ -96,7 +108,11 @@ pub fn load_urdf_file(
     let path = path.as_ref();
     let text = std::fs::read_to_string(path)
         .map_err(|e| UrdfError(format!("cannot read {}: {e}", path.display())))?;
-    load_urdf(&text, opts)
+    let mut opts = opts.clone();
+    if opts.base_dir.is_none() {
+        opts.base_dir = path.parent().map(|p| p.to_path_buf());
+    }
+    load_urdf(&text, &opts)
 }
 
 /// A parsed `<origin xyz rpy>`: position and orientation.
@@ -108,6 +124,13 @@ struct Origin {
 
 struct Link<'a> {
     node: roxmltree::Node<'a, 'a>,
+}
+
+/// What `add_link` needs besides the link itself.
+struct Env<'o> {
+    opts: &'o UrdfOptions,
+    /// Robot-level `<material name><color rgba/></material>` definitions.
+    materials: HashMap<String, [f32; 4]>,
 }
 
 struct Joint {
@@ -129,7 +152,16 @@ pub fn load_urdf(xml: &str, opts: &UrdfOptions) -> Result<Urdf, UrdfError> {
     }
     let mut warnings = Vec::new();
 
-    // ---- Read links and joints ----
+    // ---- Named materials (colours), links and joints ----
+    let mut env = Env {
+        opts,
+        materials: HashMap::new(),
+    };
+    for m in robot.children().filter(|n| n.has_tag_name("material")) {
+        if let (Some(name), Some(rgba)) = (m.attribute("name"), material_color(m)) {
+            env.materials.insert(name.to_string(), rgba);
+        }
+    }
     let mut links: HashMap<String, Link> = HashMap::new();
     let mut link_order = Vec::new();
     let mut joints = Vec::new();
@@ -184,6 +216,7 @@ pub fn load_urdf(xml: &str, opts: &UrdfOptions) -> Result<Urdf, UrdfError> {
             pos: opts.base_pos,
             quat: [1.0, 0.0, 0.0, 0.0],
         },
+        &env,
         &mut warnings,
     )?;
     if opts.floating_base {
@@ -206,6 +239,7 @@ pub fn load_urdf(xml: &str, opts: &UrdfOptions) -> Result<Urdf, UrdfError> {
             &j.child,
             parent_body,
             j.origin,
+            &env,
             &mut warnings,
         )?;
         let kind = match j.kind.as_str() {
@@ -289,6 +323,7 @@ fn add_link(
     name: &str,
     parent: usize,
     origin: Origin,
+    env: &Env,
     warnings: &mut Vec<String>,
 ) -> Result<usize, UrdfError> {
     let mut desc = BodyDesc {
@@ -330,18 +365,132 @@ fn add_link(
     for col in link.node.children().filter(|n| n.has_tag_name("collision")) {
         let o = parse_origin(child(col, "origin"))?;
         let shape = child(col, "geometry").and_then(|g| g.children().find(|n| n.is_element()));
+        let shapes = env.opts.collision_shapes;
         match shape {
             Some(s) if s.has_tag_name("sphere") => {
                 model.add_sphere(body, o.pos, num_attr(s, "radius")?);
             }
-            Some(s) => warnings.push(format!(
-                "link '{name}': <{}> collision skipped (only spheres collide)",
+            Some(s) if shapes && s.has_tag_name("box") => {
+                let half = vec3(attr(s, "size")?)?.map(|x| 0.5 * x);
+                let r = (0.2 * half.iter().copied().fold(f64::MAX, f64::min)).min(0.01);
+                model.add_box_points(body, o.pos, o.quat, half, r);
+            }
+            Some(s) if shapes && s.has_tag_name("cylinder") => {
+                // A row of spheres along the cylinder's z axis (its round side is exact, its
+                // flat ends get rounded off).
+                let (r, len) = (num_attr(s, "radius")?, num_attr(s, "length")?);
+                let h = (0.5 * len - r).max(0.0);
+                let end = |z: f64| add(o.pos, quat_rotate(o.quat, [0.0, 0.0, z]));
+                if h > 0.0 {
+                    model.add_capsule_points(body, end(-h), end(h), r);
+                } else {
+                    model.add_sphere(body, o.pos, r);
+                }
+            }
+            Some(s) if shapes => warnings.push(format!(
+                "link '{name}': <{}> collision skipped (spheres, boxes and cylinders collide)",
                 s.tag_name().name()
             )),
-            None => {}
+            _ => {}
         }
     }
+
+    for vis in link.node.children().filter(|n| n.has_tag_name("visual")) {
+        let o = parse_origin(child(vis, "origin"))?;
+        let Some(s) = child(vis, "geometry").and_then(|g| g.children().find(|n| n.is_element()))
+        else {
+            continue;
+        };
+        // Colour: an inline <material><color>, or a named robot-level material.
+        let rgba = vis
+            .children()
+            .filter(|n| n.has_tag_name("material"))
+            .find_map(|m| {
+                material_color(m).or_else(|| env.materials.get(m.attribute("name")?).copied())
+            })
+            .unwrap_or([0.7, 0.7, 0.72, 1.0]);
+        let shape = match s.tag_name().name() {
+            "box" => VisualShape::Box {
+                half: vec3(attr(s, "size")?)?.map(|x| 0.5 * x),
+            },
+            "sphere" => VisualShape::Sphere {
+                radius: num_attr(s, "radius")?,
+            },
+            "cylinder" => VisualShape::Cylinder {
+                radius: num_attr(s, "radius")?,
+                length: num_attr(s, "length")?,
+            },
+            "mesh" => {
+                let file = attr(s, "filename")?;
+                let scale = match s.attribute("scale") {
+                    Some(v) => vec3(v)?,
+                    None => [1.0; 3],
+                };
+                match resolve_mesh(file, env.opts) {
+                    Some(path) => VisualShape::Mesh {
+                        path: path.to_string_lossy().into_owned(),
+                        scale,
+                    },
+                    None => {
+                        warnings.push(format!("link '{name}': mesh '{file}' not found (see UrdfOptions::package_paths)"));
+                        continue;
+                    }
+                }
+            }
+            other => {
+                warnings.push(format!("link '{name}': <{other}> visual skipped"));
+                continue;
+            }
+        };
+        model.add_visual(body, o.pos, o.quat, shape, rgba);
+    }
     Ok(body)
+}
+
+/// `<material><color rgba="r g b a"/></material>` → colour.
+fn material_color(m: roxmltree::Node) -> Option<[f32; 4]> {
+    let c: Vec<f32> = child(m, "color")?
+        .attribute("rgba")?
+        .split_whitespace()
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    (c.len() == 4).then(|| [c[0], c[1], c[2], c[3]])
+}
+
+/// Find a mesh file: `package://pkg/rest`, `file:///abs/path`, or a path relative to the URDF.
+fn resolve_mesh(file: &str, opts: &UrdfOptions) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    let base = opts.base_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    if let Some(abs) = file.strip_prefix("file://") {
+        return Path::new(abs).exists().then(|| PathBuf::from(abs));
+    }
+    let Some(rest) = file.strip_prefix("package://") else {
+        let p = base.join(file);
+        return p.exists().then_some(p);
+    };
+    let (pkg, rel) = rest.split_once('/')?;
+    // Candidates: each search folder may *be* the package or *contain* it; search the
+    // URDF's folder and all its parents too (URDFs usually live in <pkg>/urdf/).
+    let mut dirs: Vec<PathBuf> = opts.package_paths.clone();
+    dirs.extend(base.ancestors().map(Path::to_path_buf));
+    for d in dirs {
+        let named_pkg = d.file_name().is_some_and(|n| n == pkg);
+        let candidates = [
+            d.join(pkg).join(rel),
+            if named_pkg {
+                d.join(rel)
+            } else {
+                PathBuf::new()
+            },
+        ];
+        if let Some(found) = candidates
+            .into_iter()
+            .find(|c| !c.as_os_str().is_empty() && c.exists())
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn parse_joint(node: roxmltree::Node) -> Result<Joint, UrdfError> {
@@ -552,7 +701,7 @@ mod tests {
     <inertial><origin xyz="0 0 -0.1"/><mass value="0.5"/>
       <inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.0001"/></inertial>
     <collision><origin xyz="0 0 -0.2"/><geometry><sphere radius="0.03"/></geometry></collision>
-    <collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision>
+    <collision><geometry><mesh filename="leg.stl"/></geometry></collision>
   </link>
   <joint name="mount" type="fixed"><parent link="torso"/><child link="sensor_mount"/></joint>
   <joint name="hip" type="revolute">
@@ -569,7 +718,12 @@ mod tests {
         };
         let urdf = load_urdf(xml, &opts).unwrap();
         let m = &urdf.model;
-        assert_eq!(urdf.warnings.len(), 1, "box collision should warn");
+        assert_eq!(
+            urdf.warnings.len(),
+            1,
+            "mesh collision should warn: {:?}",
+            urdf.warnings
+        );
         assert_eq!((m.nq(), m.nv(), m.nu()), (8, 7, 1));
         assert_eq!(m.nbody(), 4); // world, torso, sensor_mount (welded), leg
         let hip = m.joint_id("hip").unwrap();
@@ -590,6 +744,78 @@ mod tests {
             "foot should touch the ground: z = {}",
             foot[2]
         );
+    }
+
+    #[test]
+    fn visuals_materials_meshes_and_collision_shapes() {
+        // A package folder on disk: <tmp>/my_robot/{urdf/robot.urdf, meshes/body.stl}.
+        let root = std::env::temp_dir().join(format!("gk_urdf_test_{}", std::process::id()));
+        let pkg = root.join("my_robot");
+        std::fs::create_dir_all(pkg.join("urdf")).unwrap();
+        std::fs::create_dir_all(pkg.join("meshes")).unwrap();
+        std::fs::write(pkg.join("meshes/body.stl"), "solid x\nendsolid x\n").unwrap();
+        let xml = r#"
+<robot name="r">
+  <material name="orange"><color rgba="1 0.5 0 1"/></material>
+  <link name="body">
+    <inertial><mass value="1"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+    <visual><geometry><mesh filename="package://my_robot/meshes/body.stl" scale="0.001 0.001 0.001"/></geometry>
+      <material name="orange"/></visual>
+    <visual><origin xyz="0 0 0.1"/><geometry><cylinder radius="0.02" length="0.1"/></geometry>
+      <material name="inline"><color rgba="0 0 1 1"/></material></visual>
+    <visual><geometry><mesh filename="package://my_robot/meshes/missing.stl"/></geometry></visual>
+    <collision><geometry><box size="0.2 0.1 0.1"/></geometry></collision>
+    <collision><origin xyz="0 0 -0.2"/><geometry><cylinder radius="0.02" length="0.2"/></geometry></collision>
+  </link>
+</robot>"#;
+        let path = pkg.join("urdf/robot.urdf");
+        std::fs::write(&path, xml).unwrap();
+        let urdf = load_urdf_file(
+            &path,
+            &UrdfOptions {
+                floating_base: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m = &urdf.model;
+        assert_eq!(m.visuals.body.len(), 2);
+        assert!(
+            matches!(&m.visuals.shape[0], VisualShape::Mesh { path, scale } if path.ends_with("body.stl") && scale[0] == 0.001)
+        );
+        assert_eq!(m.visuals.rgba[0], [1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(m.visuals.rgba[1], [0.0, 0.0, 1.0, 1.0]);
+        assert!(
+            urdf.warnings.iter().any(|w| w.contains("missing.stl")),
+            "{:?}",
+            urdf.warnings
+        );
+        // Box: 8 corner spheres whose outer extent is the box. Cylinder: a row along z.
+        let n_box = 8;
+        assert!(m.spheres.body.len() > n_box + 2);
+        let max_x = (0..n_box)
+            .map(|s| m.spheres.pos[s][0] + m.spheres.radius[s])
+            .fold(f64::MIN, f64::max);
+        assert!((max_x - 0.1).abs() < 1e-12);
+        let lowest = (n_box..m.spheres.body.len())
+            .map(|s| m.spheres.pos[s][2] - m.spheres.radius[s])
+            .fold(f64::MAX, f64::min);
+        assert!(
+            (lowest + 0.3).abs() < 1e-12,
+            "cylinder bottom at z = {lowest}"
+        );
+        // Spheres only, when asked.
+        let only = load_urdf_file(
+            &path,
+            &UrdfOptions {
+                floating_base: true,
+                collision_shapes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(only.model.spheres.body.len(), 0);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
