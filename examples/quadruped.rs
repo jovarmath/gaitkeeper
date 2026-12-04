@@ -8,9 +8,6 @@ use gaitkeeper::viz::Viewer;
 use gaitkeeper::{Data, forward, step};
 use std::f64::consts::PI;
 
-/// PD gains for every leg joint: torque = KP·(target − q) − KD·q̇.
-const KP: f64 = 100.0;
-const KD: f64 = 2.0;
 /// Trot: steps per second, hip swing amplitude (rad), extra knee bend while swinging (rad).
 const FREQ: f64 = 2.0;
 const SWING: f64 = 0.25;
@@ -54,12 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let log_every = (1.0 / 60.0 / model.timestep).round() as usize;
     let steps = (duration / model.timestep) as usize;
     for i in 0..steps {
-        // PD control: free joint is qpos[0..7] / qvel[0..6]; leg joints follow.
-        let target = gait_targets(data.time);
-        for j in 0..12 {
-            let (q, v) = (data.qpos[7 + j], data.qvel[6 + j]);
-            data.qfrc_applied[6 + j] = KP * (target[j] - q) - KD * v;
-        }
+        // The leg servos track these targets (see `models::quadruped`).
+        data.ctrl.copy_from_slice(&gait_targets(data.time));
 
         if i % log_every == 0 {
             forward(&model, &mut data);

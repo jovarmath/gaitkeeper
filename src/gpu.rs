@@ -27,6 +27,7 @@ pub struct GpuBatch {
     qpos: wgpu::Buffer,
     qvel: wgpu::Buffer,
     qfrc: wgpu::Buffer,
+    ctrl: wgpu::Buffer,
     params: wgpu::Buffer,
     readback: wgpu::Buffer,
     adapter: wgpu::AdapterInfo,
@@ -103,6 +104,10 @@ impl GpuBatch {
         let qpos = make("qpos", &qpos0);
         let qvel = make("qvel", &vec![0.0; n_envs * model.nv()]);
         let qfrc = make("qfrc_applied", &vec![0.0; n_envs * model.nv()]);
+        let ctrl0: Vec<f32> = (0..n_envs)
+            .flat_map(|_| init.ctrl.iter().map(|&x| x as f32))
+            .collect();
+        let ctrl = make("ctrl", &ctrl0);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
             size: 16,
@@ -135,6 +140,10 @@ impl GpuBatch {
                     binding: 3,
                     resource: params.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: ctrl.as_entire_binding(),
+                },
             ],
         });
 
@@ -148,6 +157,7 @@ impl GpuBatch {
             qpos,
             qvel,
             qfrc,
+            ctrl,
             params,
             readback,
             adapter: adapter.get_info(),
@@ -246,6 +256,40 @@ impl BatchSim for GpuBatch {
         );
         self.upload(&self.qfrc, qfrc);
     }
+
+    fn set_ctrl(&mut self, ctrl: &[f64]) {
+        assert_eq!(
+            ctrl.len(),
+            self.n_envs * self.model.nu(),
+            "ctrl must be n_envs * nu"
+        );
+        self.upload(&self.ctrl, ctrl);
+    }
+
+    fn reset_envs(&mut self, envs: &[usize], qpos: &[f64], qvel: &[f64]) {
+        let (nq, nv) = (self.model.nq(), self.model.nv());
+        assert_eq!(qpos.len(), envs.len() * nq, "qpos must be envs.len() * nq");
+        assert_eq!(qvel.len(), envs.len() * nv, "qvel must be envs.len() * nv");
+        // One small write per env; wgpu batches them into a single upload before the next step.
+        for (k, &e) in envs.iter().enumerate() {
+            let q: Vec<f32> = qpos[k * nq..(k + 1) * nq]
+                .iter()
+                .map(|&x| x as f32)
+                .collect();
+            let v: Vec<f32> = qvel[k * nv..(k + 1) * nv]
+                .iter()
+                .map(|&x| x as f32)
+                .collect();
+            if nq > 0 {
+                self.queue
+                    .write_buffer(&self.qpos, (e * nq * 4) as u64, bytemuck::cast_slice(&q));
+            }
+            if nv > 0 {
+                self.queue
+                    .write_buffer(&self.qvel, (e * nv * 4) as u64, bytemuck::cast_slice(&v));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +308,7 @@ struct Params { n_envs: u32, n_steps: u32 }
 @group(0) @binding(1) var<storage, read_write> qvel_buf: array<f32>;
 @group(0) @binding(2) var<storage, read_write> qfrc_buf: array<f32>;
 @group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(4) var<storage, read_write> ctrl_buf: array<f32>;
 
 const SPZERO = Sp(vec3f(0.0), vec3f(0.0));
 
@@ -472,6 +517,21 @@ fn generate_wgsl(model: &Model) -> String {
         }
     }
 
+    // -- Position servos: same as `dynamics::actuator_forces`; kd is implicit unless saturated --
+    let act = &model.actuators;
+    for i in 0..model.nu() {
+        let jnt = act.joint[i];
+        let (qa, da) = (j.qpos_adr[jnt], j.dof_adr[jnt]);
+        let (kd, lim) = (act.kd[i], num(act.force_limit[i]));
+        line!(
+            "{{ let raw = {} * (ctrl[{i}] - q[{qa}]) - {} * v[{da}]; x{da} += clamp(raw, -{lim}, {lim}); \
+             m{da}_{da} += select(0.0, {}, abs(raw) < {lim}); }}",
+            num(act.kp[i]),
+            num(kd),
+            num(kd * model.timestep)
+        );
+    }
+
     // -- Ground contact: same model as `dynamics::contact_forces`, with implicit damping --
     if let Some(g) = model.ground {
         let sp = &model.spheres;
@@ -589,6 +649,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {{
     var q: array<f32, {nq_arr}>;
     var v: array<f32, {nv_arr}>;
     var tau: array<f32, {nv_arr}>;
+    var ctrl: array<f32, {nu_arr}>;
+    for (var i = 0u; i < {nu}u; i++) {{ ctrl[i] = ctrl_buf[e * {nu}u + i]; }}
     for (var i = 0u; i < NQ; i++) {{ q[i] = qpos_buf[e * NQ + i]; }}
     for (var i = 0u; i < NV; i++) {{ v[i] = qvel_buf[e * NV + i]; tau[i] = qfrc_buf[e * NV + i]; }}
 
@@ -602,6 +664,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {{
 "#,
         nq_arr = nq.max(1),
         nv_arr = nv.max(1),
+        nu = model.nu(),
+        nu_arr = model.nu().max(1),
     )
 }
 
@@ -615,6 +679,17 @@ mod tests {
     /// `warmup` steps run on the CPU first; both then start from that state.
     /// Returns the CPU batch so callers can check what state it was in.
     fn compare(model: Model, warmup: usize, steps: usize, tol: f64) -> Option<CpuBatch> {
+        compare_with_reset(model, warmup, steps, tol, false)
+    }
+
+    /// Like `compare`; with `reset`, also resets two envs halfway and runs `steps` more.
+    fn compare_with_reset(
+        model: Model,
+        warmup: usize,
+        steps: usize,
+        tol: f64,
+        reset: bool,
+    ) -> Option<CpuBatch> {
         let n = 8;
         let (nq, nv) = (model.nq(), model.nv());
         let mut gpu = match GpuBatch::new(model.clone(), n) {
@@ -632,17 +707,31 @@ mod tests {
         cpu.get_state(&mut qpos, &mut vec![0.0; n * nv]);
         let qvel: Vec<f64> = (0..n * nv).map(|i| (i as f64 * 0.37).sin()).collect();
         let qfrc: Vec<f64> = (0..n * nv).map(|i| 0.5 * (i as f64 * 0.11).cos()).collect();
+        // Servo targets: the starting ctrl plus a different offset per env and actuator.
+        let nu = cpu.model().nu();
+        let ctrl: Vec<f64> = (0..n * nu)
+            .map(|i| cpu.envs[0].ctrl[i % nu] + 0.3 * (i as f64 * 0.53).sin())
+            .collect();
         let mut qvel = qvel;
         if warmup > 0 {
             cpu.set_state(&qpos, &qvel);
             cpu.set_qfrc_applied(&qfrc);
+            cpu.set_ctrl(&ctrl);
             cpu.step(warmup);
             cpu.get_state(&mut qpos, &mut qvel);
         }
         for b in [&mut cpu as &mut dyn BatchSim, &mut gpu] {
             b.set_state(&qpos, &qvel);
             b.set_qfrc_applied(&qfrc);
+            b.set_ctrl(&ctrl);
             b.step(steps);
+            // Halfway through, put envs 2 and 5 back at the start pose.
+            if reset {
+                let init = crate::Data::new(b.model());
+                let q0 = [init.qpos.clone(), init.qpos.clone()].concat();
+                b.reset_envs(&[2, 5], &q0, &vec![0.0; 2 * nv]);
+                b.step(steps);
+            }
         }
 
         let (mut q1, mut v1, mut q2, mut v2) = (
@@ -664,6 +753,14 @@ mod tests {
     }
 
     #[test]
+    fn gpu_reset_envs_matches_cpu() {
+        // Servo-driven quadruped in the air (no chaotic contact), with a mid-run reset.
+        let mut model = quadruped(1e-3);
+        model.ground = None;
+        compare_with_reset(model, 0, 150, 1e-3, true);
+    }
+
+    #[test]
     fn gpu_matches_cpu_double_pendulum() {
         compare(pendulum_chain(2, 1e-3), 0, 300, 1e-3);
     }
@@ -680,7 +777,7 @@ mod tests {
         // Contact with flailing legs is chaotic: f32 vs f64 differences grow fast over long
         // runs. So start from a state that is already in contact and compare a few steps,
         // which is where a wrong contact term would show up.
-        let Some(cpu) = compare(quadruped(1e-3), 80, 5, 1e-4) else {
+        let Some(cpu) = compare(quadruped(1e-3), 200, 5, 1e-4) else {
             return;
         };
         let touching = cpu

@@ -63,6 +63,16 @@ pub struct Spheres {
     pub radius: Vec<f64>,
 }
 
+/// Position-controlled motors (servos), one per hinge or slide joint.
+/// Torque: `clamp(kp · (ctrl − q) − kd · q̇, ±force_limit)`, applied at every substep.
+#[derive(Debug, PartialEq, Clone, Default)]
+pub struct Actuators {
+    pub joint: Vec<usize>,
+    pub kp: Vec<f64>,
+    pub kd: Vec<f64>,
+    pub force_limit: Vec<f64>,
+}
+
 /// A flat ground at `z = height`, with soft "penalty" contact.
 /// A sphere sinking in by depth `d` at downward speed `v` gets pushed up with
 /// `stiffness * d + damping * v` (never pulling down), plus friction of at most `friction` × that.
@@ -98,6 +108,7 @@ pub struct Model {
     pub bodies: Bodies,
     pub joints: Joints,
     pub spheres: Spheres,
+    pub actuators: Actuators,
     /// Ground plane, if any.
     pub ground: Option<GroundContact>,
     /// Starting joint positions used by `Data::new` (length `nq`). Edit to change the initial pose.
@@ -123,6 +134,7 @@ impl Model {
             bodies: Bodies::default(),
             joints: Joints::default(),
             spheres: Spheres::default(),
+            actuators: Actuators::default(),
             ground: None,
             qpos0: Vec::new(),
             dof_damping: Vec::new(),
@@ -233,6 +245,35 @@ impl Model {
         self.dof_damping.extend(std::iter::repeat_n(0.0, kind.nv()));
 
         self.njoints() - 1
+    }
+
+    /// Number of actuators (length of `Data::ctrl`).
+    pub fn nu(&self) -> usize {
+        self.actuators.joint.len()
+    }
+
+    /// Add a position servo on hinge/slide joint `jnt`. Returns its index in `Data::ctrl`.
+    pub fn add_position_actuator(
+        &mut self,
+        jnt: usize,
+        kp: f64,
+        kd: f64,
+        force_limit: f64,
+    ) -> usize {
+        assert!(
+            matches!(self.joints.kind[jnt], JointKind::Hinge | JointKind::Slide),
+            "position actuators only drive hinge or slide joints"
+        );
+        assert!(
+            kp >= 0.0 && kd >= 0.0 && force_limit > 0.0,
+            "gains must be >= 0, limit > 0"
+        );
+        let a = &mut self.actuators;
+        a.joint.push(jnt);
+        a.kp.push(kp);
+        a.kd.push(kd);
+        a.force_limit.push(force_limit);
+        a.joint.len() - 1
     }
 
     /// Set the damping of all DOFs of joint `jnt` (N·m·s/rad for hinges).

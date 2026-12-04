@@ -19,8 +19,13 @@ pub trait BatchSim {
     fn set_state(&mut self, qpos: &[f64], qvel: &[f64]);
     /// Read all states into `qpos` (`n_envs * nq`) and `qvel` (`n_envs * nv`).
     fn get_state(&mut self, qpos: &mut [f64], qvel: &mut [f64]);
-    /// Set the applied joint forces (e.g. policy actions) of all envs, `n_envs * nv`.
+    /// Set the applied joint forces of all envs, `n_envs * nv`.
     fn set_qfrc_applied(&mut self, qfrc: &[f64]);
+    /// Set the actuator targets (e.g. policy actions) of all envs, `n_envs * nu`.
+    fn set_ctrl(&mut self, ctrl: &[f64]);
+    /// Overwrite the state of only the listed envs (e.g. ones whose episode ended).
+    /// `qpos`: `envs.len() * nq`, `qvel`: `envs.len() * nv`, in the order of `envs`.
+    fn reset_envs(&mut self, envs: &[usize], qpos: &[f64], qvel: &[f64]);
 }
 
 /// CPU backend: one `Data` per environment, spread over all cores with rayon.
@@ -71,6 +76,28 @@ impl BatchSim for CpuBatch {
         for (e, data) in self.envs.iter().enumerate() {
             qpos[e * nq..(e + 1) * nq].copy_from_slice(&data.qpos);
             qvel[e * nv..(e + 1) * nv].copy_from_slice(&data.qvel);
+        }
+    }
+
+    fn set_ctrl(&mut self, ctrl: &[f64]) {
+        let nu = self.model.nu();
+        assert_eq!(ctrl.len(), self.n_envs() * nu, "ctrl must be n_envs * nu");
+        for (e, data) in self.envs.iter_mut().enumerate() {
+            data.ctrl.copy_from_slice(&ctrl[e * nu..(e + 1) * nu]);
+        }
+    }
+
+    fn reset_envs(&mut self, envs: &[usize], qpos: &[f64], qvel: &[f64]) {
+        let (nq, nv) = (self.model.nq(), self.model.nv());
+        assert_eq!(qpos.len(), envs.len() * nq, "qpos must be envs.len() * nq");
+        assert_eq!(qvel.len(), envs.len() * nv, "qvel must be envs.len() * nv");
+        for (k, &e) in envs.iter().enumerate() {
+            self.envs[e]
+                .qpos
+                .copy_from_slice(&qpos[k * nq..(k + 1) * nq]);
+            self.envs[e]
+                .qvel
+                .copy_from_slice(&qvel[k * nv..(k + 1) * nv]);
         }
     }
 

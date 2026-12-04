@@ -97,6 +97,14 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
     for d in 0..nv {
         data.qld[d * nv + d] += dt * model.dof_damping[d];
     }
+    // Servo damping, only while the motor isn't at its force limit (then it's a constant force).
+    let a = &model.actuators;
+    for i in 0..model.nu() {
+        if data.actuator_force[i].abs() < a.force_limit[i] {
+            let d = model.joints.dof_adr[a.joint[i]];
+            data.qld[d * nv + d] += dt * a.kd[i];
+        }
+    }
 
     let Some(g) = model.ground else { return };
     for s in 0..model.spheres.body.len() {
@@ -183,6 +191,24 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
     }
 }
 
+/// Position servos: `qfrc_actuator` from `ctrl`. The `kd` part is a damper, so it also
+/// goes into the implicit matrix (see `implicit_mass_matrix`) while the motor isn't saturated.
+pub fn actuator_forces(model: &Model, data: &mut Data) {
+    data.qfrc_actuator.fill(0.0);
+    let a = &model.actuators;
+    for i in 0..model.nu() {
+        let jnt = a.joint[i];
+        let (q, v) = (
+            data.qpos[model.joints.qpos_adr[jnt]],
+            data.qvel[model.joints.dof_adr[jnt]],
+        );
+        let torque =
+            (a.kp[i] * (data.ctrl[i] - q) - a.kd[i] * v).clamp(-a.force_limit[i], a.force_limit[i]);
+        data.actuator_force[i] = torque;
+        data.qfrc_actuator[model.joints.dof_adr[jnt]] += torque;
+    }
+}
+
 /// Ground contact: fill `sphere_xpos`, `sphere_force` and `qfrc_contact`.
 /// Requires `fwd_position` and `fwd_velocity`.
 pub fn contact_forces(model: &Model, data: &mut Data) {
@@ -241,11 +267,15 @@ pub fn forward(model: &Model, data: &mut Data) {
     mass_matrix(model, data);
     bias_forces(model, data);
     passive_forces(model, data);
+    actuator_forces(model, data);
     contact_forces(model, data);
 
     for d in 0..model.nv() {
-        data.qacc[d] =
-            data.qfrc_applied[d] + data.qfrc_passive[d] + data.qfrc_contact[d] - data.qfrc_bias[d];
+        data.qacc[d] = data.qfrc_applied[d]
+            + data.qfrc_passive[d]
+            + data.qfrc_actuator[d]
+            + data.qfrc_contact[d]
+            - data.qfrc_bias[d];
     }
     implicit_mass_matrix(model, data);
     factor_mass_matrix(model, data);
@@ -343,10 +373,11 @@ mod tests {
     #[test]
     fn sparse_solve_matches_equation_of_motion() {
         // Quadruped in a random-ish state: check M · qacc = applied - bias, entry by entry.
-        // No damping or ground here: those change the matrix to M + dt·C (tested separately).
+        // No damping, servos or ground here: those change the matrix to M + dt·C (tested separately).
         let mut model = crate::models::quadruped(0.001);
         model.ground = None;
         model.dof_damping.fill(0.0);
+        model.actuators = Default::default();
         let mut data = Data::new(&model);
         let nv = model.nv();
         for i in 0..nv {
@@ -451,15 +482,12 @@ mod tests {
     }
 
     #[test]
-    fn quadruped_stands_with_pd_control() {
-        // Drop the quadruped and hold the standing pose with PD control on every leg joint.
+    fn quadruped_stands_on_its_servos() {
+        // Drop the quadruped; its servos start out holding the standing pose (ctrl = qpos0).
         let model = crate::models::quadruped(2e-4);
         let mut data = Data::new(&model);
+        assert_eq!(data.ctrl, crate::models::QUADRUPED_STAND);
         for _ in 0..10_000 {
-            for i in 0..12 {
-                let (q, v) = (data.qpos[7 + i], data.qvel[6 + i]);
-                data.qfrc_applied[6 + i] = 80.0 * (crate::models::QUADRUPED_STAND[i] - q) - 2.0 * v;
-            }
             step(&model, &mut data);
         }
         // After 2 s: resting on its feet, level, not moving.

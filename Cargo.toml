@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+burn = { version = "0.22.1", default-features = false, features = ["std", "optim", "wgpu", "flex", "fusion"], optional = true }
 bytemuck = { version = "1.25.2", optional = true }
 pollster = { version = "1.0.3", optional = true }
 rayon = "1.12.0"
@@ -15,6 +16,8 @@ wgpu = { version = "30.0.2", optional = true }
 viz = ["dep:rerun"]
 # GPU batch backend (wgpu compute shaders: Vulkan / Metal / DX12).
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# Reinforcement learning (PPO) with Burn.
+rl = ["dep:burn"]
 
 [[example]]
 name = "double_pendulum"
@@ -23,6 +26,14 @@ required-features = ["viz"]
 [[example]]
 name = "quadruped"
 required-features = ["viz"]
+
+[[example]]
+name = "train"
+required-features = ["rl", "gpu"]
+
+[[example]]
+name = "play"
+required-features = ["rl", "viz"]
 
 [profile.dev.package."*"]
 # Optimize dependencies (rerun) even in debug builds.

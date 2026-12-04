@@ -30,7 +30,8 @@ pub fn pendulum_chain(n: usize, timestep: f64) -> Model {
 }
 
 /// A quadruped: free-floating torso plus 4 legs × (hip roll, hip pitch, knee), nv = 18,
-/// with sphere feet, a ground plane, and `qpos0` set to a standing pose slightly in the air.
+/// with sphere feet, a ground plane, a position servo on each leg joint (`ctrl` = 12 target
+/// angles), and `qpos0` set to a standing pose slightly in the air.
 pub fn quadruped(timestep: f64) -> Model {
     let mut model = Model::new(timestep);
     let torso = model.add_body(
@@ -91,11 +92,18 @@ pub fn quadruped(timestep: f64) -> Model {
     model.ground = Some(GroundContact::default());
     for jnt in 1..model.njoints() {
         model.set_joint_damping(jnt, 0.1);
+        // A servo on every leg joint; ctrl = target angle.
+        model.add_position_actuator(jnt, QUADRUPED_KP, QUADRUPED_KD, QUADRUPED_TORQUE_LIMIT);
     }
     model.qpos0[2] = QUADRUPED_START_HEIGHT;
     model.qpos0[7..].copy_from_slice(&QUADRUPED_STAND);
     model
 }
+
+/// Servo gains and torque limit (N·m) of the quadruped's leg motors.
+pub const QUADRUPED_KP: f64 = 100.0;
+pub const QUADRUPED_KD: f64 = 2.0;
+pub const QUADRUPED_TORQUE_LIMIT: f64 = 40.0;
 
 /// Leg joint angles for standing: per leg (hip roll, hip pitch, knee).
 /// Pitch θ with knee -2θ keeps each foot under its hip at height 0.4·cos θ.

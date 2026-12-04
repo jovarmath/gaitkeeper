@@ -16,6 +16,8 @@ pub struct Data {
     pub qvel: Vec<f64>,
     /// Generalized forces you apply (e.g. motor torques), length `nv`.
     pub qfrc_applied: Vec<f64>,
+    /// Actuator targets (e.g. joint angles for position servos), length `model.nu()`.
+    pub ctrl: Vec<f64>,
 
     // ---- Outputs (computed by `forward`) ----
     /// Joint accelerations, length `nv`.
@@ -50,6 +52,10 @@ pub struct Data {
     pub qfrc_bias: Vec<f64>,
     /// Joint damping forces, length `nv`.
     pub qfrc_passive: Vec<f64>,
+    /// Actuator torques mapped onto the joints, length `nv`.
+    pub qfrc_actuator: Vec<f64>,
+    /// Torque of each actuator after the force limit, length `nu`.
+    pub actuator_force: Vec<f64>,
     /// Ground contact forces mapped onto the joints, length `nv`.
     pub qfrc_contact: Vec<f64>,
     /// World position of each sphere's centre.
@@ -70,6 +76,13 @@ impl Data {
             qpos: model.qpos0.clone(),
             qvel: vec![0.0; nv],
             qfrc_applied: vec![0.0; nv],
+            // Servos start holding the initial pose.
+            ctrl: model
+                .actuators
+                .joint
+                .iter()
+                .map(|&j| model.qpos0[model.joints.qpos_adr[j]])
+                .collect(),
             qacc: vec![0.0; nv],
             xpos: vec![[0.0; 3]; nb],
             xquat: vec![[1.0, 0.0, 0.0, 0.0]; nb],
@@ -85,6 +98,8 @@ impl Data {
             qld: vec![0.0; nv * nv],
             qfrc_bias: vec![0.0; nv],
             qfrc_passive: vec![0.0; nv],
+            qfrc_actuator: vec![0.0; nv],
+            actuator_force: vec![0.0; model.nu()],
             qfrc_contact: vec![0.0; nv],
             sphere_xpos: vec![[0.0; 3]; ns],
             sphere_force: vec![[0.0; 3]; ns],
