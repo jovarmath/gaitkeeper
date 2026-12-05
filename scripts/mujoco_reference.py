@@ -6,6 +6,8 @@ short trajectory. Contact, joint limits and friction loss are switched off: thos
 where this library deliberately differs (soft contact), everything else should match.
 
     uv run --no-project --with mujoco python scripts/mujoco_reference.py MODEL.xml OUT.json
+    # contacts and joint limits on (states taken along a simulated trajectory)
+    uv run --no-project --with mujoco python scripts/mujoco_reference.py MODEL.xml OUT.json --contact
     # a model with meshes: drop them (they only matter for drawing), save what was used
     uv run --no-project --with mujoco python scripts/mujoco_reference.py \
         go2.xml tests/fixtures/go2.json --strip-meshes tests/fixtures/go2.xml
@@ -52,6 +54,61 @@ def random_state(m: mujoco.MjModel, rng: np.random.Generator):
     return qpos, qvel, ctrl
 
 
+def contact_reference(m, rng, args):
+    """Simulate from the model's own pose with random velocities and held controls, and
+    record MuJoCo's constraint forces at states along the way."""
+    m.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_FRICTIONLOSS
+    # Solve the constraint problem to machine precision (it has one exact answer).
+    m.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
+    m.opt.iterations = 1000
+    m.opt.tolerance = 1e-15
+    m.opt.ls_tolerance = 1e-15
+    d = mujoco.MjData(m)
+    d.qvel = rng.normal(size=m.nv) * 0.5
+    if m.nu:
+        lo, hi = m.actuator_ctrlrange.T
+        d.ctrl = rng.uniform(lo, hi)
+    start = dict(qpos=d.qpos.tolist(), qvel=d.qvel.tolist(), ctrl=d.ctrl.tolist())
+    samples, checkpoints = [], []
+    sample_at = {0, 20, 60, 120, 200, 300, 400}
+    check_at = {1, 10, 50, 100, 200, 300, 400}
+    for k in range(0, 401):
+        if k in sample_at:
+            mujoco.mj_forward(m, d)
+            samples.append(
+                dict(
+                    step=k,
+                    qpos=d.qpos.tolist(),
+                    qvel=d.qvel.tolist(),
+                    ctrl=d.ctrl.tolist(),
+                    ncon=int(d.ncon),
+                    nefc=int(d.nefc),
+                    efc_type=d.efc_type.tolist(),
+                    efc_pos=d.efc_pos.tolist(),
+                    efc_D=d.efc_D.tolist(),
+                    efc_aref=d.efc_aref.tolist(),
+                    efc_force=d.efc_force.tolist(),
+                    qfrc_constraint=d.qfrc_constraint.tolist(),
+                )
+            )
+        if k in check_at:
+            checkpoints.append(dict(step=k, qpos=d.qpos.tolist(), qvel=d.qvel.tolist()))
+        mujoco.mj_step(m, d)
+    out = dict(
+        mujoco_version=mujoco.__version__,
+        nq=m.nq,
+        nv=m.nv,
+        nu=m.nu,
+        timestep=m.opt.timestep,
+        samples=samples,
+        trajectory=dict(**start, checkpoints=checkpoints),
+    )
+    with open(args.out, "w") as f:
+        json.dump(out, f)
+    ncons = [s["ncon"] for s in samples]
+    print(f"{args.out}: nv={m.nv}, contacts per sample {ncons}, {max(check_at)} steps")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model")
@@ -59,6 +116,7 @@ def main():
     p.add_argument("--strip-meshes", metavar="XML_OUT")
     p.add_argument("--samples", type=int, default=5)
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--contact", action="store_true", help="keep contacts and joint limits")
     args = p.parse_args()
 
     if args.strip_meshes:
@@ -68,14 +126,17 @@ def main():
         m = mujoco.MjModel.from_xml_string(xml)
     else:
         m = mujoco.MjModel.from_xml_path(args.model)
+    m.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER  # with implicit joint damping
+    rng = np.random.default_rng(args.seed)
+    if args.contact:
+        contact_reference(m, rng, args)
+        return
     m.opt.disableflags |= (
         mujoco.mjtDisableBit.mjDSBL_CONTACT
         | mujoco.mjtDisableBit.mjDSBL_LIMIT
         | mujoco.mjtDisableBit.mjDSBL_FRICTIONLOSS
     )
-    m.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER  # with implicit joint damping
     d = mujoco.MjData(m)
-    rng = np.random.default_rng(args.seed)
 
     samples = []
     for _ in range(args.samples):

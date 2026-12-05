@@ -68,6 +68,21 @@ pub struct Spheres {
     /// Centre in the body's frame.
     pub pos: Vec<[f64; 3]>,
     pub radius: Vec<f64>,
+    /// Sliding friction coefficient (constraint solver; mixed with the other side by max).
+    pub friction: Vec<f64>,
+    /// Contact dimension (constraint solver): 1 = frictionless, 3 = sliding friction.
+    pub condim: Vec<usize>,
+}
+
+/// How contacts and joint limits push back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Solver {
+    /// A spring-damper at each contact and limit. Simple and fast, and what the GPU backend
+    /// runs; contacts are springy and stiff ground needs a small timestep.
+    Penalty,
+    /// MuJoCo's soft constraints, solved together each step (see `constraint`). Contacts
+    /// are firm at ordinary timesteps; friction is a cone. CPU only.
+    Constraint(crate::constraint::ConstraintOptions),
 }
 
 /// What an actuator's `ctrl` value means.
@@ -208,6 +223,8 @@ pub struct Model {
     pub sensors: crate::sensor::Sensors,
     /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
     pub limit_timeconst: f64,
+    /// How contacts and joint limits are resolved (see `Solver`).
+    pub solver: Solver,
     /// Let one robot's collision spheres touch each other (never a parent and its child).
     /// Off by default: it costs time, and most robots are designed not to self-collide.
     /// Spheres of *different* robots and objects always touch (see
@@ -247,6 +264,7 @@ impl Model {
             sensors: Default::default(),
             limit_timeconst: 0.02,
             self_collision: false,
+            solver: Solver::Penalty,
             qpos0: Vec::new(),
             dof_damping: Vec::new(),
             dof_armature: Vec::new(),
@@ -595,6 +613,8 @@ impl Model {
         self.spheres.body.push(body);
         self.spheres.pos.push(pos);
         self.spheres.radius.push(radius);
+        self.spheres.friction.push(1.0);
+        self.spheres.condim.push(3);
         self.spheres.body.len() - 1
     }
 

@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod collision;
+pub mod constraint;
 pub mod data;
 pub mod dynamics;
 pub mod envs;
@@ -27,5 +28,5 @@ pub use batch::{BatchSim, CpuBatch};
 pub use data::Data;
 pub use dynamics::{energy, forward, step};
 pub use model::{
-    ActuatorKind, BodyDesc, GeomShape, GroundContact, JointKind, Model, VisualShape, WORLD,
+    ActuatorKind, BodyDesc, GeomShape, GroundContact, JointKind, Model, Solver, VisualShape, WORLD,
 };

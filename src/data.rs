@@ -87,6 +87,12 @@ pub struct Data {
     pub contacts: Vec<ContactForce>,
     /// Every sensor's readings (see `sensor`; read one with `data.sensor(&model, name)`).
     pub sensordata: Vec<f64>,
+    /// The constraint rows of the last `forward` (with `Solver::Constraint`).
+    pub efc: crate::constraint::Rows,
+    /// Unconstrained acceleration `M⁻¹ (forces without constraints)` (constraint solver).
+    pub qacc_smooth: Vec<f64>,
+    /// Cached `constraint::invweight0` of the model (computed on first use).
+    pub invweight: (Vec<[f64; 2]>, Vec<f64>),
 }
 
 impl Data {
@@ -134,6 +140,9 @@ impl Data {
             contacts: Vec::new(),
             limit_damping: vec![0.0; nv],
             sensordata: vec![0.0; model.sensors.ndata()],
+            efc: Default::default(),
+            qacc_smooth: vec![0.0; nv],
+            invweight: (Vec::new(), Vec::new()),
         }
     }
 }

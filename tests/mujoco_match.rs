@@ -110,3 +110,64 @@ fn features_model_matches_mujoco() {
 fn menagerie_go2_matches_mujoco() {
     check("go2");
 }
+
+/// Contacts and joint limits on: the constraint solver against MuJoCo's own.
+#[test]
+fn contacts_and_limits_match_mujoco() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    let mjcf = load_mjcf_file(format!("{dir}contact.xml"), &MjcfOptions::default()).unwrap();
+    let mut model = mjcf.model;
+    model.solver = gaitkeeper::Solver::Constraint(Default::default());
+    let refs: Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}contact.json")).unwrap())
+            .unwrap();
+    assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
+    let mut data = Data::new(&model);
+    let (mut worst_f, mut worst_rows) = (0.0f64, 0.0f64);
+    for s in refs["samples"].as_array().unwrap() {
+        set_state(&mut data, s);
+        forward(&model, &mut data);
+        let step = s["step"].as_u64().unwrap();
+        // Same rows (count), same forces on the joints.
+        let nefc = s["nefc"].as_u64().unwrap() as usize;
+        assert_eq!(
+            data.efc.len(),
+            nefc,
+            "step {step}: number of constraint rows"
+        );
+        let e = rel_err(&data.qfrc_contact, &vec(&s["qfrc_constraint"]));
+        worst_f = worst_f.max(e);
+        // Row by row (sorted, since rows may come in a different order).
+        let sorted = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let er = rel_err(
+            &sorted(data.efc.force.clone()),
+            &sorted(vec(&s["efc_force"])),
+        );
+        worst_rows = worst_rows.max(er);
+        eprintln!("step {step}: {nefc} rows, constraint force error {e:.1e}, row forces {er:.1e}");
+    }
+    let t = &refs["trajectory"];
+    set_state(&mut data, t);
+    let (mut done, mut worst_t) = (0, 0.0f64);
+    for cp in t["checkpoints"].as_array().unwrap() {
+        let target = cp["step"].as_u64().unwrap() as usize;
+        while done < target {
+            step(&model, &mut data);
+            done += 1;
+        }
+        let e = rel_err(&data.qpos, &vec(&cp["qpos"])).max(rel_err(&data.qvel, &vec(&cp["qvel"])));
+        eprintln!("step {target}: state error {e:.1e}");
+        worst_t = worst_t.max(e);
+    }
+    eprintln!(
+        "contacts vs MuJoCo: constraint forces {worst_f:.0e}, rows {worst_rows:.0e}, trajectory {worst_t:.0e}"
+    );
+    assert!(
+        worst_f < 1e-9 && worst_rows < 1e-9,
+        "constraint forces differ"
+    );
+    assert!(worst_t < 1e-8, "trajectory differs");
+}

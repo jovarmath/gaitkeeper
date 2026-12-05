@@ -1,0 +1,45 @@
+<!-- Contacts and joint limits, checked against MuJoCo itself by tests/mujoco_match.rs
+     (references made by scripts/mujoco_reference.py in contact mode). Sphere geoms only: those
+     collide the same way here and in MuJoCo. -->
+<mujoco model="contact">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom type="plane" size="5 5 0.1"/>
+    <!-- A heavy ball resting slightly sunk in the floor, a light one falling onto it. -->
+    <body name="low" pos="0.5 0 0.099">
+      <freejoint/>
+      <geom type="sphere" size="0.1" mass="2"/>
+    </body>
+    <body name="high" pos="0.53 0.04 0.32">
+      <freejoint/>
+      <geom type="sphere" size="0.1" mass="0.7"/>
+    </body>
+    <!-- A ball sliding and spinning on the floor (friction). -->
+    <body name="slider_ball" pos="-0.6 0.4 0.0995">
+      <freejoint/>
+      <geom type="sphere" size="0.1" mass="1"/>
+    </body>
+    <!-- A pendulum with joint limits whose bob strikes the floor. -->
+    <body name="mount" pos="1.5 0 0.6">
+      <body name="pole">
+        <joint name="swing" axis="0 1 0" range="-40 40" damping="0.05"/>
+        <inertial pos="0 0 -0.4" mass="1.5" diaginertia="0.02 0.02 0.002"/>
+        <geom type="sphere" size="0.12" pos="0 0 -0.45" mass="0"/>
+      </body>
+    </body>
+    <!-- A cart on a rail with stops, carrying a ball on a hinge. -->
+    <body name="cart" pos="-1.5 0 0.3">
+      <joint name="rail" type="slide" axis="1 0 0" range="-0.2 0.2"/>
+      <inertial pos="0 0 0" mass="3" diaginertia="0.05 0.05 0.05"/>
+      <body name="arm">
+        <joint name="elbow" axis="1 0 0" range="-60 60" armature="0.01"/>
+        <inertial pos="0 0 -0.15" mass="0.5" diaginertia="0.004 0.004 0.001"/>
+        <geom type="sphere" size="0.05" pos="0 0 -0.22" mass="0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="rail" gear="10" ctrlrange="-1 1"/>
+    <motor joint="swing" gear="5" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

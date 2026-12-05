@@ -206,6 +206,9 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
         data.qfrc_passive[d] = -model.dof_damping[d] * data.qvel[d];
         data.limit_damping[d] = 0.0;
     }
+    if matches!(model.solver, crate::model::Solver::Constraint(_)) {
+        return; // limits are constraints there
+    }
     let w = limit_rate(model);
     let j = &model.joints;
     for jnt in 0..model.njoints() {
@@ -257,17 +260,12 @@ pub fn actuator_forces(model: &Model, data: &mut Data) {
     }
 }
 
-/// Contact: fill `sphere_xpos`, `sphere_force`, `contacts` and `qfrc_contact`.
-/// Requires `fwd_position` and `fwd_velocity`.
-///
-/// Each contact is a spring-damper along the surface normal (it can only push), plus
-/// friction across it that opposes sliding, smoothly reaching `μ × normal force`. Speeds are
-/// *relative* to the touched body, which gets the equal and opposite force.
-pub fn contact_forces(model: &Model, data: &mut Data) {
+/// Collision detection only: fill `sphere_xpos` and `contacts` (forces zero), clear
+/// `qfrc_contact`. Requires `fwd_position`.
+pub fn find_contacts(model: &Model, data: &mut Data) {
     data.qfrc_contact.fill(0.0);
     data.contacts.clear();
     let sp = &model.spheres;
-    let p = model.contact_params();
     for s in 0..sp.body.len() {
         let body = sp.body[s];
         data.sphere_xpos[s] = add(data.xpos[body], quat_rotate(data.xquat[body], sp.pos[s]));
@@ -304,7 +302,18 @@ pub fn contact_forces(model: &Model, data: &mut Data) {
             });
         }
     }
+}
 
+/// Contact: fill `sphere_xpos`, `sphere_force`, `contacts` and `qfrc_contact`.
+/// Requires `fwd_position` and `fwd_velocity`.
+///
+/// Each contact is a spring-damper along the surface normal (it can only push), plus
+/// friction across it that opposes sliding, smoothly reaching `μ × normal force`. Speeds are
+/// *relative* to the touched body, which gets the equal and opposite force.
+pub fn contact_forces(model: &Model, data: &mut Data) {
+    find_contacts(model, data);
+    let sp = &model.spheres;
+    let p = model.contact_params();
     for k in 0..data.contacts.len() {
         let c = data.contacts[k].contact;
         let (a, b, n) = (sp.body[c.sphere], c.body, c.normal);
@@ -361,7 +370,10 @@ pub fn forward(model: &Model, data: &mut Data) {
     bias_forces(model, data);
     passive_forces(model, data);
     actuator_forces(model, data);
-    contact_forces(model, data);
+    match model.solver {
+        crate::model::Solver::Penalty => contact_forces(model, data),
+        crate::model::Solver::Constraint(opts) => constraint_forces(model, data, &opts),
+    }
 
     for d in 0..model.nv() {
         data.qfrc_total[d] = data.qfrc_applied[d]
@@ -376,6 +388,36 @@ pub fn forward(model: &Model, data: &mut Data) {
     solve_mass_matrix(model, &data.qld, &mut data.qacc);
     couple_contacts(model, data);
     crate::sensor::compute_sensors(model, data);
+}
+
+/// Contacts and joint limits as MuJoCo-style constraints (see `constraint`): fills
+/// `qfrc_contact` (contacts and limits), `efc`, `qacc_smooth`, and each contact's force.
+fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::ConstraintOptions) {
+    find_contacts(model, data);
+    let nv = model.nv();
+    // Acceleration without constraints, with the plain mass matrix (as MuJoCo).
+    let mut a0: Vec<f64> = (0..nv)
+        .map(|d| {
+            data.qfrc_applied[d] + data.qfrc_passive[d] + data.qfrc_actuator[d] - data.qfrc_bias[d]
+        })
+        .collect();
+    data.qld.copy_from_slice(&data.qm);
+    factor_mass_matrix(model, data);
+    solve_mass_matrix(model, &data.qld, &mut a0);
+    let mut rows = crate::constraint::make_rows(model, data, opts);
+    data.qfrc_contact = crate::constraint::solve(model, data, &mut rows, &a0, opts.iterations);
+    data.qacc_smooth = a0;
+    data.sphere_force.fill([0.0; 3]);
+    for k in 0..data.contacts.len() {
+        let f = crate::constraint::contact_force(&rows, k);
+        let c = data.contacts[k].contact;
+        data.contacts[k].force = f;
+        data.sphere_force[c.sphere] = add(data.sphere_force[c.sphere], f);
+        if let Some(j) = c.other_sphere {
+            data.sphere_force[j] = sub(data.sphere_force[j], f);
+        }
+    }
+    data.efc = rows;
 }
 
 /// Correction passes for contacts between two moving bodies (see `couple_contacts`).
