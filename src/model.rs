@@ -232,6 +232,10 @@ pub enum GeomShape {
         radius: f64,
         half_length: f64,
     },
+    /// Semi-axes along the local x, y, z axes.
+    Ellipsoid {
+        radii: [f64; 3],
+    },
     /// A height grid: `heights[iy * nx + ix]` is the surface height at
     /// `(ix · cell, iy · cell)` relative to the geom frame's origin (its rotation is ignored).
     /// Smoothly interpolated in between: for rough or hilly ground. Only on the world body.
@@ -656,7 +660,7 @@ impl Model {
         g.body.len() - 1
     }
 
-    /// Add a solid shape (box, sphere, capsule, cylinder) to `body`, exact for the
+    /// Add a solid shape (box, sphere, capsule, cylinder, ellipsoid) to `body`, exact for the
     /// constraint solver (`UsedBy::Constraint`), with stand-in spheres for the penalty
     /// solver (`UsedBy::Penalty`; `point_radius` is the box corners' radius). Returns the
     /// geom.
@@ -696,6 +700,10 @@ impl Model {
                 } else {
                     self.add_sphere(body, pos, radius);
                 }
+            }
+            GeomShape::Ellipsoid { radii } => {
+                // A sphere of the same volume.
+                self.add_sphere(body, pos, (radii[0] * radii[1] * radii[2]).cbrt());
             }
             GeomShape::Heightfield { .. } => panic!("use add_heightfield"),
         }

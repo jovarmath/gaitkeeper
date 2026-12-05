@@ -13,6 +13,7 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL solve, `step`. |
 | `src/collision.rs` | Where things touch: spheres against the ground, boxes and heightfields (penalty solver, GPU); any two shapes, with MuJoCo's pair rules (constraint solver). |
 | `src/narrowphase.rs` | MuJoCo's collision functions for planes, spheres, capsules, cylinders and boxes. |
+| `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs and ellipsoids. |
 | `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
 | `src/scene.rs` | The same as text, one item per line (`ball pos=1,0,0.5 radius=0.1`): scene files and `--add`. |
 | `src/sensor.rs` | Sites and sensors (IMU gyro/accelerometer, joint, actuator, frame, touch) into `data.sensordata`. |
@@ -134,16 +135,19 @@ planted feet must not slide.
 ## Contact, terrain and objects
 
 Robots touch the world through **collision shapes** on their bodies: spheres
-(`model.add_sphere`), and boxes, capsules and cylinders (`model.add_shape`). The constraint
-solver uses the shapes exactly, with MuJoCo's collision functions (`src/narrowphase.rs`:
-box on box clips faces, a capsule lying on the ground touches at both ends, ...). The
+(`model.add_sphere`), and boxes, capsules, cylinders and ellipsoids (`model.add_shape`). The
+constraint solver uses the shapes exactly, with MuJoCo's collision functions
+(`src/narrowphase.rs`: box on box clips faces, a capsule lying on the ground touches at both
+ends, ...) and, for the pairs MuJoCo has no special function for (capsule–cylinder,
+cylinder–cylinder, cylinder–box, anything with an ellipsoid), its general convex collision
+(`src/ccd.rs`: GJK, EPA, and face clipping for up to 4 points, e.g. a can standing on a
+table). The
 penalty solver and the GPU know only spheres, so every shape also gets stand-in spheres:
 one in each corner of a box, a row along a capsule or cylinder (`model::UsedBy` says which
 solver uses what). URDF `<box>` and `<cylinder>` collisions become such shapes.
 
-Not yet exact (no contact for the constraint solver): capsule–cylinder, cylinder–cylinder
-and cylinder–box pairs (MuJoCo uses general convex collision there), meshes and
-ellipsoids (stand-in spheres), and heightfields, which shapes touch at sample points.
+Not yet exact: meshes (no collision), and heightfields, which shapes touch at sample
+points.
 
 The **world** they can touch:
 - the ground plane (`model.ground = Some(GroundContact::default())`),
@@ -170,13 +174,17 @@ The **world** they can touch:
 - **`Solver::Penalty`** (the default for models built in code, and what the GPU runs): the
   springs described next.
 
-`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on five models
+`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on six models
 with contacts: falling and stacked balls; sliding and spinning balls and a leg with joint
 friction and limits (pyramidal and elliptic cones); boxes, capsules and cylinders on the
-floor, on a table and on each other, and a chain folding onto itself; and the Menagerie
-Go2 dropped on the floor. Constraint forces and every row's force agree to 1e-11–1e-15,
-400-step trajectories to 1e-13–1e-15 (stiff elliptic contact to 1e-8–1e-7, as stick/slip
-switches amplify rounding).
+floor, on a table and on each other, and a chain folding onto itself; cylinders on boxes
+and on each other, a capsule across a cylinder, ellipsoids on the floor, a box and a ball;
+and the Menagerie Go2 dropped on the floor. Constraint forces and every row's force agree
+to 1e-11–1e-15, 400-step trajectories to 1e-13–1e-15 (stiff elliptic contact to
+1e-8–1e-7, as stick/slip switches amplify rounding). The convex scene's trajectory is
+compared for 10 steps only: a cylinder resting flat keeps 4 of its 16 rim points by a
+greedy search that runs through exact ties, so after that the last bit of the state picks
+between equally good contact sets, in MuJoCo as here.
 
 ### Penalty contact
 
@@ -269,8 +277,8 @@ All kinds and their keys (with defaults): `--items` on the robot example, or
 
 `mjcf::load_mjcf_file` reads MuJoCo models: default classes, bodies with any orientation
 form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping and
-armature, collision geoms (sphere, box, capsule, cylinder, with stand-in spheres for the
-penalty solver), visual meshes and materials, `motor` and
+armature, collision geoms (sphere, box, capsule, cylinder, ellipsoid, with stand-in spheres for
+the penalty solver), visual meshes and materials, `motor` and
 `position` actuators, and keyframes. What is ignored but would change the physics (tendons,
 equality constraints, ...) is listed in `Mjcf::warnings`. Contact attributes
 (`friction`, `condim`, `priority`, `solref`, `solimp`, `margin`), joint `frictionloss`,

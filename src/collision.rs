@@ -374,6 +374,7 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
                 radius,
                 half_length,
             } => (Kind::Cylinder, [radius, half_length, 0.0]),
+            GeomShape::Ellipsoid { radii } => (Kind::Ellipsoid, radii),
             GeomShape::Heightfield { .. } => (Kind::Plane, [0.0; 3]), // marker, see below
         };
         let hfield = matches!(gm.shape[g], GeomShape::Heightfield { .. });
@@ -515,6 +516,8 @@ fn heightfield_points(
             }
             (0.0, pts)
         }
+        // The lowest point.
+        Kind::Ellipsoid => (0.0, vec![crate::ccd::support_point(p, [0.0, 0.0, -1.0])]),
         Kind::Plane => return,
     };
     for c in points {

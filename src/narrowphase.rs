@@ -31,6 +31,7 @@ pub enum Kind {
     Plane,
     Sphere,
     Capsule,
+    Ellipsoid,
     Cylinder,
     Box,
 }
@@ -53,6 +54,7 @@ impl Prim {
             Kind::Plane => f64::INFINITY,
             Kind::Sphere => s[0],
             Kind::Capsule => s[0] + s[1],
+            Kind::Ellipsoid => s[0].max(s[1]).max(s[2]),
             Kind::Cylinder => (s[0] * s[0] + s[1] * s[1]).sqrt(),
             Kind::Box => dot(s, s).sqrt(),
         }
@@ -96,7 +98,9 @@ pub fn collide(a: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContact>) -> bo
             capsule_box(out, margin, p1, m1, s1, p2, m2, s2);
         }
         (Box, Box) => box_box(out, margin, p1, m1, s1, p2, m2, s2),
-        _ => return false,
+        // No special function in MuJoCo either: general convex collision (GJK/EPA).
+        (Plane, _) => crate::ccd::plane_convex(a, b, margin, out),
+        _ => crate::ccd::convex(a, b, margin, out),
     }
     true
 }
@@ -149,16 +153,18 @@ pub fn quat_to_mat(q: [f64; 4]) -> Mat3 {
     let (q00, q01, q02, q03) = (q[0] * q[0], q[0] * q[1], q[0] * q[2], q[0] * q[3]);
     let (q11, q12, q13) = (q[1] * q[1], q[1] * q[2], q[1] * q[3]);
     let (q22, q23, q33) = (q[2] * q[2], q[2] * q[3], q[3] * q[3]);
+    // The diagonal grouped as MuJoCo's mji_quat2Mat does (same rounding).
+    let (d02, d13) = (q00 - q22, q11 - q33);
     [
-        q00 + q11 - q22 - q33,
+        d02 + d13,
         2.0 * (q12 - q03),
         2.0 * (q13 + q02),
         2.0 * (q12 + q03),
-        q00 - q11 + q22 - q33,
+        (q00 + q22) - (q11 + q33),
         2.0 * (q23 - q01),
         2.0 * (q13 - q02),
         2.0 * (q23 + q01),
-        q00 - q11 - q22 + q33,
+        d02 - d13,
     ]
 }
 

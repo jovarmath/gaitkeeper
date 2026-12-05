@@ -1,0 +1,67 @@
+<!-- Pairs MuJoCo collides with its general convex code (GJK, EPA, face clipping): cylinders
+     on boxes and on each other, a capsule across a cylinder, ellipsoids on the floor, on a
+     box and against a ball. Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="contact_convex">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom type="plane" size="5 5 0.1"/>
+    <geom name="slab" type="box" pos="1 0 0.05" size="0.4 0.4 0.05"/>
+    <!-- A can standing on the slab (face on face), another lying on it (side on face),
+         a third tipped onto its rim. -->
+    <body name="can" pos="0.85 0.2 0.179" euler="2 1 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.06 0.08" mass="0.4"/>
+    </body>
+    <body name="lying" pos="1.1 0.15 0.148" euler="90 0 15">
+      <freejoint/>
+      <geom type="cylinder" size="0.05 0.12" mass="0.5"/>
+    </body>
+    <body name="tipped" pos="1.0 -0.2 0.17" euler="30 10 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.05 0.04" mass="0.3"/>
+    </body>
+    <!-- A box set down on a cylinder lying on the floor. -->
+    <body name="drum" pos="0 0.6 0.07" euler="0 90 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.07 0.15" mass="0.8"/>
+    </body>
+    <body name="tray" pos="0.02 0.6 0.168" euler="0 3 10">
+      <freejoint/>
+      <geom type="box" size="0.12 0.08 0.03" mass="0.3"/>
+    </body>
+    <!-- Two cylinders crossed, a capsule across a third. -->
+    <body name="pipe" pos="0 -0.6 0.05" euler="90 0 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.05 0.2" mass="0.6"/>
+    </body>
+    <body name="pipe2" pos="0.01 -0.6 0.148" euler="0 90 10">
+      <freejoint/>
+      <geom type="cylinder" size="0.05 0.15" mass="0.4"/>
+    </body>
+    <body name="pole" pos="-0.6 0 0.05" euler="90 0 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.05 0.2" mass="0.6"/>
+    </body>
+    <body name="stick" pos="-0.6 0.05 0.138" euler="0 85 0">
+      <freejoint/>
+      <geom type="capsule" size="0.04 0.12" mass="0.3"/>
+    </body>
+    <!-- Ellipsoids: an egg on the floor, one on the slab, one against a ball. -->
+    <body name="egg" pos="-0.3 -0.3 0.04" euler="20 70 0">
+      <freejoint/>
+      <geom type="ellipsoid" size="0.06 0.04 0.035" mass="0.2"/>
+    </body>
+    <body name="bean" pos="1.2 -0.15 0.135" euler="0 10 40">
+      <freejoint/>
+      <geom type="ellipsoid" size="0.07 0.05 0.035" mass="0.2"/>
+    </body>
+    <body name="ball" pos="-0.3 0.2 0.05">
+      <freejoint/>
+      <geom type="sphere" size="0.05" mass="0.2"/>
+    </body>
+    <body name="nut" pos="-0.21 0.22 0.042" euler="0 0 30">
+      <freejoint/>
+      <geom type="ellipsoid" size="0.05 0.04 0.04" mass="0.1"/>
+    </body>
+  </worldbody>
+</mujoco>

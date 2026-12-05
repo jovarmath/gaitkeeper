@@ -146,6 +146,19 @@ fn shape_contacts_match_mujoco() {
     check_contact("contact_shapes", 1e-8);
 }
 
+/// Cylinders on boxes and each other, a capsule on a cylinder, ellipsoids: MuJoCo's general
+/// convex collision (GJK, EPA, multi-point face clipping).
+///
+/// The trajectory is compared for the first 10 steps only. Once a cylinder rests flat on a
+/// face, MuJoCo keeps 4 of its 16 rim points by a greedy area search that runs through
+/// exact ties; which equally good set it keeps is decided by the last bit of the state, so
+/// MuJoCo itself would follow another path after a 1e-15 nudge. The sampled states (up
+/// to step 400, cylinders settled) still have to match exactly.
+#[test]
+fn convex_contacts_match_mujoco() {
+    check_contact_until("contact_convex", 1e-8, 10);
+}
+
 /// The Menagerie Go2 dropped on the floor with random motor torques: elliptic cones
 /// (impratio 100), condim 6 feet with priority and their own solimp, joint friction, box
 /// and cylinder links.
@@ -157,6 +170,11 @@ fn go2_on_the_floor_matches_mujoco() {
 /// `traj_tol`: how far 400 steps may drift. Stiff contact (elliptic cones, impratio 100)
 /// amplifies rounding at every stick/slip switch; the forces themselves must agree to 1e-9.
 fn check_contact(name: &str, traj_tol: f64) {
+    check_contact_until(name, traj_tol, usize::MAX);
+}
+
+/// As `check_contact`, comparing the trajectory up to step `until`.
+fn check_contact_until(name: &str, traj_tol: f64, until: usize) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
     let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
     assert!(mjcf.warnings.is_empty(), "{:?}", mjcf.warnings);
@@ -197,6 +215,9 @@ fn check_contact(name: &str, traj_tol: f64) {
     let (mut done, mut worst_t) = (0, 0.0f64);
     for cp in t["checkpoints"].as_array().unwrap() {
         let target = cp["step"].as_u64().unwrap() as usize;
+        if target > until {
+            break;
+        }
         while done < target {
             step(&model, &mut data);
             done += 1;

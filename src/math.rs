@@ -72,9 +72,18 @@ pub fn quat_from_rotvec(r: Vec3) -> Quat {
     quat_from_axis_angle(scale(r, 1.0 / angle), angle)
 }
 
+/// Unit quaternion (as MuJoCo's `mju_normalize4`, to the last bit: left alone when already
+/// unit length to 1e-15; a zero quaternion becomes the identity).
 pub fn quat_normalize(q: Quat) -> Quat {
-    let n = q.iter().map(|x| x * x).sum::<f64>().sqrt();
-    q.map(|x| x / n)
+    let n = ((q[0] * q[0] + q[1] * q[1]) + (q[2] * q[2] + q[3] * q[3])).sqrt();
+    if n < 1e-15 {
+        [1.0, 0.0, 0.0, 0.0]
+    } else if (n - 1.0).abs() > 1e-15 {
+        let inv = 1.0 / n;
+        q.map(|x| x * inv)
+    } else {
+        q
+    }
 }
 
 /// Spatial motion vector from angular velocity `w` about an axis through point `p`.

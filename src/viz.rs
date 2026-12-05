@@ -360,7 +360,10 @@ fn log_terrain(st: &mut Static, model: &Model) -> RecordingStreamResult<()> {
                 &heightfield_mesh(*nx, *ny, *cell, heights),
             )?,
             // Drawn with the model's visuals.
-            GeomShape::Sphere { .. } | GeomShape::Capsule { .. } | GeomShape::Cylinder { .. } => {}
+            GeomShape::Sphere { .. }
+            | GeomShape::Capsule { .. }
+            | GeomShape::Cylinder { .. }
+            | GeomShape::Ellipsoid { .. } => {}
         }
     }
     if let Some(g) = model.ground {

@@ -871,6 +871,9 @@ impl<'a> Builder<'a, '_> {
                     radius: r,
                     half_length: half,
                 }),
+                "ellipsoid" => Some(GeomShape::Ellipsoid {
+                    radii: [s(0), s(1), s(2)],
+                }),
                 _ => None,
             };
             use crate::model::UsedBy;
@@ -900,12 +903,8 @@ impl<'a> Builder<'a, '_> {
                 (_, Some(shape)) => {
                     model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
                 }
-                ("ellipsoid", _) if shapes => {
-                    self.warn("ellipsoid collisions are approximated by spheres".into());
-                    model.add_sphere(body, pos, (s(0) * s(1) * s(2)).cbrt());
-                }
                 ("mesh", _) => self.warn(format!(
-                    "body '{body_name}': mesh collisions are skipped (spheres, boxes, capsules and cylinders collide)"
+                    "body '{body_name}': mesh collisions are skipped (spheres, boxes, capsules, cylinders and ellipsoids collide)"
                 )),
                 _ => {}
             }
