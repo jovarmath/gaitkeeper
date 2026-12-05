@@ -1,0 +1,435 @@
+//! Actuator forces in MuJoCo's general form (see `model::Actuators`): lengths and
+//! velocities through the transmission, activation dynamics, gain and bias (affine or
+//! muscle), clamping, and the force on the joints. Follows MuJoCo's `mj_fwdActuation`,
+//! `mj_nextActivation` and the muscle model (`mju_muscleGain`, `mju_muscleBias`,
+//! `mju_muscleDynamics`).
+
+use crate::Data;
+use crate::dynamics::{factor_mass_matrix, mass_matrix, solve_mass_matrix};
+use crate::kinematics::fwd_position;
+use crate::model::{ActuatorDyn, Model, Muscle, Transmission};
+
+const MINVAL: f64 = 1e-15;
+
+/// Actuator lengths, velocities, activation rates (`act_dot`), forces and
+/// `qfrc_actuator`. Needs positions, velocities and tendons.
+pub fn actuation(model: &Model, data: &mut Data) {
+    let a = &model.actuators;
+    let nu = model.nu();
+    data.qfrc_actuator.fill(0.0);
+    if nu == 0 {
+        return;
+    }
+    if a.muscle.iter().any(Option::is_some) && data.actuator_acc0.len() != nu {
+        data.actuator_acc0 = actuator_acc0(model);
+    }
+    for i in 0..nu {
+        let (q, v) = match a.transmission(i) {
+            Transmission::Joint(j) => (
+                data.qpos[model.joints.qpos_adr[j]],
+                data.qvel[model.joints.dof_adr[j]],
+            ),
+            Transmission::Tendon(t) => (data.ten_length[t], data.ten_velocity[t]),
+        };
+        data.actuator_length[i] = a.gear[i] * q;
+        data.actuator_velocity[i] = a.gear[i] * v;
+    }
+    let ctrl = clamped_ctrl(model, data);
+
+    // Activation rates.
+    for i in 0..nu {
+        let Some(adr) = a.act_adr(i) else { continue };
+        let act = data.act[adr];
+        data.act_dot[adr] = match a.dynamics[i] {
+            ActuatorDyn::None => unreachable!(),
+            ActuatorDyn::Integrator => ctrl[i],
+            ActuatorDyn::Filter(tau) | ActuatorDyn::FilterExact(tau) => {
+                (ctrl[i] - act) / tau.max(MINVAL)
+            }
+            ActuatorDyn::Muscle(prm) => muscle_dynamics(ctrl[i], act, prm),
+        };
+    }
+
+    // Forces.
+    for i in 0..nu {
+        let (len, vel) = (data.actuator_length[i], data.actuator_velocity[i]);
+        let input = input(model, data, ctrl[i], i);
+        let mut force = match &a.muscle[i] {
+            Some(m) => {
+                let acc0 = data.actuator_acc0[i];
+                muscle_gain(len, vel, acc0, m) * input + muscle_bias(len, acc0, m)
+            }
+            None => {
+                let (g, b) = (a.gain[i], a.bias[i]);
+                (g[0] + g[1] * len + g[2] * vel) * input + (b[0] + b[1] * len + b[2] * vel)
+            }
+        };
+        if let Some([lo, hi]) = a.forcerange[i] {
+            force = force.clamp(lo, hi);
+        }
+        data.actuator_force[i] = force;
+        let gear = a.gear[i];
+        match a.transmission(i) {
+            Transmission::Joint(j) => data.qfrc_actuator[model.joints.dof_adr[j]] += gear * force,
+            Transmission::Tendon(t) => {
+                for (d, jt) in data.ten_j[t].iter().enumerate() {
+                    data.qfrc_actuator[d] += gear * jt * force;
+                }
+            }
+        }
+    }
+}
+
+/// `ctrl` clamped to each `ctrlrange`; all zero if any is NaN or infinite (as MuJoCo).
+fn clamped_ctrl(model: &Model, data: &Data) -> Vec<f64> {
+    let a = &model.actuators;
+    let mut ctrl: Vec<f64> = (0..model.nu())
+        .map(|i| match a.ctrlrange[i] {
+            Some([lo, hi]) => data.ctrl[i].clamp(lo, hi),
+            None => data.ctrl[i],
+        })
+        .collect();
+    if ctrl.iter().any(|c| !c.is_finite()) {
+        ctrl.fill(0.0);
+    }
+    ctrl
+}
+
+/// What actuator `i`'s gain multiplies: its control, or its activation.
+fn input(model: &Model, data: &Data, ctrl: f64, i: usize) -> f64 {
+    match model.actuators.act_adr(i) {
+        None => ctrl,
+        Some(adr) if model.actuators.actearly[i] => {
+            next_activation(model, data, i, data.act_dot[adr])
+        }
+        Some(adr) => data.act[adr],
+    }
+}
+
+/// Actuator `i`'s activation after one step at rate `act_dot` (exact for `FilterExact`),
+/// clamped to its `actrange`.
+pub fn next_activation(model: &Model, data: &Data, i: usize, act_dot: f64) -> f64 {
+    let a = &model.actuators;
+    let act = data.act[a.act_adr(i).expect("actuator has an activation")];
+    let h = model.timestep;
+    let next = match a.dynamics[i] {
+        ActuatorDyn::FilterExact(tau) => {
+            let tau = tau.max(MINVAL);
+            act + act_dot * tau * (1.0 - (-h / tau).exp())
+        }
+        _ => act + act_dot * h,
+    };
+    match a.actrange[i] {
+        Some([lo, hi]) => next.clamp(lo, hi),
+        None => next,
+    }
+}
+
+/// `∂force/∂velocity` of actuator `i` (in actuator units), or 0 while its force is clamped
+/// (MuJoCo's `mjd_actuatorVelDeriv`), for the implicit integrator.
+pub(crate) fn velocity_derivative(model: &Model, data: &Data, i: usize) -> f64 {
+    let a = &model.actuators;
+    if let Some([lo, hi]) = a.forcerange[i] {
+        let f = data.actuator_force[i];
+        if f <= lo || f >= hi {
+            return 0.0;
+        }
+    }
+    let (bias_vel, gain_vel) = match &a.muscle[i] {
+        Some(m) => (
+            0.0,
+            muscle_gain_vel(
+                data.actuator_length[i],
+                data.actuator_velocity[i],
+                data.actuator_acc0[i],
+                m,
+            ),
+        ),
+        None => (a.bias[i][2], a.gain[i][2]),
+    };
+    if gain_vel == 0.0 {
+        return bias_vel;
+    }
+    let ctrl = match a.ctrlrange[i] {
+        Some([lo, hi]) => data.ctrl[i].clamp(lo, hi),
+        None => data.ctrl[i],
+    };
+    bias_vel + gain_vel * input(model, data, ctrl, i)
+}
+
+/// How actuator `i`'s force reaches the joints: `gear · ∂l/∂q` (MuJoCo's moment), `nv`
+/// numbers.
+pub fn moment(model: &Model, data: &Data, i: usize) -> Vec<f64> {
+    let a = &model.actuators;
+    let mut m = vec![0.0; model.nv()];
+    match a.transmission(i) {
+        Transmission::Joint(j) => m[model.joints.dof_adr[j]] = a.gear[i],
+        Transmission::Tendon(t) => {
+            for (x, jt) in m.iter_mut().zip(&data.ten_j[t]) {
+                *x = a.gear[i] * jt;
+            }
+        }
+    }
+    m
+}
+
+/// `M⁻¹` and each actuator's moment at `qpos0`.
+fn at_qpos0(model: &Model) -> Vec<(Vec<f64>, Vec<f64>)> {
+    let mut d = Data::new(model);
+    d.qpos.copy_from_slice(&model.qpos0);
+    fwd_position(model, &mut d);
+    crate::tendon::lengths(model, &mut d);
+    mass_matrix(model, &mut d);
+    d.qld.copy_from_slice(&d.qm);
+    factor_mass_matrix(model, &mut d);
+    (0..model.nu())
+        .map(|i| {
+            let m = moment(model, &d, i);
+            let mut x = m.clone();
+            solve_mass_matrix(model, &d.qld, &mut x);
+            (m, x)
+        })
+        .collect()
+}
+
+/// How strongly a unit force of each actuator accelerates the model at `qpos0`:
+/// `|M⁻¹ moment|` (MuJoCo's `actuator_acc0`, which scales muscle forces).
+pub fn actuator_acc0(model: &Model) -> Vec<f64> {
+    at_qpos0(model)
+        .iter()
+        .map(|(_, x)| x.iter().map(|v| v * v).sum::<f64>().sqrt())
+        .collect()
+}
+
+/// `momentᵀ M⁻¹ moment` of each actuator at `qpos0`: one over the inertia it moves.
+pub fn actuator_inv_weight(model: &Model) -> Vec<f64> {
+    at_qpos0(model)
+        .iter()
+        .map(|(m, x)| m.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+
+/// Peak force, optimal length `L0`, and the normalized length.
+fn muscle_scales(len: f64, acc0: f64, m: &Muscle) -> (f64, f64, f64) {
+    let force = if m.force < 0.0 {
+        m.scale / acc0.max(MINVAL)
+    } else {
+        m.force
+    };
+    let lr = m.lengthrange;
+    let l0 = (lr[1] - lr[0]) / (m.range[1] - m.range[0]).max(MINVAL);
+    let l = m.range[0] + (len - lr[0]) / l0.max(MINVAL);
+    (force, l0, l)
+}
+
+/// Normalized force-length curve: 0 outside `[lmin, lmax]`, 1 at length 1.
+pub fn muscle_gain_length(length: f64, lmin: f64, lmax: f64) -> f64 {
+    if !(lmin <= length && length <= lmax) {
+        return 0.0;
+    }
+    let a = 0.5 * (lmin + 1.0);
+    let b = 0.5 * (1.0 + lmax);
+    if length <= a {
+        let x = (length - lmin) / (a - lmin).max(MINVAL);
+        0.5 * x * x
+    } else if length <= 1.0 {
+        let x = (1.0 - length) / (1.0 - a).max(MINVAL);
+        1.0 - 0.5 * x * x
+    } else if length <= b {
+        let x = (length - 1.0) / (b - 1.0).max(MINVAL);
+        1.0 - 0.5 * x * x
+    } else {
+        let x = (lmax - length) / (lmax - b).max(MINVAL);
+        0.5 * x * x
+    }
+}
+
+/// Active muscle force per unit activation (negative: muscles pull).
+pub fn muscle_gain(len: f64, vel: f64, acc0: f64, m: &Muscle) -> f64 {
+    let (force, l0, l) = muscle_scales(len, acc0, m);
+    let v = vel / (l0 * m.vmax).max(MINVAL);
+    let fl = muscle_gain_length(l, m.lmin, m.lmax);
+    let y = m.fvmax - 1.0;
+    let fv = if v <= -1.0 {
+        0.0
+    } else if v <= 0.0 {
+        (v + 1.0) * (v + 1.0)
+    } else if v <= y {
+        m.fvmax - (y - v) * (y - v) / y.max(MINVAL)
+    } else {
+        m.fvmax
+    };
+    -force * fl * fv
+}
+
+/// `∂ muscle_gain / ∂ velocity`.
+fn muscle_gain_vel(len: f64, vel: f64, acc0: f64, m: &Muscle) -> f64 {
+    let (force, l0, l) = muscle_scales(len, acc0, m);
+    let v = vel / (l0 * m.vmax).max(MINVAL);
+    let fl = muscle_gain_length(l, m.lmin, m.lmax);
+    let y = m.fvmax - 1.0;
+    let dfv = if v <= -1.0 {
+        0.0
+    } else if v <= 0.0 {
+        2.0 * v + 2.0
+    } else if v <= y {
+        (-2.0 * v + 2.0 * y) / y.max(MINVAL)
+    } else {
+        0.0
+    };
+    -force * fl * dfv / (l0 * m.vmax).max(MINVAL)
+}
+
+/// Passive muscle force (stretched past its optimal length).
+pub fn muscle_bias(len: f64, acc0: f64, m: &Muscle) -> f64 {
+    let (force, _, l) = muscle_scales(len, acc0, m);
+    let b = 0.5 * (1.0 + m.lmax);
+    if l <= 1.0 {
+        0.0
+    } else if l <= b {
+        let x = (l - 1.0) / (b - 1.0).max(MINVAL);
+        -force * m.fpmax * 0.5 * x * x
+    } else {
+        let x = (l - b) / (b - 1.0).max(MINVAL);
+        -force * m.fpmax * (0.5 + x)
+    }
+}
+
+/// Muscle activation rate: faster to activate than to relax (Millard et al. 2013).
+pub fn muscle_dynamics(ctrl: f64, act: f64, prm: [f64; 3]) -> f64 {
+    let ctrlclamp = ctrl.clamp(0.0, 1.0);
+    let actclamp = act.clamp(0.0, 1.0);
+    let tau_act = prm[0] * (0.5 + 1.5 * actclamp);
+    let tau_deact = prm[1] / (0.5 + 1.5 * actclamp);
+    let dctrl = ctrlclamp - act;
+    let tau = if prm[2] < MINVAL {
+        if dctrl > 0.0 { tau_act } else { tau_deact }
+    } else {
+        tau_deact + (tau_act - tau_deact) * sigmoid(dctrl / prm[2] + 0.5)
+    };
+    dctrl / tau.max(MINVAL)
+}
+
+/// Smooth step from 0 (x ≤ 0) to 1 (x ≥ 1) (MuJoCo's `mju_sigmoid`).
+fn sigmoid(x: f64) -> f64 {
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        x * x * x * (3.0 * x * (2.0 * x - 5.0) + 10.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{
+        ActuatorDesc, ActuatorDyn, ActuatorKind, BodyDesc, Integrator, JointKind, Model,
+        Transmission, WORLD,
+    };
+    use crate::{Data, forward, step};
+
+    /// A point-mass pendulum (1 kg, 1 m) on a hinge about y.
+    fn pendulum(integrator: Integrator) -> Model {
+        let mut m = Model::new(0.01);
+        let b = m.add_body(
+            "bob",
+            WORLD,
+            BodyDesc {
+                mass: 1.0,
+                ipos: [0.0, 0.0, -1.0],
+                ..Default::default()
+            },
+        );
+        m.add_joint(b, JointKind::Hinge, [0.0, 1.0, 0.0]);
+        m.integrator = integrator;
+        m
+    }
+
+    #[test]
+    fn rk4_keeps_energy_far_better_than_euler() {
+        let drift = |integ| {
+            let m = pendulum(integ);
+            let mut d = Data::new(&m);
+            d.qpos[0] = 1.0;
+            forward(&m, &mut d);
+            let e0 = crate::energy(&m, &d);
+            for _ in 0..1000 {
+                step(&m, &mut d);
+            }
+            forward(&m, &mut d);
+            let e = crate::energy(&m, &d);
+            ((e.0 + e.1) - (e0.0 + e0.1)).abs()
+        };
+        let (euler, rk4) = (drift(Integrator::Euler), drift(Integrator::RK4));
+        assert!(
+            rk4 < 1e-4 && rk4 < euler / 100.0,
+            "rk4 {rk4}, euler {euler}"
+        );
+    }
+
+    #[test]
+    fn velocity_servo_reaches_its_target_speed() {
+        let mut m = pendulum(Integrator::ImplicitFast);
+        m.gravity = [0.0; 3];
+        let u = m.add_velocity_actuator(0, 50.0, 100.0);
+        let mut d = Data::new(&m);
+        d.ctrl[u] = 2.0;
+        for _ in 0..200 {
+            step(&m, &mut d);
+        }
+        assert!((d.qvel[0] - 2.0).abs() < 1e-6, "{}", d.qvel[0]);
+    }
+
+    #[test]
+    fn filtered_actuator_lags_its_control() {
+        let mut m = pendulum(Integrator::Euler);
+        m.gravity = [0.0; 3];
+        let u = m.add_actuator(
+            Transmission::Joint(0),
+            ActuatorDesc {
+                kind: ActuatorKind::Cylinder,
+                dynamics: ActuatorDyn::FilterExact(0.1),
+                ..Default::default()
+            },
+        );
+        let mut d = Data::new(&m);
+        d.ctrl[u] = 1.0;
+        // After one time constant, 1 − e⁻¹ of the way (exact filter).
+        for _ in 0..10 {
+            step(&m, &mut d);
+        }
+        assert!(
+            (d.act[0] - (1.0 - (-1.0f64).exp())).abs() < 1e-12,
+            "{}",
+            d.act[0]
+        );
+    }
+
+    #[test]
+    fn muscle_pulls_and_only_pulls() {
+        use crate::model::Muscle;
+        let mut m = pendulum(Integrator::Euler);
+        m.gravity = [0.0; 3];
+        let u = m.add_actuator(
+            Transmission::Joint(0),
+            ActuatorDesc {
+                kind: ActuatorKind::Muscle,
+                dynamics: ActuatorDyn::Muscle([0.01, 0.04, 0.0]),
+                ctrlrange: Some([0.0, 1.0]),
+                muscle: Some(Muscle {
+                    lengthrange: [-1.0, 1.0],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let mut d = Data::new(&m);
+        d.ctrl[u] = 1.0;
+        for _ in 0..20 {
+            step(&m, &mut d);
+        }
+        assert!(d.act[0] > 0.5 && d.actuator_force[u] < 0.0);
+        assert!(d.qvel[0] < 0.0, "shortens: {}", d.qvel[0]);
+    }
+}

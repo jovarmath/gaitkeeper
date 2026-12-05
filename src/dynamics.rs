@@ -3,7 +3,7 @@
 use crate::data::{ContactForce, Data};
 use crate::kinematics::{fwd_position, fwd_velocity};
 use crate::math::*;
-use crate::model::{JointKind, Model, WORLD};
+use crate::model::{Integrator, JointKind, Model, WORLD};
 
 /// Composite Rigid Body Algorithm: fill the joint-space mass matrix `data.qm`.
 pub fn mass_matrix(model: &Model, data: &mut Data) {
@@ -84,7 +84,27 @@ fn point_jacobian(cdof: &Spatial, c: Vec3) -> Vec3 {
     )
 }
 
-/// Fill `data.qld` with `M + dt·C`, where `C` holds every damper (joints and contacts).
+/// `h[i][j] += s · J[i] · J[j]` for DOF pairs on one path to the root.
+fn add_jtbj(model: &Model, h: &mut [f64], jac: &[f64], s: f64) {
+    let nv = model.nv();
+    for i in 0..nv {
+        if jac[i] == 0.0 {
+            continue;
+        }
+        let mut j = Some(i);
+        while let Some(jj) = j {
+            let v = s * jac[i] * jac[jj];
+            h[i * nv + jj] += v;
+            if jj != i {
+                h[jj * nv + i] += v;
+            }
+            j = model.dof_parent[jj];
+        }
+    }
+}
+
+/// Fill `data.qld` with `M + dt·C`, where `C` holds the dampers the integrator takes
+/// implicitly (`Integrator`), plus, with the penalty solver, joint-limit and contact damping.
 ///
 /// Why: a damper `F = -c·v` integrated explicitly blows up once `c·dt/m > 2`, and contact
 /// friction on a light foot easily gets there. Evaluating dampers at the *next* velocity
@@ -95,19 +115,38 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
     let nv = model.nv();
     let dt = model.timestep;
     data.qld.copy_from_slice(&data.qm);
-    for d in 0..nv {
-        data.qld[d * nv + d] += dt * model.dof_damping[d];
-    }
-    // Servo damping, only while the motor isn't at its force limit (then it's a constant force).
-    let a = &model.actuators;
-    for i in 0..model.nu() {
-        // (Tendon servos' damping stays explicit: it couples the joints along the tendon.)
-        if a.tendon[i].is_none() && data.actuator_force[i].abs() < a.force_limit[i] {
-            let d = model.joints.dof_adr[a.joint[i]];
-            data.qld[d * nv + d] += dt * a.kd[i];
+    match model.integrator {
+        Integrator::RK4 => return, // fully explicit
+        Integrator::Euler => {
+            for d in 0..nv {
+                data.qld[d * nv + d] += dt * model.dof_damping[d];
+            }
+        }
+        Integrator::ImplicitFast => {
+            // M − dt·∂f/∂q̇ for joint damping, tendon damping and actuators (MuJoCo's
+            // mjd_smooth_vel without the Coriolis part). Only DOF pairs on one path to the
+            // root are kept, as in MuJoCo: the factorization reads nothing else.
+            for d in 0..nv {
+                data.qld[d * nv + d] += dt * model.dof_damping[d];
+            }
+            for t in 0..model.tendons.len() {
+                let b = model.tendons.damping[t];
+                if b != 0.0 {
+                    add_jtbj(model, &mut data.qld, &data.ten_j[t], dt * b);
+                }
+            }
+            for i in 0..model.nu() {
+                let b = crate::actuator::velocity_derivative(model, data, i);
+                if b != 0.0 {
+                    let m = crate::actuator::moment(model, data, i);
+                    add_jtbj(model, &mut data.qld, &m, -dt * b);
+                }
+            }
         }
     }
-
+    if !matches!(model.solver, crate::model::Solver::Penalty) {
+        return;
+    }
     for d in 0..nv {
         data.qld[d * nv + d] += dt * data.limit_damping[d];
     }
@@ -244,32 +283,10 @@ pub fn limit_rate(model: &Model) -> f64 {
     (1.0 / model.limit_timeconst).min(0.3 / model.timestep)
 }
 
-/// Actuators: `qfrc_actuator` from `ctrl` (formula in `model::Actuators`). The `kd` part is a damper, so it also
-/// goes into the implicit matrix (see `implicit_mass_matrix`) while the motor isn't saturated.
+/// Actuators: `actuator_force`, `act_dot` and `qfrc_actuator` from `ctrl` and `act`
+/// (formula in `model::Actuators`; see `actuator`).
 pub fn actuator_forces(model: &Model, data: &mut Data) {
-    data.qfrc_actuator.fill(0.0);
-    let a = &model.actuators;
-    for i in 0..model.nu() {
-        if let Some(t) = a.tendon[i] {
-            let (q, v) = (data.ten_length[t], data.ten_velocity[t]);
-            let force = (a.gain[i] * data.ctrl[i] - a.kp[i] * q - a.kd[i] * v)
-                .clamp(-a.force_limit[i], a.force_limit[i]);
-            data.actuator_force[i] = force;
-            for (d, j) in data.ten_j[t].iter().enumerate() {
-                data.qfrc_actuator[d] += j * force;
-            }
-            continue;
-        }
-        let jnt = a.joint[i];
-        let (q, v) = (
-            data.qpos[model.joints.qpos_adr[jnt]],
-            data.qvel[model.joints.dof_adr[jnt]],
-        );
-        let torque = (a.gain[i] * data.ctrl[i] - a.kp[i] * q - a.kd[i] * v)
-            .clamp(-a.force_limit[i], a.force_limit[i]);
-        data.actuator_force[i] = torque;
-        data.qfrc_actuator[model.joints.dof_adr[jnt]] += torque;
-    }
+    crate::actuator::actuation(model, data);
 }
 
 /// Collision detection only: fill `sphere_xpos` and `contacts` (forces zero), clear
@@ -376,8 +393,15 @@ fn point_velocity(v: &Spatial, p: Vec3) -> Vec3 {
     add([v[3], v[4], v[5]], cross([v[0], v[1], v[2]], p))
 }
 
-/// Compute everything for the current state, ending with `qacc`.
+/// Compute everything for the current state, ending with `qacc` (the acceleration the
+/// integrator will apply: with implicit damping it already accounts for it).
 pub fn forward(model: &Model, data: &mut Data) {
+    forward_inner(model, data);
+    crate::sensor::compute_sensors(model, data);
+}
+
+/// `forward` without the sensors.
+fn forward_inner(model: &Model, data: &mut Data) {
     fwd_position(model, data);
     fwd_velocity(model, data);
     crate::tendon::tendon_kinematics(model, data);
@@ -399,10 +423,172 @@ pub fn forward(model: &Model, data: &mut Data) {
     }
     data.qacc.copy_from_slice(&data.qfrc_total);
     implicit_mass_matrix(model, data);
+    let free = if model.integrator == Integrator::ImplicitFast {
+        free_body_blocks(model, data)
+    } else {
+        Vec::new()
+    };
     factor_mass_matrix(model, data);
     solve_mass_matrix(model, &data.qld, &mut data.qacc);
+    // A free rigid body also takes its gyroscopic torque implicitly, in a solve of its own.
+    for (adr, a) in free {
+        let mut x: [f64; 6] = std::array::from_fn(|k| data.qfrc_total[adr + k]);
+        if solve6(a, &mut x) {
+            data.qacc[adr..adr + 6].copy_from_slice(&x);
+        }
+    }
     couple_contacts(model, data);
-    crate::sensor::compute_sensors(model, data);
+}
+
+/// For each free joint whose body carries nothing else that moves (MuJoCo's free rigid
+/// subtree), the 6×6 block `M − h·∂f/∂q̇` of its DOFs including the derivative of the
+/// gyroscopic and centrifugal bias (MuJoCo's `mjd_freeMhat`). Needs the unfactored `qld`.
+fn free_body_blocks(model: &Model, data: &Data) -> Vec<(usize, [[f64; 6]; 6])> {
+    let nv = model.nv();
+    let h = model.timestep;
+    let mut out = Vec::new();
+    for jnt in 0..model.njoints() {
+        let body = model.joints.body[jnt];
+        if model.joints.kind[jnt] != JointKind::Free || model.bodies.jnt_num[body] != 1 {
+            continue;
+        }
+        // Nothing below it may move on its own.
+        let descendant_moves = (body + 1..model.nbody()).any(|b| {
+            model.bodies.dof_num[b] > 0 && {
+                let mut p = model.bodies.parent[b];
+                loop {
+                    match p {
+                        Some(x) if x == body => break true,
+                        Some(x) => p = model.bodies.parent[x],
+                        None => break false,
+                    }
+                }
+            }
+        });
+        if descendant_moves {
+            continue;
+        }
+        let adr = model.joints.dof_adr[jnt];
+        let mut a = [[0.0; 6]; 6];
+        for (r, row) in a.iter_mut().enumerate() {
+            for (c, x) in row.iter_mut().enumerate() {
+                let (i, j) = (adr + r.max(c), adr + r.min(c));
+                *x = data.qld[i * nv + j];
+            }
+        }
+        // Composite inertia of the subtree about the origin → mass, centre, inertia about it.
+        let crb = &data.crb[body];
+        let mass = crb[3][3];
+        if mass <= 0.0 {
+            continue;
+        }
+        let com = [crb[2][4] / mass, crb[0][5] / mass, crb[1][3] / mass];
+        let mut iw = [0.0; 9];
+        for r in 0..3 {
+            for c in 0..3 {
+                // I_O = I_c + m ([c]x [c]x^T) = I_c + m (|c|² 1 − c cᵀ)
+                let cc = if r == c { dot(com, com) } else { 0.0 } - com[r] * com[c];
+                iw[3 * r + c] = crb[r][c] - mass * cc;
+            }
+        }
+        let rm = crate::narrowphase::quat_to_mat(data.xquat[body]);
+        let s = sub(com, data.xpos[body]);
+        let w = [data.qvel[adr + 3], data.qvel[adr + 4], data.qvel[adr + 5]];
+        let (lin, rot) = free_bias_vel_blocks(mass, &rm, &iw, s, w);
+        for r in 0..3 {
+            for c in 0..3 {
+                a[r][3 + c] += h * (-mass * lin[3 * r + c]);
+                a[3 + r][3 + c] += h * rot[3 * r + c];
+            }
+        }
+        out.push((adr, a));
+    }
+    out
+}
+
+/// MuJoCo's `freeBias_vel_blocks`: the rotational columns of `∂ bias / ∂ q̇` of a free
+/// rigid subtree, `[−mass·lin; rot]` (`r`: orientation, `iw`: world inertia about the
+/// centre of mass, `s`: centre of mass from the body origin, `qvel_rot`: local angular
+/// velocity).
+fn free_bias_vel_blocks(
+    mass: f64,
+    r: &[f64; 9],
+    iw: &[f64; 9],
+    s: Vec3,
+    qvel_rot: Vec3,
+) -> ([f64; 9], [f64; 9]) {
+    let mv = |m: &[f64; 9], v: Vec3| {
+        [
+            m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+            m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+            m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+        ]
+    };
+    let mm = |a: &[f64; 9], b: &[f64; 9]| {
+        let mut o = [0.0; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                o[3 * i + j] = (0..3).map(|k| a[3 * i + k] * b[3 * k + j]).sum();
+            }
+        }
+        o
+    };
+    let w = mv(r, qvel_rot);
+    let ws = cross(w, s);
+    let iww = mv(iw, w);
+    let wds = w[0] * s[0] + w[1] * s[1] + w[2] * s[2];
+    let k = [
+        s[0] * w[0] - wds,
+        s[0] * w[1] - ws[2],
+        s[0] * w[2] + ws[1],
+        s[1] * w[0] + ws[2],
+        s[1] * w[1] - wds,
+        s[1] * w[2] - ws[0],
+        s[2] * w[0] - ws[1],
+        s[2] * w[1] + ws[0],
+        s[2] * w[2] - wds,
+    ];
+    let lin = mm(&k, r);
+    let mut c = [0.0; 9];
+    for col in 0..3 {
+        let sk0 = s[1] * k[6 + col] - s[2] * k[3 + col];
+        let sk1 = s[2] * k[col] - s[0] * k[6 + col];
+        let sk2 = s[0] * k[3 + col] - s[1] * k[col];
+        let wi0 = w[1] * iw[6 + col] - w[2] * iw[3 + col];
+        let wi1 = w[2] * iw[col] - w[0] * iw[6 + col];
+        let wi2 = w[0] * iw[3 + col] - w[1] * iw[col];
+        c[col] = -mass * sk0 + wi0 + [0.0, iww[2], -iww[1]][col];
+        c[3 + col] = -mass * sk1 + wi1 + [-iww[2], 0.0, iww[0]][col];
+        c[6 + col] = -mass * sk2 + wi2 + [iww[1], -iww[0], 0.0][col];
+    }
+    let rt = [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]];
+    (lin, mm(&mm(&rt, &c), r))
+}
+
+/// Solve `a x = b` (6×6, Gaussian elimination with partial pivoting); false if singular.
+fn solve6(mut a: [[f64; 6]; 6], x: &mut [f64; 6]) -> bool {
+    for col in 0..6 {
+        let p = (col..6)
+            .max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))
+            .unwrap();
+        if a[p][col].abs() < 1e-15 {
+            return false;
+        }
+        a.swap(col, p);
+        x.swap(col, p);
+        for r in col + 1..6 {
+            let f = a[r][col] / a[col][col];
+            for c in col..6 {
+                a[r][c] -= f * a[col][c];
+            }
+            x[r] -= f * x[col];
+        }
+    }
+    for r in (0..6).rev() {
+        let s: f64 = (r + 1..6).map(|c| a[r][c] * x[c]).sum();
+        x[r] = (x[r] - s) / a[r][r];
+    }
+    true
 }
 
 /// Contacts and joint limits as MuJoCo-style constraints (see `constraint`): fills
@@ -511,21 +697,40 @@ pub fn couple_contacts(model: &Model, data: &mut Data) {
     }
 }
 
-/// Advance the simulation by one `model.timestep` (semi-implicit Euler).
+/// Advance the simulation by one `model.timestep`, with `model.integrator`.
 pub fn step(model: &Model, data: &mut Data) {
     forward(model, data);
-    let dt = model.timestep;
-
-    // Velocity first...
-    for d in 0..model.nv() {
-        data.qvel[d] += dt * data.qacc[d];
+    match model.integrator {
+        Integrator::Euler | Integrator::ImplicitFast => {
+            let (act_dot, qacc) = (data.act_dot.clone(), data.qacc.clone());
+            advance(model, data, &act_dot, &qacc, None);
+        }
+        Integrator::RK4 => rk4(model, data),
     }
+}
 
-    // ...then position, using the *new* velocity. This ordering keeps energy bounded.
+/// Move the state one step on: activations, then velocity, then position with `qvel` (the
+/// new velocity if `None`: semi-implicit, which keeps energy bounded). MuJoCo's `mj_advance`.
+fn advance(model: &Model, data: &mut Data, act_dot: &[f64], qacc: &[f64], qvel: Option<&[f64]>) {
+    let h = model.timestep;
+    for i in 0..model.nu() {
+        if let Some(adr) = model.actuators.act_adr(i) {
+            data.act[adr] = crate::actuator::next_activation(model, data, i, act_dot[adr]);
+        }
+    }
+    for d in 0..model.nv() {
+        data.qvel[d] += h * qacc[d];
+    }
+    let v = qvel.map_or_else(|| data.qvel.clone(), <[f64]>::to_vec);
+    integrate_pos(model, &mut data.qpos, &v, h);
+    data.time += h;
+}
+
+/// `qpos ← qpos ⊕ h·qvel` (quaternions turned by their angular velocity).
+pub fn integrate_pos(model: &Model, q: &mut [f64], v: &[f64], dt: f64) {
     let j = &model.joints;
     for jnt in 0..model.njoints() {
         let (qa, da) = (j.qpos_adr[jnt], j.dof_adr[jnt]);
-        let (q, v) = (&mut data.qpos, &data.qvel);
         match j.kind[jnt] {
             JointKind::Hinge | JointKind::Slide => q[qa] += dt * v[da],
             JointKind::Ball => {
@@ -543,7 +748,112 @@ pub fn step(model: &Model, data: &mut Data) {
             }
         }
     }
-    data.time += dt;
+}
+
+/// Classic Runge-Kutta 4 (MuJoCo's `mj_RungeKutta`, with its Munthe-Kaas correction for
+/// orientations). `forward` has been called for the current state.
+fn rk4(model: &Model, data: &mut Data) {
+    const A: [[f64; 3]; 3] = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]];
+    const B: [f64; 4] = [1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0];
+    let (nv, na, h, time) = (model.nv(), data.act.len(), model.timestep, data.time);
+    let (q0, v0, a0) = (data.qpos.clone(), data.qvel.clone(), data.act.clone());
+    let mut xv = vec![v0.clone()];
+    let mut fv = vec![data.qacc.clone()];
+    let mut fa = vec![data.act_dot.clone()];
+    let combine = |w: &[f64], xs: &[Vec<f64>], n: usize| -> Vec<f64> {
+        let mut out = vec![0.0; n];
+        for (wj, x) in w.iter().zip(xs) {
+            for (o, xi) in out.iter_mut().zip(x) {
+                *o += wj * xi;
+            }
+        }
+        out
+    };
+    for i in 1..4 {
+        let w = &A[i - 1][..i];
+        let (dv, dacc, dact) = (
+            combine(w, &xv, nv),
+            combine(w, &fv, nv),
+            combine(w, &fa, na),
+        );
+        let mut q = q0.clone();
+        integrate_pos(model, &mut q, &dv, h);
+        data.qpos = q;
+        data.qvel = (0..nv).map(|d| v0[d] + h * dacc[d]).collect();
+        data.act = (0..na).map(|k| a0[k] + h * dact[k]).collect();
+        data.time = time + A[i - 1].iter().sum::<f64>() * h;
+        let mut v = data.qvel.clone();
+        rk_correct_vel(model, &mut v, &dv, h);
+        xv.push(v);
+        forward_inner(model, data);
+        fv.push(data.qacc.clone());
+        fa.push(data.act_dot.clone());
+    }
+    let (dv, dacc, dact) = (
+        combine(&B, &xv, nv),
+        combine(&B, &fv, nv),
+        combine(&B, &fa, na),
+    );
+    data.qpos = q0;
+    data.qvel = v0;
+    data.act = a0;
+    data.time = time;
+    advance(model, data, &dact, &dacc, Some(&dv));
+    data.qacc = dacc;
+}
+
+/// RKMK: the rate of a stage's rotation vector `h·dv` is `dexp⁻¹` of its angular velocity
+/// (MuJoCo's `rkCorrectVel`, `mju_derivExpmap`).
+fn rk_correct_vel(model: &Model, vel: &mut [f64], dv: &[f64], h: f64) {
+    use std::f64::consts::PI;
+    let j = &model.joints;
+    for jnt in 0..model.njoints() {
+        let adr = match j.kind[jnt] {
+            JointKind::Free => j.dof_adr[jnt] + 3,
+            JointKind::Ball => j.dof_adr[jnt],
+            _ => continue,
+        };
+        let mut r = [h * dv[adr], h * dv[adr + 1], h * dv[adr + 2]];
+        let mut xx = dot(r, r);
+        if xx > PI * PI {
+            let x = xx.sqrt();
+            let s = (x - 2.0 * PI * (x / (2.0 * PI) + 0.5).floor()) / x;
+            r = scale(r, s);
+            xx = dot(r, r);
+        }
+        let c = bortz_coef(xx);
+        let v = [vel[adr], vel[adr + 1], vel[adr + 2]];
+        let rxv = cross(r, v);
+        let rxrxv = cross(r, rxv);
+        for k in 0..3 {
+            vel[adr + k] = v[k] + 0.5 * rxv[k] + c * rxrxv[k];
+        }
+    }
+}
+
+/// `(1 − (x/2) cot(x/2)) / x²` for `xx = x²` (MuJoCo's `bortzCoef`).
+#[allow(clippy::excessive_precision)] // MuJoCo's constants, digit for digit
+fn bortz_coef(xx: f64) -> f64 {
+    const K: [f64; 9] = [
+        0.083333333333333384,
+        0.0013888888888859755,
+        3.3068783094433201e-05,
+        8.2671949071520734e-07,
+        2.0876900642039142e-08,
+        5.2828494303844588e-10,
+        1.3455485951057888e-11,
+        3.1615515500778219e-13,
+        1.230313397310169e-14,
+    ];
+    if xx < 1.75 * 1.75 {
+        let mut res = K[8];
+        for i in (0..8).rev() {
+            res = K[i] + xx * res;
+        }
+        return res;
+    }
+    let x = xx.sqrt();
+    (1.0 - 0.5 * x / (0.5 * x).tan()) / xx
 }
 
 /// Rotate quaternion `q` by local angular velocity `w` for `dt` seconds.

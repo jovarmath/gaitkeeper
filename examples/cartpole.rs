@@ -41,7 +41,7 @@ fn cartpole() -> Result<Model, Box<dyn std::error::Error>> {
     // Give it no strength rather than removing it (keeps ctrl indices simple).
     let hinge = model.joint_id("hinge").expect("joint 'hinge'");
     let a = model.joint_actuator(hinge).unwrap();
-    model.actuators.gain[a] = 0.0;
+    model.actuators.gain[a] = [0.0; 3];
     Ok(model)
 }
 

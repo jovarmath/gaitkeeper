@@ -270,12 +270,12 @@ fn simulate(
         for k in 0..act.joint.len() {
             let target = stand[k] + offsets[k];
             sb.data.ctrl[k] = match act.kind[k] {
-                ActuatorKind::Position => target,
                 // A torque motor: PD control towards the target, in torque units / gear.
                 ActuatorKind::Motor => {
                     let (q, v) = (sb.data.qpos[qpos_of(k)], sb.data.qvel[dof_of(k)]);
-                    (60.0 * (target - q) - 2.0 * v) / act.gain[k]
+                    (60.0 * (target - q) - 2.0 * v) / (act.gear[k] * act.gain[k][0])
                 }
+                _ => target,
             };
         }
 

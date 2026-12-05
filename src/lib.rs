@@ -1,3 +1,4 @@
+pub mod actuator;
 pub mod batch;
 pub mod ccd;
 pub mod collision;
@@ -31,6 +32,6 @@ pub use batch::{BatchSim, CpuBatch};
 pub use data::Data;
 pub use dynamics::{energy, forward, step};
 pub use model::{
-    ActuatorKind, BodyDesc, GeomShape, GroundContact, JointKind, Model, Solver, Surface,
-    VisualShape, WORLD,
+    ActuatorDesc, ActuatorDyn, ActuatorKind, BodyDesc, GeomShape, GroundContact, Integrator,
+    JointKind, Model, Solver, Surface, Transmission, VisualShape, WORLD,
 };

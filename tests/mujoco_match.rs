@@ -55,6 +55,9 @@ fn set_state(data: &mut Data, s: &Value) {
     data.qpos.copy_from_slice(&vec(&s["qpos"]));
     data.qvel.copy_from_slice(&vec(&s["qvel"]));
     data.ctrl.copy_from_slice(&vec(&s["ctrl"]));
+    if let Some(a) = s.get("act") {
+        data.act.copy_from_slice(&vec(a));
+    }
 }
 
 fn check(name: &str) {
@@ -174,6 +177,27 @@ fn tendons_match_mujoco() {
     check_contact("tendon", 1e-8);
 }
 
+/// Every actuator type (motor, position with a filter, velocity, intvelocity, damper,
+/// cylinder, muscle, general with affine gain and an integrator, a damping ratio), with
+/// MuJoCo's default Euler integrator.
+#[test]
+fn actuators_match_mujoco_euler() {
+    check_contact("actuators_euler", 1e-8);
+}
+
+/// The same with the implicitfast integrator (actuator, tendon and gyroscopic damping taken
+/// implicitly).
+#[test]
+fn actuators_match_mujoco_implicitfast() {
+    check_contact("actuators_implicitfast", 1e-8);
+}
+
+/// The same with RK4.
+#[test]
+fn actuators_match_mujoco_rk4() {
+    check_contact("actuators_rk4", 1e-8);
+}
+
 /// The Menagerie Go2 dropped on the floor with random motor torques: elliptic cones
 /// (impratio 100), condim 6 feet with priority and their own solimp, joint friction, box
 /// and cylinder links.
@@ -249,7 +273,11 @@ fn check_contact_until(name: &str, traj_tol: f64, until: usize) {
             step(&model, &mut data);
             done += 1;
         }
-        let e = rel_err(&data.qpos, &vec(&cp["qpos"])).max(rel_err(&data.qvel, &vec(&cp["qvel"])));
+        let mut e =
+            rel_err(&data.qpos, &vec(&cp["qpos"])).max(rel_err(&data.qvel, &vec(&cp["qvel"])));
+        if let Some(a) = cp.get("act") {
+            e = e.max(rel_err(&data.act, &vec(a)));
+        }
         eprintln!("{name} step {target}: state error {e:.1e}");
         worst_t = worst_t.max(e);
     }

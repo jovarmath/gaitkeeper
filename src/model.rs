@@ -154,32 +154,187 @@ pub enum Solver {
     Constraint(crate::constraint::ConstraintOptions),
 }
 
-/// What an actuator's `ctrl` value means.
+/// What kind of actuator it is (as MJCF names them). The behaviour is entirely in its
+/// parameters (see `Actuators`); the kind is for reading and for the starting `ctrl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActuatorKind {
-    /// A servo: `ctrl` is the target joint position.
-    Position,
-    /// A plain motor: `ctrl` is a force/torque command (scaled by `gain`).
+    /// A plain force: `ctrl` is the force (times `gain[0]`).
     Motor,
+    /// A servo: `ctrl` is the target position (servos start holding the initial pose).
+    Position,
+    /// A velocity servo: `ctrl` is the target velocity.
+    Velocity,
+    /// A servo whose target position integrates `ctrl` (a target velocity).
+    IntVelocity,
+    /// A controllable damper: force `−kv · ctrl · velocity`.
+    Damper,
+    /// A pneumatic or hydraulic cylinder: pressure lags `ctrl` by a time constant.
+    Cylinder,
+    /// A muscle (MuJoCo's force-length-velocity model with activation dynamics).
+    Muscle,
+    /// Anything else in MuJoCo's general form.
+    General,
 }
 
-/// Actuators on hinge or slide joints. Every kind uses one formula, applied every substep:
-/// `force = clamp(gain · ctrl − kp · q − kd · q̇, ±force_limit)`.
-/// A position servo has `gain = kp` (so `kp · (ctrl − q) − kd · q̇`); a motor has `kp = kd = 0`.
+/// What an actuator drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transmission {
+    /// A hinge or slide joint.
+    Joint(usize),
+    /// A tendon (`tendon`).
+    Tendon(usize),
+}
+
+/// How an actuator's internal state, its activation `act`, evolves (MuJoCo's `dyntype`).
+/// Actuators with state use `act` instead of `ctrl` as their input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ActuatorDyn {
+    /// No state: the force follows `ctrl` at once.
+    None,
+    /// `act' = ctrl`: the actuator integrates its input.
+    Integrator,
+    /// `act' = (ctrl − act) / tau`: a first-order lag (integrated like the rest).
+    Filter(f64),
+    /// The same lag, integrated exactly.
+    FilterExact(f64),
+    /// Muscle activation: time constants `[activation, deactivation, smoothing width]`.
+    Muscle([f64; 3]),
+}
+
+/// A muscle's force-length-velocity curves (MuJoCo's muscle model): peak force `force`
+/// (negative: `scale / acc0`, from how easily the muscle moves the model), operating length
+/// `range` of the normalized length, curve shape `lmin`, `lmax`, `vmax`, `fpmax`, `fvmax`,
+/// and the actuator lengths it spans, `lengthrange`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Muscle {
+    pub range: [f64; 2],
+    pub force: f64,
+    pub scale: f64,
+    pub lmin: f64,
+    pub lmax: f64,
+    pub vmax: f64,
+    pub fpmax: f64,
+    pub fvmax: f64,
+    pub lengthrange: [f64; 2],
+}
+
+impl Default for Muscle {
+    fn default() -> Self {
+        Self {
+            range: [0.75, 1.05],
+            force: -1.0,
+            scale: 200.0,
+            lmin: 0.5,
+            lmax: 1.6,
+            vmax: 1.5,
+            fpmax: 1.3,
+            fvmax: 1.2,
+            lengthrange: [0.0, 0.0],
+        }
+    }
+}
+
+/// One actuator, for `Model::add_actuator` (fields as in `Actuators`). The default is a
+/// motor with gain 1 and no limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActuatorDesc {
+    pub kind: ActuatorKind,
+    pub gear: f64,
+    pub gain: [f64; 3],
+    pub bias: [f64; 3],
+    pub muscle: Option<Muscle>,
+    pub dynamics: ActuatorDyn,
+    pub ctrlrange: Option<[f64; 2]>,
+    pub forcerange: Option<[f64; 2]>,
+    pub actrange: Option<[f64; 2]>,
+    pub actearly: bool,
+}
+
+impl Default for ActuatorDesc {
+    fn default() -> Self {
+        Self {
+            kind: ActuatorKind::Motor,
+            gear: 1.0,
+            gain: [1.0, 0.0, 0.0],
+            bias: [0.0; 3],
+            muscle: None,
+            dynamics: ActuatorDyn::None,
+            ctrlrange: None,
+            forcerange: None,
+            actrange: None,
+            actearly: false,
+        }
+    }
+}
+
+/// Actuators, in MuJoCo's general form. With the actuator's length `l = gear · q` and
+/// velocity `v = gear · q̇` (`q`: the joint position, or the tendon length) and its input `u`
+/// (`ctrl` clamped to `ctrlrange`, or the activation `act` if it has `dynamics`):
+///
+/// `force = (gain[0] + gain[1]·l + gain[2]·v) · u + bias[0] + bias[1]·l + bias[2]·v`,
+///
+/// clamped to `forcerange`, and the joint (or tendon) feels `gear · force`. A motor has
+/// `gain = [k, 0, 0]`; a position servo `gain = [kp, 0, 0]`, `bias = [0, −kp, −kv]`. A
+/// `muscle` replaces gain and bias with its curves.
 #[derive(Debug, PartialEq, Clone, Default)]
 pub struct Actuators {
     pub kind: Vec<ActuatorKind>,
+    /// The joint driven, or `usize::MAX` for a tendon actuator.
     pub joint: Vec<usize>,
-    pub gain: Vec<f64>,
-    pub kp: Vec<f64>,
-    pub kd: Vec<f64>,
-    pub force_limit: Vec<f64>,
-    /// Transmission ratio, for reporting the force in the actuator's own units (MuJoCo's
-    /// `gear`; `gain` already includes it). 1 unless set.
-    pub gear: Vec<f64>,
-    /// `Some(t)`: the actuator pulls on tendon `t` instead (`q`, `q̇` are its length and
-    /// rate of change, and the force acts along it), and `joint` is `usize::MAX`.
+    /// `Some(t)`: the actuator pulls on tendon `t` instead.
     pub tendon: Vec<Option<usize>>,
+    pub gear: Vec<f64>,
+    pub gain: Vec<[f64; 3]>,
+    pub bias: Vec<[f64; 3]>,
+    pub muscle: Vec<Option<Muscle>>,
+    pub dynamics: Vec<ActuatorDyn>,
+    pub ctrlrange: Vec<Option<[f64; 2]>>,
+    pub forcerange: Vec<Option<[f64; 2]>>,
+    /// Limits on the activation.
+    pub actrange: Vec<Option<[f64; 2]>>,
+    /// Use the activation after this step's update (no one-step delay).
+    pub actearly: Vec<bool>,
+}
+
+impl Actuators {
+    /// Number of activation states (length of `Data::act`).
+    pub fn na(&self) -> usize {
+        self.dynamics
+            .iter()
+            .filter(|d| **d != ActuatorDyn::None)
+            .count()
+    }
+
+    /// Index of actuator `i`'s activation in `Data::act`, if it has one.
+    pub fn act_adr(&self, i: usize) -> Option<usize> {
+        (self.dynamics[i] != ActuatorDyn::None).then(|| {
+            self.dynamics[..i]
+                .iter()
+                .filter(|d| **d != ActuatorDyn::None)
+                .count()
+        })
+    }
+
+    /// What actuator `i` drives.
+    pub fn transmission(&self, i: usize) -> Transmission {
+        match self.tendon[i] {
+            Some(t) => Transmission::Tendon(t),
+            None => Transmission::Joint(self.joint[i]),
+        }
+    }
+}
+
+/// How `step` moves time forward (MuJoCo's integrators).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Integrator {
+    /// Semi-implicit Euler, with joint damping taken implicitly (MuJoCo's default).
+    Euler,
+    /// Also every velocity-dependent force: actuator damping (servo `kv`), tendon damping,
+    /// and the gyroscopic torque of free bodies. Stable with stiff servos at large time
+    /// steps; this library's default for models built in code.
+    ImplicitFast,
+    /// Classic 4th-order Runge-Kutta: accurate for smooth motion, fully explicit.
+    RK4,
 }
 
 /// A flat ground at `z = height`, with soft "penalty" contact.
@@ -372,6 +527,8 @@ pub struct Model {
     pub tendons: crate::tendon::Tendons,
     /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
     pub limit_timeconst: f64,
+    /// How `step` moves time forward (see `Integrator`).
+    pub integrator: Integrator,
     /// How contacts and joint limits are resolved (see `Solver`).
     pub solver: Solver,
     /// Let one robot's collision spheres touch each other (never a parent and its child).
@@ -414,6 +571,7 @@ impl Model {
             equalities: Equalities::default(),
             tendons: Default::default(),
             limit_timeconst: 0.02,
+            integrator: Integrator::ImplicitFast,
             self_collision: false,
             solver: Solver::Penalty,
             qpos0: Vec::new(),
@@ -650,7 +808,49 @@ impl Model {
         self.actuators.joint.len()
     }
 
-    /// Add a position servo on hinge/slide joint `jnt`: `ctrl` is the target position.
+    /// Add an actuator on a hinge/slide joint or a tendon. Returns its index in
+    /// `Data::ctrl`.
+    pub fn add_actuator(&mut self, target: Transmission, desc: ActuatorDesc) -> usize {
+        let joint = match target {
+            Transmission::Joint(jnt) => {
+                assert!(
+                    matches!(self.joints.kind[jnt], JointKind::Hinge | JointKind::Slide),
+                    "actuators only drive hinge or slide joints"
+                );
+                jnt
+            }
+            Transmission::Tendon(t) => {
+                assert!(t < self.tendons.len(), "no tendon {t}");
+                usize::MAX
+            }
+        };
+        for r in [desc.ctrlrange, desc.forcerange, desc.actrange]
+            .into_iter()
+            .flatten()
+        {
+            assert!(r[0] <= r[1], "a range must have lo <= hi");
+        }
+        let a = &mut self.actuators;
+        a.kind.push(desc.kind);
+        a.joint.push(joint);
+        a.tendon.push(match target {
+            Transmission::Tendon(t) => Some(t),
+            Transmission::Joint(_) => None,
+        });
+        a.gear.push(desc.gear);
+        a.gain.push(desc.gain);
+        a.bias.push(desc.bias);
+        a.muscle.push(desc.muscle);
+        a.dynamics.push(desc.dynamics);
+        a.ctrlrange.push(desc.ctrlrange);
+        a.forcerange.push(desc.forcerange);
+        a.actrange.push(desc.actrange);
+        a.actearly.push(desc.actearly);
+        a.kind.len() - 1
+    }
+
+    /// Add a position servo on hinge/slide joint `jnt`: `ctrl` is the target position,
+    /// force `kp · (ctrl − q) − kd · q̇`, clamped to ±`force_limit`.
     /// Returns its index in `Data::ctrl`.
     pub fn add_position_actuator(
         &mut self,
@@ -659,67 +859,48 @@ impl Model {
         kd: f64,
         force_limit: f64,
     ) -> usize {
+        self.check_new_joint_actuator(jnt, force_limit);
         assert!(kp > 0.0 && kd >= 0.0, "a servo needs kp > 0 and kd >= 0");
-        self.push_actuator(ActuatorKind::Position, jnt, kp, kp, kd, force_limit)
+        self.add_actuator(Transmission::Joint(jnt), servo(kp, kd, force_limit))
+    }
+
+    /// Add a velocity servo on hinge/slide joint `jnt`: `ctrl` is the target velocity,
+    /// force `kv · (ctrl − q̇)`, clamped to ±`force_limit`.
+    pub fn add_velocity_actuator(&mut self, jnt: usize, kv: f64, force_limit: f64) -> usize {
+        self.check_new_joint_actuator(jnt, force_limit);
+        let desc = ActuatorDesc {
+            kind: ActuatorKind::Velocity,
+            gain: [kv, 0.0, 0.0],
+            bias: [0.0, 0.0, -kv],
+            forcerange: Some([-force_limit, force_limit]),
+            ..Default::default()
+        };
+        self.add_actuator(Transmission::Joint(jnt), desc)
     }
 
     /// Add a plain motor on hinge/slide joint `jnt`: force = `gain · ctrl` (clamped).
     /// Returns its index in `Data::ctrl`.
     pub fn add_motor(&mut self, jnt: usize, gain: f64, force_limit: f64) -> usize {
-        self.push_actuator(ActuatorKind::Motor, jnt, gain, 0.0, 0.0, force_limit)
+        self.check_new_joint_actuator(jnt, force_limit);
+        let desc = ActuatorDesc {
+            gain: [gain, 0.0, 0.0],
+            forcerange: Some([-force_limit, force_limit]),
+            ..Default::default()
+        };
+        self.add_actuator(Transmission::Joint(jnt), desc)
     }
 
-    fn push_actuator(
-        &mut self,
-        kind: ActuatorKind,
-        jnt: usize,
-        gain: f64,
-        kp: f64,
-        kd: f64,
-        limit: f64,
-    ) -> usize {
-        assert!(
-            matches!(self.joints.kind[jnt], JointKind::Hinge | JointKind::Slide),
-            "actuators only drive hinge or slide joints"
-        );
+    fn check_new_joint_actuator(&self, jnt: usize, limit: f64) {
         assert!(limit > 0.0, "force limit must be positive");
         assert!(
             self.joint_actuator(jnt).is_none(),
             "joint {jnt} already has an actuator"
         );
-        let a = &mut self.actuators;
-        a.kind.push(kind);
-        a.joint.push(jnt);
-        a.gain.push(gain);
-        a.kp.push(kp);
-        a.kd.push(kd);
-        a.force_limit.push(limit);
-        a.gear.push(1.0);
-        a.tendon.push(None);
-        a.joint.len() - 1
     }
 
-    pub(crate) fn push_tendon_actuator(
-        &mut self,
-        kind: ActuatorKind,
-        t: usize,
-        gain: f64,
-        kp: f64,
-        kd: f64,
-        limit: f64,
-    ) -> usize {
-        assert!(t < self.tendons.len(), "no tendon {t}");
-        assert!(limit > 0.0, "force limit must be positive");
-        let a = &mut self.actuators;
-        a.kind.push(kind);
-        a.joint.push(usize::MAX);
-        a.gain.push(gain);
-        a.kp.push(kp);
-        a.kd.push(kd);
-        a.force_limit.push(limit);
-        a.gear.push(1.0);
-        a.tendon.push(Some(t));
-        a.joint.len() - 1
+    /// How `step` integrates (see `Integrator`).
+    pub fn set_integrator(&mut self, integrator: Integrator) {
+        self.integrator = integrator;
     }
 
     /// Set the damping of all DOFs of joint `jnt` (N·m·s/rad for hinges).
@@ -1012,6 +1193,17 @@ fn normalize<const N: usize>(v: [f64; N]) -> [f64; N] {
     let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
     assert!(norm > 1e-12, "cannot normalize a zero length vector");
     v.map(|x| x / norm)
+}
+
+/// A position servo `kp · (ctrl − l) − kd · v`, limited to ±`limit`.
+pub(crate) fn servo(kp: f64, kd: f64, limit: f64) -> ActuatorDesc {
+    ActuatorDesc {
+        kind: ActuatorKind::Position,
+        gain: [kp, 0.0, 0.0],
+        bias: [0.0, -kp, -kd],
+        forcerange: Some([-limit, limit]),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

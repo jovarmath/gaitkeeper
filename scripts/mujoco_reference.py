@@ -68,7 +68,9 @@ def contact_reference(m, rng, args):
     if m.nu:
         lo, hi = m.actuator_ctrlrange.T
         d.ctrl = rng.uniform(lo, hi) * args.ctrl_scale
-    start = dict(qpos=d.qpos.tolist(), qvel=d.qvel.tolist(), ctrl=d.ctrl.tolist())
+    start = dict(
+        qpos=d.qpos.tolist(), qvel=d.qvel.tolist(), ctrl=d.ctrl.tolist(), act=d.act.tolist()
+    )
     samples, checkpoints = [], []
     sample_at = {0, 20, 60, 120, 200, 300, 400}
     check_at = {1, 10, 50, 100, 200, 300, 400}
@@ -81,6 +83,7 @@ def contact_reference(m, rng, args):
                     qpos=d.qpos.tolist(),
                     qvel=d.qvel.tolist(),
                     ctrl=d.ctrl.tolist(),
+                    act=d.act.tolist(),
                     ncon=int(d.ncon),
                     nefc=int(d.nefc),
                     efc_type=d.efc_type.tolist(),
@@ -97,7 +100,9 @@ def contact_reference(m, rng, args):
                 )
             )
         if k in check_at:
-            checkpoints.append(dict(step=k, qpos=d.qpos.tolist(), qvel=d.qvel.tolist()))
+            checkpoints.append(
+                dict(step=k, qpos=d.qpos.tolist(), qvel=d.qvel.tolist(), act=d.act.tolist())
+            )
         mujoco.mj_step(m, d)
     out = dict(
         mujoco_version=mujoco.__version__,
@@ -123,6 +128,7 @@ def main():
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--contact", action="store_true", help="keep contacts and joint limits")
     p.add_argument("--ctrl-scale", type=float, default=1.0, help="--contact: scale the controls")
+    p.add_argument("--keep-integrator", action="store_true", help="use the model's integrator")
     args = p.parse_args()
 
     if args.strip_meshes:
@@ -132,7 +138,8 @@ def main():
         m = mujoco.MjModel.from_xml_string(xml)
     else:
         m = mujoco.MjModel.from_xml_path(args.model)
-    m.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER  # with implicit joint damping
+    if not args.keep_integrator:
+        m.opt.integrator = mujoco.mjtIntegrator.mjINT_EULER  # with implicit joint damping
     rng = np.random.default_rng(args.seed)
     if args.contact:
         contact_reference(m, rng, args)

@@ -73,8 +73,17 @@ pub struct Data {
     pub limit_damping: Vec<f64>,
     /// Actuator torques mapped onto the joints, length `nv`.
     pub qfrc_actuator: Vec<f64>,
-    /// Torque of each actuator after the force limit, length `nu`.
+    /// Force of each actuator in its own units (before `gear`), after `forcerange`.
     pub actuator_force: Vec<f64>,
+    /// Each actuator's length `gear · q` and its rate of change.
+    pub actuator_length: Vec<f64>,
+    pub actuator_velocity: Vec<f64>,
+    /// Activations of the actuators with dynamics (length `model.actuators.na()`), and
+    /// their rates of change.
+    pub act: Vec<f64>,
+    pub act_dot: Vec<f64>,
+    /// Cached `actuator::actuator_acc0` (computed on first use, for muscles).
+    pub actuator_acc0: Vec<f64>,
     /// Ground contact forces mapped onto the joints, length `nv`.
     pub qfrc_contact: Vec<f64>,
     /// World position of each sphere's centre.
@@ -120,15 +129,7 @@ impl Data {
             qpos: model.qpos0.clone(),
             qvel: vec![0.0; nv],
             qfrc_applied: vec![0.0; nv],
-            // Servos start holding the initial pose (tendon servos: set below).
-            ctrl: (0..model.nu())
-                .map(|i| match model.actuators.kind[i] {
-                    ActuatorKind::Position if model.actuators.tendon[i].is_none() => {
-                        model.qpos0[model.joints.qpos_adr[model.actuators.joint[i]]]
-                    }
-                    _ => 0.0,
-                })
-                .collect(),
+            ctrl: vec![0.0; model.nu()],
             qacc: vec![0.0; nv],
             qfrc_total: vec![0.0; nv],
             qfrc_coupling: vec![0.0; nv],
@@ -148,6 +149,11 @@ impl Data {
             qfrc_passive: vec![0.0; nv],
             qfrc_actuator: vec![0.0; nv],
             actuator_force: vec![0.0; model.nu()],
+            actuator_length: vec![0.0; model.nu()],
+            actuator_velocity: vec![0.0; model.nu()],
+            act: vec![0.0; model.actuators.na()],
+            act_dot: vec![0.0; model.actuators.na()],
+            actuator_acc0: Vec::new(),
             qfrc_contact: vec![0.0; nv],
             sphere_xpos: vec![[0.0; 3]; ns],
             sphere_force: vec![[0.0; 3]; ns],
@@ -166,21 +172,38 @@ impl Data {
             ten_length0: Vec::new(),
             ten_invweight0: Vec::new(),
         }
-        .with_tendon_servos(model)
+        .with_servos_holding(model)
     }
 
-    /// Tendon servos start holding the tendon's starting length.
-    fn with_tendon_servos(mut self, model: &Model) -> Self {
+    /// Position servos start with their target at the starting pose (and integrating
+    /// servos with their activation there), so a robot holds still instead of jumping.
+    fn with_servos_holding(mut self, model: &Model) -> Self {
         let a = &model.actuators;
-        let servos: Vec<(usize, usize)> = (0..model.nu())
-            .filter(|&i| a.kind[i] == ActuatorKind::Position)
-            .filter_map(|i| a.tendon[i].map(|t| (i, t)))
+        let servos: Vec<usize> = (0..model.nu())
+            .filter(|&i| {
+                matches!(
+                    a.kind[i],
+                    ActuatorKind::Position | ActuatorKind::IntVelocity
+                )
+            })
             .collect();
-        if !servos.is_empty() {
+        if servos.is_empty() {
+            return self;
+        }
+        if !model.tendons.is_empty() {
             crate::kinematics::fwd_position(model, &mut self);
             crate::tendon::lengths(model, &mut self);
-            for (i, t) in servos {
-                self.ctrl[i] = self.ten_length[t];
+        }
+        for i in servos {
+            let q = match a.transmission(i) {
+                crate::model::Transmission::Joint(j) => model.qpos0[model.joints.qpos_adr[j]],
+                crate::model::Transmission::Tendon(t) => self.ten_length[t],
+            };
+            let len = a.gear[i] * q;
+            match a.act_adr(i) {
+                Some(adr) if a.kind[i] == ActuatorKind::IntVelocity => self.act[adr] = len,
+                None => self.ctrl[i] = len,
+                Some(_) => {}
             }
         }
         self

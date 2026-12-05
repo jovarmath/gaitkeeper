@@ -10,7 +10,9 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/model.rs` | Body tree and joints (`Free`, `Ball`, `Hinge`, `Slide`). Fixed once built. |
 | `src/data.rs` | Everything that changes while simulating. Allocated once. |
 | `src/kinematics.rs` | `qpos` → body poses; `qvel` → body velocities. |
-| `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL solve, `step`. |
+| `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL solve, `step` (Euler, implicitfast, RK4). |
+| `src/actuator.rs` | MuJoCo's actuators: gain and bias, ranges, activation dynamics (filters, integrators), muscles. |
+| `src/tendon.rs` | Fixed and spatial tendons: lengths, wrapping, Jacobians, springs and damping. |
 | `src/collision.rs` | Where things touch: spheres against the ground, boxes and heightfields (penalty solver, GPU); any two shapes, with MuJoCo's pair rules (constraint solver). |
 | `src/narrowphase.rs` | MuJoCo's collision functions for planes, spheres, capsules, cylinders and boxes. |
 | `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs and ellipsoids. |
@@ -161,6 +163,41 @@ constraint solver; springs, damping and actuators work with either. Not yet: ten
 armature, several wrapping geoms in a row (MuJoCo's wrap chains) and spools. Tendons run on
 the CPU only.
 
+## Actuators and integrators
+
+Actuators work as MuJoCo's: on a joint or a tendon with a `gear`, each computes
+`force = (g₀ + g₁·l + g₂·l̇)·u + (b₀ + b₁·l + b₂·l̇)` from its length `l` (gear × joint
+position or tendon length) and input `u` (`ctrl`, clamped to `ctrlrange`, or its activation
+`act`), clamps it to `forcerange`, and applies `gear × force`. Every MJCF kind is a choice
+of gains: `motor`, `position` (optionally filtered by `timeconst`, or damped by
+`dampratio`), `velocity`, `intvelocity` (an integrated target, limited by `actrange`),
+`damper`, `cylinder`, `muscle` (MuJoCo's force–length–velocity curves and activation
+dynamics) and `general`. Activation dynamics: `Integrator`, `Filter`, `FilterExact`,
+`Muscle`, with `actearly`.
+
+```rust
+use gaitkeeper::{ActuatorDesc, ActuatorDyn, Transmission};
+// A servo whose target moves smoothly: filtered over 50 ms, torque limited to ±30.
+let u = model.add_actuator(Transmission::Joint(knee), ActuatorDesc {
+    gain: [40.0, 0.0, 0.0],
+    bias: [0.0, -40.0, -1.0],
+    dynamics: ActuatorDyn::FilterExact(0.05),
+    forcerange: Some([-30.0, 30.0]),
+    ..Default::default()
+});
+```
+
+`model.integrator` picks how `step` advances time, as MuJoCo's `<option integrator>`:
+
+- `ImplicitFast` (the default for models built in code): joint, tendon and actuator damping
+  and a free body's gyroscopic torque are taken implicitly, so stiff servos stay stable at
+  large timesteps.
+- `Euler` (MJCF's default): only joint damping is implicit.
+- `RK4`: fourth order, for smooth motion without contact (far less energy drift).
+
+MJCF `implicit` loads as `implicitfast`, with a warning. The GPU backend runs Euler and
+ImplicitFast with actuators without dynamics.
+
 ## Closed loops, welds and coupled joints
 
 Bodies form a tree, so a linkage that closes on itself, a part fixed to another without a
@@ -218,14 +255,15 @@ The **world** they can touch:
 - **`Solver::Penalty`** (the default for models built in code, and what the GPU runs): the
   springs described next.
 
-`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on eight models
+`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on eleven scenes
 with contacts: falling and stacked balls; sliding and spinning balls and a leg with joint
 friction and limits (pyramidal and elliptic cones); boxes, capsules and cylinders on the
 floor, on a table and on each other, and a chain folding onto itself; cylinders on boxes
 and on each other, a capsule across a cylinder, ellipsoids on the floor, a box and a ball;
 a four-bar linkage, welds and coupled joints (equality constraints); an arm and a
 pendulum with tendons (fixed and spatial, wrapping, a pulley, springs, friction, limits,
-a tendon coupling and tendon actuators); and the Menagerie Go2
+a tendon coupling and tendon actuators); every actuator type under Euler, implicitfast
+and RK4; and the Menagerie Go2
 dropped on the floor. Constraint forces and every row's force agree
 to 1e-11–1e-15, 400-step trajectories to 1e-13–1e-15 (stiff elliptic contact to
 1e-8–1e-7, as stick/slip switches amplify rounding). The convex scene's trajectory is
@@ -325,8 +363,9 @@ All kinds and their keys (with defaults): `--items` on the robot example, or
 `mjcf::load_mjcf_file` reads MuJoCo models: default classes, bodies with any orientation
 form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping and
 armature, collision geoms (sphere, box, capsule, cylinder, ellipsoid, with stand-in spheres for
-the penalty solver), visual meshes and materials, `motor` and
-`position` actuators on joints and tendons, sites, tendons (fixed and spatial, see
+the penalty solver), visual meshes and materials, actuators on joints and tendons
+(`motor`, `position`, `velocity`, `intvelocity`, `damper`, `cylinder`, `muscle`, `general`,
+with their `damping` and `armature`), `<option integrator>`, sites, tendons (fixed and spatial, see
 "Tendons"), equality constraints (`connect`, `weld`, `joint`, `tendon`, between bodies,
 joints and tendons), and keyframes. What is ignored but would change the physics (tendon
 armature, several wrapping geoms in a row, ...) is listed in `Mjcf::warnings`. Contact attributes
@@ -360,5 +399,7 @@ checkerboard, and contact forces as red arrows. Bodies without visuals get the d
 - A `Free` joint's body must be a direct child of the world.
 - Every body with a joint needs mass or inertia somewhere below it.
 - Set the starting pose with `model.qpos0`; `Data::new` and both batch backends start from it.
-- Actuators: `force = clamp(gain·ctrl − kp·q − kd·q̇, ±limit)`. A position servo is
-  `gain = kp`; a motor has `kp = kd = 0`. One actuator per joint.
+- Actuators: see "Actuators and integrators". `add_position_actuator`,
+  `add_velocity_actuator` and `add_motor` allow one per joint; `add_actuator` any number.
+- `Data::new` sets position servos' `ctrl` (and integrating servos' `act`) to the starting
+  pose, so a robot holds still; other controls start at 0.

@@ -18,7 +18,7 @@ use crate::constraint::{mat_t_vec, mat_vec, mul_quat};
 use crate::dynamics::{factor_mass_matrix, mass_matrix, solve_mass_matrix};
 use crate::kinematics::fwd_position;
 use crate::math::{Quat, Vec3, add, cross, dot, scale, sub};
-use crate::model::{ActuatorKind, EqualityKind, JointKind, Model};
+use crate::model::{ActuatorDesc, EqualityKind, JointKind, Model, Transmission};
 use crate::narrowphase::quat_to_mat;
 
 const MINVAL: f64 = 1e-15;
@@ -182,7 +182,13 @@ impl Model {
     /// A motor pulling on tendon `t`: tension `gain · ctrl` (clamped). Returns its index in
     /// `Data::ctrl`.
     pub fn add_tendon_motor(&mut self, t: usize, gain: f64, force_limit: f64) -> usize {
-        self.push_tendon_actuator(ActuatorKind::Motor, t, gain, 0.0, 0.0, force_limit)
+        assert!(force_limit > 0.0, "force limit must be positive");
+        let desc = ActuatorDesc {
+            gain: [gain, 0.0, 0.0],
+            forcerange: Some([-force_limit, force_limit]),
+            ..Default::default()
+        };
+        self.add_actuator(Transmission::Tendon(t), desc)
     }
 
     /// A servo on tendon `t`'s length: `ctrl` is the target length.
@@ -194,7 +200,11 @@ impl Model {
         force_limit: f64,
     ) -> usize {
         assert!(kp > 0.0 && kd >= 0.0, "a servo needs kp > 0 and kd >= 0");
-        self.push_tendon_actuator(ActuatorKind::Position, t, kp, kp, kd, force_limit)
+        assert!(force_limit > 0.0, "force limit must be positive");
+        self.add_actuator(
+            Transmission::Tendon(t),
+            crate::model::servo(kp, kd, force_limit),
+        )
     }
 }
 

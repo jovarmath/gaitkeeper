@@ -1,0 +1,59 @@
+<mujoco model="actuators_rk4">
+  <!-- Every actuator type against MuJoCo, integrator RK4. -->
+  <option timestep="0.002" integrator="RK4"/>
+  <default>
+    <geom density="400"/>
+    <joint damping="0.02"/>
+  </default>
+  <worldbody>
+    <geom type="plane" size="3 3 0.1"/>
+    <site name="w_top" pos="0.45 0 1.6"/>
+    <body name="a1" pos="0 0 1">
+      <joint name="j_motor" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03"/>
+      <body name="a2" pos="0.3 0 0">
+        <joint name="j_pos" axis="0 1 0" range="-90 90"/>
+        <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.025"/>
+        <body name="a3" pos="0.25 0 0">
+          <joint name="j_ball" type="ball" damping="0.01"/>
+          <geom type="box" size="0.05 0.03 0.02" pos="0.05 0 0"/>
+        </body>
+      </body>
+    </body>
+    <body name="cart" pos="0.8 0 1">
+      <joint name="j_slide" type="slide" axis="1 0 0" range="-0.3 0.3"/>
+      <geom type="box" size="0.05 0.05 0.05"/>
+      <site name="s_cart" pos="0 0 0.05"/>
+      <body name="pole" pos="0 0 0">
+        <joint name="j_hinge2" axis="0 1 0"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02"/>
+        <body name="tip" pos="0 0 -0.3">
+          <joint name="j_hinge3" axis="0 1 0" range="-60 60"/>
+          <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.015"/>
+        </body>
+      </body>
+    </body>
+    <body name="spinner" pos="-0.6 0 1.2">
+      <freejoint/>
+      <geom type="box" size="0.12 0.05 0.02"/>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="lift" range="0.4 0.8">
+      <site site="w_top"/>
+      <site site="s_cart"/>
+    </spatial>
+  </tendon>
+  <actuator>
+    <motor joint="j_motor" gear="2" ctrlrange="-1 1" forcerange="-1.5 1.5"/>
+    <position joint="j_pos" kp="20" kv="0.5" timeconst="0.05" ctrlrange="-1 1" damping="0.05"/>
+    <velocity joint="j_hinge2" kv="0.8" ctrlrange="-2 2"/>
+    <intvelocity joint="j_hinge3" kp="15" kv="0.3" actrange="-0.8 0.8" ctrlrange="-1 1"/>
+    <damper joint="j_slide" kv="3" ctrlrange="0 1"/>
+    <cylinder joint="j_slide" timeconst="0.1" diameter="0.05" bias="0.1 -2 -0.5" ctrlrange="0 100"/>
+    <muscle tendon="lift" lengthrange="0.5 0.8" ctrlrange="0 1" timeconst="0.02 0.05" tausmooth="0.2"/>
+    <general joint="j_motor" dyntype="integrator" gaintype="affine" biastype="affine"
+             gainprm="1 0.5 -0.1" biasprm="0.2 -1 -0.3" ctrlrange="-1 1" actrange="-2 2" actearly="true"/>
+    <position joint="j_hinge2" kp="5" dampratio="0.7" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

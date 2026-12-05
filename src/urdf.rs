@@ -725,7 +725,7 @@ mod tests {
         assert_eq!(m.nbody(), 4); // world, torso, sensor_mount (welded), leg
         let hip = m.joint_id("hip").unwrap();
         assert_eq!(m.joints.range[hip], Some([0.2, 1.0]));
-        assert_eq!(m.actuators.force_limit[0], 7.0);
+        assert_eq!(m.actuators.forcerange[0], Some([-7.0, 7.0]));
         assert_eq!(m.dof_damping[6], 0.05);
         assert_eq!(m.qpos0[7], 0.2, "start pose clamped into the joint range");
         assert_eq!(m.qpos0[2], 0.5);

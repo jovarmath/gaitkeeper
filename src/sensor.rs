@@ -318,7 +318,7 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
                 out[..3].copy_from_slice(&data.qvel[a..a + 3]);
             }
             ActuatorForce(a) => {
-                out[0] = data.actuator_force[a] / model.actuators.gear[a];
+                out[0] = data.actuator_force[a];
             }
             JointActuatorForce(jn) => out[0] = data.qfrc_actuator[j.dof_adr[jn]],
             FramePos(f) => out[..3].copy_from_slice(&frame_pose(model, data, f).1),

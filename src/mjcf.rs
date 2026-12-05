@@ -159,6 +159,8 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         meshes: HashMap::new(),
         materials: HashMap::new(),
         named_geoms: HashMap::new(),
+        dampratio: Vec::new(),
+        muscle_fallback: Default::default(),
         opts,
         warnings: BTreeSet::new(),
     };
@@ -190,6 +192,8 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     let mut gravity = [0.0, 0.0, -9.81];
     let mut copts = crate::constraint::ConstraintOptions::default();
     let mut option_warnings = Vec::new();
+    // MuJoCo's default (models built in code default to ImplicitFast).
+    let mut integrator = crate::model::Integrator::Euler;
     for o in sections("option") {
         match o.attribute("cone") {
             Some("elliptic") => copts.cone = crate::constraint::Cone::Elliptic,
@@ -211,10 +215,19 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
                 option_warnings.push(format!("option {what} is ignored"));
             }
         }
-        if let Some(i) = o.attribute("integrator")
-            && i != "Euler"
-        {
-            option_warnings.push(format!("integrator {i} is not supported: using Euler"));
+        match o.attribute("integrator") {
+            None | Some("Euler") => {}
+            Some("RK4") => integrator = crate::model::Integrator::RK4,
+            Some("implicitfast") => integrator = crate::model::Integrator::ImplicitFast,
+            Some("implicit") => {
+                integrator = crate::model::Integrator::ImplicitFast;
+                option_warnings.push(
+                    "integrator implicit: using implicitfast (no Coriolis derivative)".into(),
+                );
+            }
+            Some(i) => {
+                option_warnings.push(format!("integrator {i} is not supported: using Euler"))
+            }
         }
         if let Some(t) = o.attribute("timestep") {
             timestep = parse_num(t)?;
@@ -225,6 +238,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     }
     let mut model = Model::new(opts.timestep.unwrap_or(timestep));
     model.gravity = gravity;
+    model.integrator = integrator;
     if opts.constraint_solver {
         model.solver = crate::Solver::Constraint(copts);
         // MuJoCo's rule: a robot's own parts touch each other (except parent and child),
@@ -296,6 +310,16 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     for sec in sections("equality") {
         for el in sec.children().filter(|n| n.is_element()) {
             b.equality(&mut model, el)?;
+        }
+    }
+
+    // ---- Servo damping from a damping ratio: kv = ratio · 2 √(kp · reflected mass) ----
+    if !b.dampratio.is_empty() {
+        let w = crate::actuator::actuator_inv_weight(&model);
+        for &(i, dr) in &b.dampratio {
+            let mass = if w[i] > 1e-15 { 1.0 / w[i] } else { 0.0 };
+            let kp = model.actuators.gain[i][0];
+            model.actuators.bias[i][2] = -dr * 2.0 * (kp * mass).sqrt();
         }
     }
 
@@ -390,6 +414,10 @@ struct Builder<'a, 'o> {
     classes: HashMap<String, Class<'a>>,
     meshes: HashMap<String, (PathBuf, Vec3)>,
     materials: HashMap<String, [f32; 4]>,
+    /// Position actuators given a damping ratio (filled in once the model is complete).
+    dampratio: Vec<(usize, f64)>,
+    /// Set when a muscle's length range came from its joint or tendon (warned once).
+    muscle_fallback: std::cell::Cell<bool>,
     /// Named geoms (body, pose in the body frame, type, first size), for tendon wrapping.
     named_geoms: HashMap<String, (usize, Vec3, Quat, String, f64)>,
     opts: &'o MjcfOptions,
@@ -1291,14 +1319,31 @@ impl<'a> Builder<'a, '_> {
         Ok(())
     }
 
+    /// One `<actuator>` element: motor, position, velocity, intvelocity, damper, cylinder,
+    /// muscle or general (MuJoCo's general actuator, see `model::Actuators`).
     fn actuator(&mut self, model: &mut Model, a: Node<'a, 'a>) -> Result<()> {
+        use crate::model::{ActuatorDesc, ActuatorDyn, ActuatorKind, Muscle, Transmission};
         let tag = a.tag_name().name();
         let name = a.attribute("name").unwrap_or(tag).to_string();
         let class = "main";
-        // What it drives: a joint (Ok) or a tendon (Err).
-        let target: std::result::Result<usize, usize> = if let Some(tn) = a.attribute("tendon") {
+        let kind = match tag {
+            "motor" => ActuatorKind::Motor,
+            "position" => ActuatorKind::Position,
+            "velocity" => ActuatorKind::Velocity,
+            "intvelocity" => ActuatorKind::IntVelocity,
+            "damper" => ActuatorKind::Damper,
+            "cylinder" => ActuatorKind::Cylinder,
+            "muscle" => ActuatorKind::Muscle,
+            "general" => ActuatorKind::General,
+            other => {
+                self.warn(format!("<{other}> actuators are not supported"));
+                return Ok(());
+            }
+        };
+        // What it drives.
+        let target = if let Some(tn) = a.attribute("tendon") {
             match model.tendon_id(tn) {
-                Some(t) => Err(t),
+                Some(t) => Transmission::Tendon(t),
                 None => return err(format!("actuator '{name}': unknown tendon '{tn}'")),
             }
         } else {
@@ -1317,13 +1362,12 @@ impl<'a> Builder<'a, '_> {
                 ));
                 return Ok(());
             }
-            if model.joint_actuator(jnt).is_some() {
-                self.warn(format!(
-                    "actuator '{name}': joint '{joint}' already has one, skipped"
-                ));
-                return Ok(());
-            }
-            Ok(jnt)
+            Transmission::Joint(jnt)
+        };
+        // The joint's or tendon's own range (for inheritrange and muscle lengths).
+        let target_range = match target {
+            Transmission::Joint(j) => model.joints.range[j],
+            Transmission::Tendon(t) => model.tendons.range[t],
         };
         let gear = match self.get(a, class, "gear") {
             Some(g) => nums(g)?.first().copied().unwrap_or(1.0),
@@ -1341,38 +1385,217 @@ impl<'a> Builder<'a, '_> {
             let v = nums(r)?;
             Ok((on && v.len() == 2 && v[0] < v[1]).then(|| [v[0], v[1]]))
         };
-        let ctrl = range("ctrlrange", "ctrllimited")?;
-        let force = range("forcerange", "forcelimited")?;
-        let biggest = |r: [f64; 2]| r[0].abs().max(r[1].abs());
-        // No force limit given: effectively none (a finite number keeps the GPU code simple).
-        const UNLIMITED: f64 = 1e9;
-        match tag {
-            "motor" => {
-                let limit = match (force, ctrl) {
-                    (Some(f), _) => biggest(f),
-                    (None, Some(c)) => gear.abs() * biggest(c),
-                    _ => UNLIMITED,
-                };
-                match target {
-                    Ok(jnt) => model.add_motor(jnt, gear, limit),
-                    Err(t) => model.add_tendon_motor(t, gear, limit),
-                };
-            }
-            "position" => {
-                if gear != 1.0 {
-                    self.warn(format!("actuator '{name}': position gear is ignored"));
+        let mut desc = ActuatorDesc {
+            kind,
+            gear,
+            ctrlrange: range("ctrlrange", "ctrllimited")?,
+            forcerange: range("forcerange", "forcelimited")?,
+            actrange: range("actrange", "actlimited")?,
+            actearly: self.get(a, class, "actearly") == Some("true"),
+            ..Default::default()
+        };
+        let num = |k: &str, d: f64| self.num(a, class, k, d);
+        // A servo's target range from its joint's: `inheritrange` times it, about its middle.
+        let inherit = |scale: f64| -> Option<[f64; 2]> {
+            let [lo, hi] = target_range?;
+            let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo) * scale);
+            (scale > 0.0).then_some([mid - half, mid + half])
+        };
+        let mut dampratio = None;
+        match kind {
+            ActuatorKind::Motor => {}
+            ActuatorKind::Position | ActuatorKind::IntVelocity => {
+                let (kp, kv, dr) = (num("kp", 1.0)?, num("kv", 0.0)?, num("dampratio", 0.0)?);
+                desc.gain = [kp, 0.0, 0.0];
+                desc.bias = [0.0, -kp, -kv];
+                if dr > 0.0 {
+                    dampratio = Some(dr);
                 }
-                let kp = self.num(a, class, "kp", 1.0)?;
-                let kv = self.num(a, class, "kv", 0.0)?;
-                let limit = force.map_or(UNLIMITED, biggest);
-                match target {
-                    Ok(jnt) => model.add_position_actuator(jnt, kp, kv, limit),
-                    Err(t) => model.add_tendon_position_actuator(t, kp, kv, limit),
-                };
+                let ir = num("inheritrange", 0.0)?;
+                if kind == ActuatorKind::Position {
+                    let tc = num("timeconst", 0.0)?;
+                    if tc > 0.0 {
+                        desc.dynamics = ActuatorDyn::FilterExact(tc);
+                    }
+                    if let Some(r) = inherit(ir) {
+                        desc.ctrlrange = Some(r);
+                    }
+                } else {
+                    desc.dynamics = ActuatorDyn::Integrator;
+                    if let Some(r) = inherit(ir) {
+                        desc.actrange = Some(r);
+                    }
+                }
             }
-            other => self.warn(format!("<{other}> actuators are not supported")),
+            ActuatorKind::Velocity => {
+                let kv = num("kv", 1.0)?;
+                desc.gain = [kv, 0.0, 0.0];
+                desc.bias = [0.0, 0.0, -kv];
+            }
+            ActuatorKind::Damper => {
+                let kv = num("kv", 1.0)?;
+                desc.gain = [0.0, 0.0, -kv];
+            }
+            ActuatorKind::Cylinder => {
+                desc.dynamics = ActuatorDyn::Filter(num("timeconst", 1.0)?);
+                let d = num("diameter", -1.0)?;
+                let area = if d > 0.0 {
+                    std::f64::consts::PI / 4.0 * d * d
+                } else {
+                    num("area", 1.0)?
+                };
+                desc.gain = [area, 0.0, 0.0];
+                desc.bias = self.params(a, class, "bias", [0.0; 3])?;
+            }
+            ActuatorKind::Muscle => {
+                let tc = self.params(a, class, "timeconst", [0.01, 0.04])?;
+                desc.dynamics = ActuatorDyn::Muscle([tc[0], tc[1], num("tausmooth", 0.0)?]);
+                desc.ctrlrange = desc.ctrlrange.or(match self.get(a, class, "ctrllimited") {
+                    Some("false") => None,
+                    _ => Some([0.0, 1.0]),
+                });
+                let r = self.params(a, class, "range", [0.75, 1.05])?;
+                let mut m = Muscle {
+                    range: r,
+                    force: num("force", -1.0)?,
+                    scale: num("scale", 200.0)?,
+                    lmin: num("lmin", 0.5)?,
+                    lmax: num("lmax", 1.6)?,
+                    vmax: num("vmax", 1.5)?,
+                    fpmax: num("fpmax", 1.3)?,
+                    fvmax: num("fvmax", 1.2)?,
+                    ..Default::default()
+                };
+                let Some(lr) = self.muscle_lengthrange(a, class, gear, target_range)? else {
+                    self.warn(format!(
+                        "muscle '{name}': give lengthrange, or a range on its joint or tendon; skipped"
+                    ));
+                    return Ok(());
+                };
+                m.lengthrange = lr;
+                desc.muscle = Some(m);
+            }
+            ActuatorKind::General => {
+                let prm = |k: &str, d: [f64; 10]| self.params(a, class, k, d);
+                let mut d10 = [0.0; 10];
+                d10[0] = 1.0;
+                let (dynprm, gainprm, biasprm) = (
+                    prm("dynprm", d10)?,
+                    prm("gainprm", d10)?,
+                    prm("biasprm", [0.0; 10])?,
+                );
+                desc.dynamics = match self.get(a, class, "dyntype").unwrap_or("none") {
+                    "none" => ActuatorDyn::None,
+                    "integrator" => ActuatorDyn::Integrator,
+                    "filter" => ActuatorDyn::Filter(dynprm[0]),
+                    "filterexact" => ActuatorDyn::FilterExact(dynprm[0]),
+                    "muscle" => ActuatorDyn::Muscle([dynprm[0], dynprm[1], dynprm[2]]),
+                    other => {
+                        self.warn(format!(
+                            "actuator '{name}': dyntype {other} is not supported; skipped"
+                        ));
+                        return Ok(());
+                    }
+                };
+                let gt = self.get(a, class, "gaintype").unwrap_or("fixed");
+                let bt = self.get(a, class, "biastype").unwrap_or("none");
+                match (gt, bt) {
+                    ("muscle", "muscle") | ("muscle", "none") => {
+                        let Some(lr) = self.muscle_lengthrange(a, class, gear, target_range)?
+                        else {
+                            self.warn(format!(
+                                "muscle '{name}': give lengthrange, or a range on its joint or tendon; skipped"
+                            ));
+                            return Ok(());
+                        };
+                        let g = gainprm;
+                        desc.muscle = Some(Muscle {
+                            range: [g[0], g[1]],
+                            force: g[2],
+                            scale: g[3],
+                            lmin: g[4],
+                            lmax: g[5],
+                            vmax: g[6],
+                            fpmax: g[7],
+                            fvmax: g[8],
+                            lengthrange: lr,
+                        });
+                        if bt == "none" {
+                            desc.muscle.as_mut().unwrap().fpmax = 0.0;
+                        }
+                    }
+                    ("fixed" | "affine", "none" | "affine") => {
+                        desc.gain = if gt == "fixed" {
+                            [gainprm[0], 0.0, 0.0]
+                        } else {
+                            [gainprm[0], gainprm[1], gainprm[2]]
+                        };
+                        if bt == "affine" {
+                            desc.bias = [biasprm[0], biasprm[1], biasprm[2]];
+                        }
+                    }
+                    _ => {
+                        self.warn(format!(
+                            "actuator '{name}': gaintype {gt} with biastype {bt} is not supported; skipped"
+                        ));
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // Damping and armature the actuator adds to what it drives (gear² times).
+        let (damping, armature) = (num("damping", 0.0)?, num("armature", 0.0)?);
+        match target {
+            Transmission::Joint(j) => {
+                let d = model.joints.dof_adr[j];
+                model.dof_damping[d] += gear * gear * damping;
+                model.dof_armature[d] += gear * gear * armature;
+            }
+            Transmission::Tendon(t) => {
+                model.tendons.damping[t] += gear * gear * damping;
+                if armature != 0.0 {
+                    self.warn(format!(
+                        "actuator '{name}': armature on a tendon is ignored"
+                    ));
+                }
+            }
+        }
+        if self.muscle_fallback.take() {
+            self.warn(
+                "muscle without lengthrange: using its joint's or tendon's range (MuJoCo would find it by simulation)"
+                    .into(),
+            );
+        }
+        let i = model.add_actuator(target, desc);
+        if let Some(dr) = dampratio {
+            self.dampratio.push((i, dr));
         }
         Ok(())
+    }
+
+    /// A muscle's length range: its `lengthrange`, else its joint's or tendon's range
+    /// times `gear` (MuJoCo would also find it by simulation; not supported).
+    fn muscle_lengthrange(
+        &self,
+        a: Node<'a, 'a>,
+        class: &str,
+        gear: f64,
+        target_range: Option<[f64; 2]>,
+    ) -> Result<Option<[f64; 2]>> {
+        if let Some(v) = self.get(a, class, "lengthrange") {
+            let v = nums(v)?;
+            if v.len() == 2 && v[0] < v[1] {
+                return Ok(Some([v[0], v[1]]));
+            }
+        }
+        let r = target_range.map(|[lo, hi]| {
+            let (a, b) = (gear * lo, gear * hi);
+            [a.min(b), a.max(b)]
+        });
+        if r.is_some() {
+            self.muscle_fallback.set(true);
+        }
+        Ok(r)
     }
 
     fn vec(&self, el: Node<'a, 'a>, class: &str, key: &str, default: Vec3) -> Result<Vec3> {
@@ -1537,10 +1760,11 @@ mod tests {
         let vol = std::f64::consts::PI * r * r * (0.4 + 4.0 / 3.0 * r);
         assert!((model.bodies.mass[leg] - 1000.0 * vol).abs() < 1e-9);
         assert!((model.bodies.ipos[leg][2] + 0.3).abs() < 1e-12);
-        // Motor: force = 20 · ctrl, at most 20.
+        // Motor: torque = gear 20 × ctrl, ctrl clamped to ±1 (as MuJoCo).
+        let a = &model.actuators;
         assert_eq!(
-            (model.actuators.gain[0], model.actuators.force_limit[0]),
-            (20.0, 20.0)
+            (a.gear[0], a.gain[0], a.ctrlrange[0]),
+            (20.0, [1.0, 0.0, 0.0], Some([-1.0, 1.0]))
         );
         // Collision spheres: 8 box corners, plus a row along the leg.
         assert!(model.spheres.body.iter().filter(|&&b| b == leg).count() >= 2);

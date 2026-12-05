@@ -53,6 +53,12 @@ impl GpuBatch {
         if !model.tendons.is_empty() {
             return Err("tendons are not supported on the GPU (use the CPU batch)".into());
         }
+        if model.integrator == crate::model::Integrator::RK4 {
+            return Err("RK4 is not supported on the GPU (use Euler or ImplicitFast)".into());
+        }
+        if model.actuators.na() > 0 || model.actuators.muscle.iter().any(Option::is_some) {
+            return Err("actuators with dynamics or muscles are CPU only".into());
+        }
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
@@ -748,19 +754,35 @@ fn generate_wgsl(model: &Model) -> String {
         }
     }
 
-    // -- Actuators: same as `dynamics::actuator_forces`; kd is implicit unless saturated --
+    // -- Actuators: same as `actuator::actuation` (affine gain and bias, ctrl and force
+    // ranges); with ImplicitFast their velocity term is implicit unless saturated --
     let act = &model.actuators;
     for i in 0..model.nu() {
         let jnt = act.joint[i];
         let (qa, da) = (j.qpos_adr[jnt], j.dof_adr[jnt]);
-        let (kd, lim) = (act.kd[i], num(act.force_limit[i]));
+        let (g, gn, b) = (act.gear[i], act.gain[i], act.bias[i]);
+        let u = match act.ctrlrange[i] {
+            Some([lo, hi]) => format!("clamp(ctrl[{i}], {}, {})", num(lo), num(hi)),
+            None => format!("ctrl[{i}]"),
+        };
+        let [flo, fhi] = act.forcerange[i].unwrap_or([-1e30, 1e30]);
+        let implicit = model.integrator == crate::model::Integrator::ImplicitFast;
         line!(
-            "{{ let raw = {} * ctrl[{i}] - {} * q[{qa}] - {} * v[{da}]; x{da} += clamp(raw, -{lim}, {lim}); \
-             m{da}_{da} += select(0.0, {}, abs(raw) < {lim}); }}",
-            num(act.gain[i]),
-            num(act.kp[i]),
-            num(kd),
-            num(kd * model.timestep)
+            "{{ let u = {u}; let l = {g} * q[{qa}]; let lv = {g} * v[{da}]; \
+             let raw = ({g0} + {g1} * l + {g2} * lv) * u + {b0} + {b1} * l + {b2} * lv; \
+             x{da} += {g} * clamp(raw, {flo}, {fhi}); \
+             m{da}_{da} += select(0.0, {mdt} * ({b2} + {g2} * u), {imp} && raw > {flo} && raw < {fhi}); }}",
+            g = num(g),
+            g0 = num(gn[0]),
+            g1 = num(gn[1]),
+            g2 = num(gn[2]),
+            b0 = num(b[0]),
+            b1 = num(b[1]),
+            b2 = num(b[2]),
+            flo = num(flo),
+            fhi = num(fhi),
+            mdt = num(-g * g * model.timestep),
+            imp = implicit,
         );
     }
 
