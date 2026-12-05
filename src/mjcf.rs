@@ -24,12 +24,14 @@
 //!   (kp, kv) → `Model::add_position_actuator`.
 //! - `<keyframe><key>` → `Mjcf::keyframes`.
 //!
-//! The physics behind it is the same as MuJoCo's for everything except contact: the
-//! `tests/mujoco_match.rs` test checks mass matrices, bias forces and trajectories against
-//! MuJoCo itself. Contact here is soft (penalty) contact with this library's own stiffness
-//! (`MjcfOptions::contact`), so `solref`/`solimp`/`condim` are ignored, as are
-//! `frictionloss`, tendons, equality constraints, sensors and sites. Each one that would
-//! change the physics is listed in `Mjcf::warnings`.
+//! - `<equality>`: `connect`, `weld` and `joint` between bodies and joints → `Model::equalities`.
+//!
+//! The physics is MuJoCo's: `tests/mujoco_match.rs` checks mass matrices, bias forces,
+//! contacts, limits, joint friction and equality constraints against MuJoCo itself (with
+//! the default constraint solver; `MjcfOptions::constraint_solver = false` uses this
+//! library's penalty contact instead, which ignores equality constraints). What would
+//! change the physics but is not supported (tendons, meshes as collision shapes, ...) is
+//! listed in `Mjcf::warnings`.
 
 use crate::math::{
     Quat, Vec3, add, cross, dot, quat_from_axis_angle, quat_from_matrix, quat_mul, quat_normalize,
@@ -278,11 +280,16 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         }
     }
 
-    // ---- What is ignored but would change the physics ----
-    for tag in ["tendon", "equality"] {
-        if sections(tag).any(|s| s.children().any(|n| n.is_element())) {
-            b.warn(format!("<{tag}> is ignored"));
+    // ---- Equality constraints ----
+    for sec in sections("equality") {
+        for el in sec.children().filter(|n| n.is_element()) {
+            b.equality(&mut model, el)?;
         }
+    }
+
+    // ---- What is ignored but would change the physics ----
+    if sections("tendon").any(|s| s.children().any(|n| n.is_element())) {
+        b.warn("<tendon> is ignored".into());
     }
 
     // ---- Keyframes ----
@@ -415,7 +422,10 @@ impl<'a> Builder<'a, '_> {
             let cl = self.classes.get(&name)?;
             for d in cl.node.children().filter(|n| n.is_element()) {
                 // Actuator shortcuts (motor, position) also take `general` defaults.
-                let tag_ok = d.has_tag_name(tag) || (d.has_tag_name("general") && is_actuator(tag));
+                let tag_ok = d.has_tag_name(tag)
+                    || (d.has_tag_name("general") && is_actuator(tag))
+                    || (d.has_tag_name("equality")
+                        && matches!(tag, "connect" | "weld" | "joint" | "tendon" | "flex"));
                 if tag_ok && let Some(v) = d.attribute(key) {
                     return Some(v);
                 }
@@ -982,6 +992,85 @@ impl<'a> Builder<'a, '_> {
             return Ok(());
         }
         self.geom(model, WORLD, g, "main", [0.0; 3], false, false, "world")
+    }
+
+    /// One element of `<equality>`: connect, weld or joint (bodies, not sites).
+    fn equality(&mut self, model: &mut Model, el: Node<'a, 'a>) -> Result<()> {
+        let tag = el.tag_name().name();
+        let class = "main";
+        let name = el.attribute("name").unwrap_or_default().to_string();
+        let body = |key: &str| -> Result<Option<usize>> {
+            match el.attribute(key) {
+                None => Ok(None),
+                Some(n) => match model.body_id(n) {
+                    Some(b) => Ok(Some(b)),
+                    None => err(format!("equality '{name}': unknown body '{n}'")),
+                },
+            }
+        };
+        let joint = |key: &str| -> Result<Option<usize>> {
+            match el.attribute(key) {
+                None => Ok(None),
+                Some(n) => match model.joint_id(n) {
+                    Some(j)
+                        if matches!(model.joints.kind[j], JointKind::Hinge | JointKind::Slide) =>
+                    {
+                        Ok(Some(j))
+                    }
+                    Some(_) => err(format!(
+                        "equality '{name}': joint '{n}' must be a hinge or slide"
+                    )),
+                    None => err(format!("equality '{name}': unknown joint '{n}'")),
+                },
+            }
+        };
+        let e = match tag {
+            "connect" | "weld" if el.attribute("site1").is_some() => {
+                self.warn(format!(
+                    "<{tag}> between sites is ignored (give body1/body2)"
+                ));
+                return Ok(());
+            }
+            "connect" => {
+                let Some(b1) = body("body1")? else {
+                    return err(format!("connect '{name}' needs body1"));
+                };
+                let b2 = body("body2")?.unwrap_or(0);
+                let anchor = self.params(el, class, "anchor", [0.0; 3])?;
+                model.add_connect(b1, b2, anchor)
+            }
+            "weld" => {
+                let Some(b1) = body("body1")? else {
+                    return err(format!("weld '{name}' needs body1"));
+                };
+                let b2 = body("body2")?.unwrap_or(0);
+                let rp = self.params(el, class, "relpose", [0.0; 7])?;
+                // A zero quaternion (the default) means: the pose they start in.
+                let relpose = (rp[3..].iter().any(|&x| x != 0.0))
+                    .then(|| ([rp[0], rp[1], rp[2]], [rp[3], rp[4], rp[5], rp[6]]));
+                let anchor = self.params(el, class, "anchor", [0.0; 3])?;
+                let ts = self.num(el, class, "torquescale", 1.0)?;
+                model.add_weld(b1, b2, relpose, anchor, ts)
+            }
+            "joint" => {
+                let Some(j1) = joint("joint1")? else {
+                    return err(format!("joint equality '{name}' needs joint1"));
+                };
+                let j2 = joint("joint2")?;
+                let poly = self.params(el, class, "polycoef", [0.0, 1.0, 0.0, 0.0, 0.0])?;
+                model.add_joint_coupling(j1, j2, poly)
+            }
+            other => {
+                self.warn(format!("<equality><{other}> is ignored"));
+                return Ok(());
+            }
+        };
+        let eqs = &mut model.equalities;
+        eqs.name[e] = name;
+        eqs.active[e] = self.get(el, class, "active").is_none_or(|v| v == "true");
+        eqs.solref[e] = self.params(el, class, "solref", eqs.solref[e])?;
+        eqs.solimp[e] = self.params(el, class, "solimp", eqs.solimp[e])?;
+        Ok(())
     }
 
     fn actuator(&mut self, model: &mut Model, a: Node<'a, 'a>) -> Result<()> {

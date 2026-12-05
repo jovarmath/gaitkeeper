@@ -159,6 +159,13 @@ fn convex_contacts_match_mujoco() {
     check_contact_until("contact_convex", 1e-8, 10);
 }
 
+/// Equality constraints: a four-bar linkage closed by a connect, welds (relative pose from
+/// the starting pose, and given with an anchor and torque scale), coupled joints.
+#[test]
+fn equality_constraints_match_mujoco() {
+    check_contact("equality", 1e-8);
+}
+
 /// The Menagerie Go2 dropped on the floor with random motor torques: elliptic cones
 /// (impratio 100), condim 6 feet with priority and their own solimp, joint friction, box
 /// and cylinder links.

@@ -298,6 +298,49 @@ pub struct Visuals {
     pub rgba: Vec<[f32; 4]>,
 }
 
+/// What an equality constraint holds together (MuJoCo's `<equality>` elements).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqualityKind {
+    /// A point of body 1 stays on a point of body 2: a ball joint closing a loop.
+    Connect,
+    /// Body 2 keeps its pose relative to body 1 (position and orientation).
+    Weld,
+    /// Joint 1 follows a polynomial of joint 2 (or stays at its `qpos0` offset alone).
+    Joint,
+}
+
+/// Equality constraints, one entry per constraint. `data` has MuJoCo's `eq_data` layout:
+/// - connect: anchor in body 1's frame, then (computed at `qpos0`) the same point in body 2's;
+/// - weld: anchor in body 2's frame, body 2's position and orientation (quaternion) relative
+///   to body 1, torque scale; with `relpose_from_qpos0` the relative pose is taken from the
+///   starting pose;
+/// - joint: polynomial coefficients `c0..c4`: `q1 − q1₀ = c0 + c1·d + … + c4·d⁴`,
+///   `d = q2 − q2₀`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Equalities {
+    pub name: Vec<String>,
+    pub kind: Vec<EqualityKind>,
+    /// Bodies (connect, weld; world = 0) or joints (joint).
+    pub obj1: Vec<usize>,
+    /// Second body or joint; `None` for a joint held on its own.
+    pub obj2: Vec<Option<usize>>,
+    pub data: Vec<[f64; 11]>,
+    pub relpose_from_qpos0: Vec<bool>,
+    pub active: Vec<bool>,
+    pub solref: Vec<[f64; 2]>,
+    pub solimp: Vec<[f64; 5]>,
+}
+
+impl Equalities {
+    pub fn len(&self) -> usize {
+        self.kind.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kind.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     pub timestep: f64,
@@ -317,6 +360,9 @@ pub struct Model {
     pub sites: crate::sensor::Sites,
     /// What gets measured into `Data::sensordata` (see `sensor`).
     pub sensors: crate::sensor::Sensors,
+    /// Constraints that hold bodies or joints together: closed loops, welded parts, coupled
+    /// joints (see `Equalities`). Enforced by the constraint solver only.
+    pub equalities: Equalities,
     /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
     pub limit_timeconst: f64,
     /// How contacts and joint limits are resolved (see `Solver`).
@@ -358,6 +404,7 @@ impl Model {
             visuals: Visuals::default(),
             sites: Default::default(),
             sensors: Default::default(),
+            equalities: Equalities::default(),
             limit_timeconst: 0.02,
             self_collision: false,
             solver: Solver::Penalty,
@@ -408,6 +455,81 @@ impl Model {
     /// Index of the body called `name`.
     pub fn body_id(&self, name: &str) -> Option<usize> {
         self.bodies.name.iter().position(|n| n == name)
+    }
+
+    fn push_equality(
+        &mut self,
+        kind: EqualityKind,
+        obj1: usize,
+        obj2: Option<usize>,
+        data: [f64; 11],
+    ) -> usize {
+        let e = &mut self.equalities;
+        e.name.push(String::new());
+        e.kind.push(kind);
+        e.obj1.push(obj1);
+        e.obj2.push(obj2);
+        e.data.push(data);
+        e.relpose_from_qpos0.push(false);
+        e.active.push(true);
+        e.solref.push([0.02, 1.0]);
+        e.solimp.push([0.9, 0.95, 0.001, 0.5, 2.0]);
+        e.kind.len() - 1
+    }
+
+    /// Keep point `anchor` (in `body1`'s frame) of `body1` on the point of `body2` where it
+    /// is in the starting pose (`qpos0`): a ball joint, e.g. to close a four-bar linkage.
+    pub fn add_connect(&mut self, body1: usize, body2: usize, anchor: [f64; 3]) -> usize {
+        assert!(body1 < self.nbody() && body2 < self.nbody());
+        let mut data = [0.0; 11];
+        data[..3].copy_from_slice(&anchor);
+        data[10] = 1.0;
+        self.push_equality(EqualityKind::Connect, body1, Some(body2), data)
+    }
+
+    /// Weld `body2` to `body1`: keep their relative pose, `relpose` (position, quaternion of
+    /// body 2 in body 1's frame) or, if `None`, the one they have in the starting pose.
+    /// `anchor` (body 2's frame) is the point whose position is held; `torquescale` weighs
+    /// orientation against position (MuJoCo's default 1).
+    pub fn add_weld(
+        &mut self,
+        body1: usize,
+        body2: usize,
+        relpose: Option<([f64; 3], [f64; 4])>,
+        anchor: [f64; 3],
+        torquescale: f64,
+    ) -> usize {
+        assert!(body1 < self.nbody() && body2 < self.nbody());
+        let mut data = [0.0; 11];
+        data[..3].copy_from_slice(&anchor);
+        if let Some((p, q)) = relpose {
+            data[3..6].copy_from_slice(&p);
+            data[6..10].copy_from_slice(&normalize(q));
+        }
+        data[10] = torquescale;
+        let e = self.push_equality(EqualityKind::Weld, body1, Some(body2), data);
+        self.equalities.relpose_from_qpos0[e] = relpose.is_none();
+        e
+    }
+
+    /// Couple hinge or slide `joint1` to `joint2`: `q1 − q1₀ = c0 + c1·d + c2·d² + c3·d³ +
+    /// c4·d⁴` with `d = q2 − q2₀` (e.g. `[0, 1, 0, 0, 0]` makes them turn together). With no
+    /// `joint2`, joint 1 is held at `q1₀ + c0`.
+    pub fn add_joint_coupling(
+        &mut self,
+        joint1: usize,
+        joint2: Option<usize>,
+        polycoef: [f64; 5],
+    ) -> usize {
+        for j in std::iter::once(joint1).chain(joint2) {
+            assert!(
+                matches!(self.joints.kind[j], JointKind::Hinge | JointKind::Slide),
+                "joint couplings need hinge or slide joints"
+            );
+        }
+        let mut data = [0.0; 11];
+        data[..5].copy_from_slice(&polycoef);
+        self.push_equality(EqualityKind::Joint, joint1, joint2, data)
     }
 
     /// Index of the joint called `name`.

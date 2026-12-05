@@ -132,6 +132,21 @@ forward, stay level and straight, smooth low-torque actions, −2 for a fall; pl
 shaping: diagonal feet follow a 2 Hz clock, long swings are rewarded at touchdown, and
 planted feet must not slide.
 
+## Closed loops, welds and coupled joints
+
+Bodies form a tree, so a linkage that closes on itself, a part fixed to another without a
+shared parent, or two joints geared together need **equality constraints**, enforced by
+the constraint solver as MuJoCo does:
+
+```rust
+model.add_connect(coupler, crank2, [0.4, 0.0, 0.0]);           // a ball joint closing a loop
+model.add_weld(arm, gripper_part, None, [0.0; 3], 1.0);          // keep their starting pose
+model.add_joint_coupling(finger2, Some(finger1), [0.0, 1.0, 0.0, 0.0, 0.0]); // q2 = q1
+```
+
+Each has MuJoCo's `solref`/`solimp` (`model.equalities`) and can be switched off with
+`active`. MJCF `<equality>` elements become the same. The penalty solver ignores them.
+
 ## Contact, terrain and objects
 
 Robots touch the world through **collision shapes** on their bodies: spheres
@@ -174,12 +189,13 @@ The **world** they can touch:
 - **`Solver::Penalty`** (the default for models built in code, and what the GPU runs): the
   springs described next.
 
-`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on six models
+`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on seven models
 with contacts: falling and stacked balls; sliding and spinning balls and a leg with joint
 friction and limits (pyramidal and elliptic cones); boxes, capsules and cylinders on the
 floor, on a table and on each other, and a chain folding onto itself; cylinders on boxes
 and on each other, a capsule across a cylinder, ellipsoids on the floor, a box and a ball;
-and the Menagerie Go2 dropped on the floor. Constraint forces and every row's force agree
+a four-bar linkage, welds and coupled joints (equality constraints); and the Menagerie Go2
+dropped on the floor. Constraint forces and every row's force agree
 to 1e-11–1e-15, 400-step trajectories to 1e-13–1e-15 (stiff elliptic contact to
 1e-8–1e-7, as stick/slip switches amplify rounding). The convex scene's trajectory is
 compared for 10 steps only: a cylinder resting flat keeps 4 of its 16 rim points by a
@@ -279,8 +295,9 @@ All kinds and their keys (with defaults): `--items` on the robot example, or
 form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping and
 armature, collision geoms (sphere, box, capsule, cylinder, ellipsoid, with stand-in spheres for
 the penalty solver), visual meshes and materials, `motor` and
-`position` actuators, and keyframes. What is ignored but would change the physics (tendons,
-equality constraints, ...) is listed in `Mjcf::warnings`. Contact attributes
+`position` actuators, equality constraints (`connect`, `weld`, `joint`, between bodies and
+joints), and keyframes. What is ignored but would change the physics (tendons, ...) is
+listed in `Mjcf::warnings`. Contact attributes
 (`friction`, `condim`, `priority`, `solref`, `solimp`, `margin`), joint `frictionloss`,
 `solreflimit`/`solimplimit`/`margin` and `<option cone impratio>` are used by the
 constraint solver.

@@ -93,6 +93,8 @@ pub struct Data {
     pub qacc_smooth: Vec<f64>,
     /// Cached `constraint::invweight0` of the model (computed on first use).
     pub invweight: (Vec<[f64; 2]>, Vec<f64>),
+    /// Cached `constraint::equality_data0`: equality data completed at `qpos0`.
+    pub eq_data: Vec<[f64; 11]>,
 }
 
 impl Data {
@@ -143,6 +145,7 @@ impl Data {
             efc: Default::default(),
             qacc_smooth: vec![0.0; nv],
             invweight: (Vec::new(), Vec::new()),
+            eq_data: Vec::new(),
         }
     }
 }

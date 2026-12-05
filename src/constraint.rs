@@ -29,7 +29,8 @@ use crate::data::Data;
 use crate::dynamics::{factor_mass_matrix, mass_matrix, solve_mass_matrix};
 use crate::kinematics::fwd_position;
 use crate::math::*;
-use crate::model::{JointKind, Model, Surface};
+use crate::model::{EqualityKind, JointKind, Model, Surface};
+use crate::narrowphase::quat_to_mat;
 
 /// Smallest value MuJoCo allows in divisions (`mjMINVAL`).
 const MINVAL: f64 = 1e-15;
@@ -74,6 +75,8 @@ impl Default for ConstraintOptions {
 /// What a constraint row is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
+    /// An equality constraint row, always enforced (`id` = equality).
+    Equality,
     /// Dry friction in a joint DOF (`id` = DOF).
     Friction,
     /// A joint at its lower or upper limit (`id` = joint).
@@ -116,6 +119,9 @@ struct Group {
     solref: [f64; 2],
     solimp: [f64; 5],
     contact: Option<usize>,
+    /// Violation the impedance is computed from, if not the first row's (connect, weld:
+    /// the size of the whole error).
+    imp_pos: Option<f64>,
 }
 
 /// The constraint rows of the current step (MuJoCo's `efc_*`), for inspection.
@@ -231,6 +237,88 @@ pub fn invweight0(model: &Model) -> (Vec<[f64; 2]>, Vec<f64>) {
         }
     }
     (body, dof)
+}
+
+/// Equality data completed in the starting pose, as MuJoCo's `mj_setConst` does: where a
+/// connect's anchor sits in body 2, and the relative pose of welds without `relpose`.
+pub fn equality_data0(model: &Model) -> Vec<[f64; 11]> {
+    let eqs = &model.equalities;
+    let mut out = eqs.data.clone();
+    if eqs.is_empty() {
+        return out;
+    }
+    let mut d = Data::new(model);
+    d.qpos.copy_from_slice(&model.qpos0);
+    fwd_position(model, &mut d);
+    for (e, dat) in out.iter_mut().enumerate() {
+        let (b1, b2) = (eqs.obj1[e], eqs.obj2[e].unwrap_or(0));
+        let global = |b: usize, v: Vec3| add(mat_vec(&quat_to_mat(d.xquat[b]), v), d.xpos[b]);
+        let local = |b: usize, p: Vec3| mat_t_vec(&quat_to_mat(d.xquat[b]), sub(p, d.xpos[b]));
+        match eqs.kind[e] {
+            EqualityKind::Connect => {
+                let p = global(b1, [dat[0], dat[1], dat[2]]);
+                dat[3..6].copy_from_slice(&local(b2, p));
+            }
+            EqualityKind::Weld if eqs.relpose_from_qpos0[e] => {
+                let p = global(b2, [dat[0], dat[1], dat[2]]);
+                dat[3..6].copy_from_slice(&local(b1, p));
+                let q = d.xquat[b1];
+                dat[6..10].copy_from_slice(&mul_quat([q[0], -q[1], -q[2], -q[3]], d.xquat[b2]));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Translation and rotation Jacobians (one 3-vector per DOF) of point `p` on `body`.
+fn point_jac(model: &Model, data: &Data, body: usize, p: Vec3) -> (Vec<Vec3>, Vec<Vec3>) {
+    let nv = model.nv();
+    let (mut jp, mut jr) = (vec![[0.0; 3]; nv], vec![[0.0; 3]; nv]);
+    let mut dof = model.body_last_dof(body);
+    while let Some(k) = dof {
+        let c = &data.cdof[k];
+        jp[k] = add([c[3], c[4], c[5]], cross([c[0], c[1], c[2]], p));
+        jr[k] = [c[0], c[1], c[2]];
+        dof = model.dof_parent[k];
+    }
+    (jp, jr)
+}
+
+fn mat_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+fn mat_t_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
+    [
+        m[0] * v[0] + m[3] * v[1] + m[6] * v[2],
+        m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
+        m[2] * v[0] + m[5] * v[1] + m[8] * v[2],
+    ]
+}
+
+/// MuJoCo's `mju_mulQuat`.
+fn mul_quat(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+/// MuJoCo's `mju_mulQuatAxis`: `q · (0, axis)`.
+fn mul_quat_axis(q: [f64; 4], a: Vec3) -> [f64; 4] {
+    [
+        -q[1] * a[0] - q[2] * a[1] - q[3] * a[2],
+        q[0] * a[0] + q[2] * a[2] - q[3] * a[1],
+        q[0] * a[1] + q[3] * a[0] - q[1] * a[2],
+        q[0] * a[2] + q[1] * a[1] - q[2] * a[0],
+    ]
 }
 
 fn dot_n(a: &[f64], b: &[f64]) -> f64 {
@@ -370,6 +458,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     let nv = model.nv();
     let (body_w, dof_w) = &data.invweight;
     let mut rows = Rows::default();
+    let j = &model.joints;
     let unit = |d: usize| {
         let mut jac = vec![0.0; nv];
         jac[d] = 1.0;
@@ -384,11 +473,112 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             solref,
             solimp,
             contact,
+            imp_pos: None,
         });
     };
 
+    // ---- Equality constraints ----
+    if data.eq_data.len() != model.equalities.len() {
+        data.eq_data = equality_data0(model);
+    }
+    let eqs = &model.equalities;
+    for e in 0..eqs.len() {
+        if !eqs.active[e] {
+            continue;
+        }
+        let dat = data.eq_data[e];
+        let start = rows.len();
+        let imp_pos = match eqs.kind[e] {
+            EqualityKind::Connect | EqualityKind::Weld => {
+                let weld = eqs.kind[e] == EqualityKind::Weld;
+                let (b1, b2) = (eqs.obj1[e], eqs.obj2[e].unwrap_or(0));
+                // Anchors (MuJoCo's mj_equalityAnchors).
+                let (a1, a2) = if weld {
+                    ([dat[3], dat[4], dat[5]], [dat[0], dat[1], dat[2]])
+                } else {
+                    ([dat[0], dat[1], dat[2]], [dat[3], dat[4], dat[5]])
+                };
+                let p1 = add(mat_vec(&quat_to_mat(data.xquat[b1]), a1), data.xpos[b1]);
+                let p2 = add(mat_vec(&quat_to_mat(data.xquat[b2]), a2), data.xpos[b2]);
+                let cpos = sub(p1, p2);
+                let (jp1, jr1) = point_jac(model, data, b1, p1);
+                let (jp2, jr2) = point_jac(model, data, b2, p2);
+                let tran = body_w[b1][0] + body_w[b2][0];
+                for k in 0..3 {
+                    let jac = (0..nv).map(|d| jp1[d][k] - jp2[d][k]).collect();
+                    rows.push(RowKind::Equality, e, jac, cpos[k], 0.0, tran);
+                }
+                if weld {
+                    // Orientation error: neg(q2) · q1 · relpose (vector part), and its
+                    // Jacobian 0.5 · neg(q2) · (jr1 − jr2) · q1 · relpose.
+                    let ts = dat[10];
+                    let quat = mul_quat(data.xquat[b1], [dat[6], dat[7], dat[8], dat[9]]);
+                    let q = data.xquat[b2];
+                    let qn = [q[0], -q[1], -q[2], -q[3]];
+                    let err = mul_quat(qn, quat);
+                    let mut cols = vec![[0.0; 3]; nv];
+                    for d in 0..nv {
+                        let axis = sub(jr1[d], jr2[d]);
+                        let q3 = mul_quat(mul_quat_axis(qn, axis), quat);
+                        cols[d] = [0.5 * q3[1] * ts, 0.5 * q3[2] * ts, 0.5 * q3[3] * ts];
+                    }
+                    let rot = body_w[b1][1] + body_w[b2][1];
+                    for k in 0..3 {
+                        let jac = (0..nv).map(|d| cols[d][k]).collect();
+                        rows.push(RowKind::Equality, e, jac, err[k + 1] * ts, 0.0, rot);
+                    }
+                }
+                let n = rows.len() - start;
+                Some(
+                    (start..start + n)
+                        .map(|i| rows.pos[i] * rows.pos[i])
+                        .sum::<f64>()
+                        .sqrt(),
+                )
+            }
+            EqualityKind::Joint => {
+                let (j1, j2) = (eqs.obj1[e], eqs.obj2[e]);
+                let (qa1, d1) = (j.qpos_adr[j1], j.dof_adr[j1]);
+                let mut jac = vec![0.0; nv];
+                jac[d1] = 1.0;
+                let mut da = dof_w[d1];
+                let cpos = match j2 {
+                    Some(j2) => {
+                        let (qa2, d2) = (j.qpos_adr[j2], j.dof_adr[j2]);
+                        let dif = data.qpos[qa2] - model.qpos0[qa2];
+                        let c = &dat;
+                        let deriv = c[1]
+                            + 2.0 * c[2] * dif
+                            + 3.0 * c[3] * dif * dif
+                            + 4.0 * c[4] * dif * dif * dif;
+                        jac[d2] += -deriv;
+                        da += dof_w[d2];
+                        data.qpos[qa1]
+                            - model.qpos0[qa1]
+                            - c[0]
+                            - (c[1] * dif
+                                + c[2] * dif * dif
+                                + c[3] * dif * dif * dif
+                                + c[4] * dif * dif * dif * dif)
+                    }
+                    None => data.qpos[qa1] - model.qpos0[qa1] - dat[0],
+                };
+                rows.push(RowKind::Equality, e, jac, cpos, 0.0, da);
+                None
+            }
+        };
+        group(
+            &mut rows,
+            start,
+            RowKind::Equality,
+            eqs.solref[e],
+            eqs.solimp[e],
+            None,
+        );
+        rows.groups.last_mut().unwrap().imp_pos = imp_pos;
+    }
+
     // ---- Dry friction in joints ----
-    let j = &model.joints;
     for jnt in 0..model.njoints() {
         if j.frictionloss[jnt] <= 0.0 {
             continue;
@@ -543,7 +733,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             -sr[1] / si[1].max(MINVAL)
         };
         let i = g.start;
-        let imp = impedance(&si, rows.pos[i] - rows.margin[i]);
+        let imp = impedance(&si, g.imp_pos.unwrap_or(rows.pos[i] - rows.margin[i]));
         let r_base = ((1.0 - imp) * rows.diag_a[i] / imp).max(MINVAL);
         // Per-row R and spring stiffness (friction directions have no spring).
         let mut rk = vec![
@@ -559,6 +749,12 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
         ];
         let ratio = opts.impratio;
         match g.kind {
+            RowKind::Equality => {
+                // Each row its own weight (a weld's rotation rows use rotational inertia).
+                for (k, x) in rk.iter_mut().enumerate() {
+                    x.0 = ((1.0 - imp) * rows.diag_a[i + k] / imp).max(MINVAL);
+                }
+            }
             RowKind::Pyramidal => {
                 let con = &mut rows.contacts[g.contact.unwrap()];
                 let mu = if ratio == 1.0 {
@@ -609,7 +805,105 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             rows.aref[row] = -b_damp * vel - kk * imp * (rows.pos[row] - rows.margin[row]);
         }
     }
+    jdot_v(model, data, &mut rows);
     rows
+}
+
+/// Subtract `J̇·v` from the reference acceleration of connect and weld rows (MuJoCo's
+/// `mj_Jdotv`): the anchors' Jacobians change as the bodies move, and without this the
+/// constraint drifts on fast motion.
+fn jdot_v(model: &Model, data: &Data, rows: &mut Rows) {
+    let eqs = &model.equalities;
+    for g in rows.groups.iter().filter(|g| g.kind == RowKind::Equality) {
+        let e = rows.id[g.start];
+        let weld = match eqs.kind[e] {
+            EqualityKind::Connect => false,
+            EqualityKind::Weld => true,
+            EqualityKind::Joint => continue,
+        };
+        let dat = data.eq_data[e];
+        let (b1, b2) = (eqs.obj1[e], eqs.obj2[e].unwrap_or(0));
+        let (a1, a2) = if weld {
+            ([dat[3], dat[4], dat[5]], [dat[0], dat[1], dat[2]])
+        } else {
+            ([dat[0], dat[1], dat[2]], [dat[3], dat[4], dat[5]])
+        };
+        let p1 = add(mat_vec(&quat_to_mat(data.xquat[b1]), a1), data.xpos[b1]);
+        let p2 = add(mat_vec(&quat_to_mat(data.xquat[b2]), a2), data.xpos[b2]);
+        let (jdv1, jrdv1) = jac_dot_v(model, data, b1, p1);
+        let (jdv2, jrdv2) = jac_dot_v(model, data, b2, p2);
+        for k in 0..3 {
+            rows.aref[g.start + k] -= jdv1[k] - jdv2[k];
+        }
+        if weld {
+            let ts = dat[10];
+            let rel = [dat[6], dat[7], dat[8], dat[9]];
+            let q0r = mul_quat(data.xquat[b1], rel);
+            let q1 = data.xquat[b2];
+            let negq1 = [q1[0], -q1[1], -q1[2], -q1[3]];
+            let w1 = [data.cvel[b1][0], data.cvel[b1][1], data.cvel[b1][2]];
+            let w2 = [data.cvel[b2][0], data.cvel[b2][1], data.cvel[b2][2]];
+            let dw = sub(w1, w2);
+            let qdot0r = mul_quat(deriv_quat(data.xquat[b1], w1), rel);
+            let qd1 = deriv_quat(q1, w2);
+            let negqdot1 = [qd1[0], -qd1[1], -qd1[2], -qd1[3]];
+            let t1 = mul_quat(mul_quat_axis(negqdot1, dw), q0r);
+            let t2 = mul_quat(mul_quat_axis(negq1, sub(jrdv1, jrdv2)), q0r);
+            let t3 = mul_quat(mul_quat_axis(negq1, dw), qdot0r);
+            for k in 0..3 {
+                rows.aref[g.start + 3 + k] -= 0.5 * (t1[k + 1] + t2[k + 1] + t3[k + 1]) * ts;
+            }
+        }
+    }
+}
+
+/// `J̇·qvel` (translation at point `p`, rotation) of `body` (MuJoCo's `mj_jacDot`).
+fn jac_dot_v(model: &Model, data: &Data, body: usize, p: Vec3) -> (Vec3, Vec3) {
+    let cv = &data.cvel[body];
+    // Velocity of the point itself.
+    let pvel = add([cv[3], cv[4], cv[5]], cross([cv[0], cv[1], cv[2]], p));
+    let (mut jp, mut jr) = ([0.0; 3], [0.0; 3]);
+    let mut dof = model.body_last_dof(body);
+    while let Some(i) = dof {
+        let b = model.dof_body[i];
+        // Quaternion DOFs (ball, free rotation) turn with the body's own full velocity.
+        let quat_dof = model.body_joints(b).any(|jn| {
+            let (adr, kind) = (model.joints.dof_adr[jn], model.joints.kind[jn]);
+            match kind {
+                JointKind::Ball => (adr..adr + 3).contains(&i),
+                JointKind::Free => (adr + 3..adr + 6).contains(&i),
+                _ => false,
+            }
+        });
+        let cd = if quat_dof {
+            cross_motion(&data.cvel[b], &data.cdof[i])
+        } else {
+            data.cdof_dot[i]
+        };
+        let c = &data.cdof[i];
+        let ang = [cd[0], cd[1], cd[2]];
+        let t = add(
+            add([cd[3], cd[4], cd[5]], cross(ang, p)),
+            cross([c[0], c[1], c[2]], pvel),
+        );
+        let v = data.qvel[i];
+        for k in 0..3 {
+            jr[k] += ang[k] * v;
+            jp[k] += t[k] * v;
+        }
+        dof = model.dof_parent[i];
+    }
+    (jp, jr)
+}
+
+/// MuJoCo's `mju_derivQuat`: time derivative of `q` turning at angular velocity `w`.
+fn deriv_quat(q: [f64; 4], w: Vec3) -> [f64; 4] {
+    [
+        0.5 * (-w[0] * q[1] - w[1] * q[2] - w[2] * q[3]),
+        0.5 * (w[0] * q[0] + w[1] * q[3] - w[2] * q[2]),
+        0.5 * (-w[0] * q[3] + w[1] * q[0] + w[2] * q[1]),
+        0.5 * (w[0] * q[2] - w[1] * q[1] + w[2] * q[0]),
+    ]
 }
 
 /// Hessian blocks of the constraint cost: `(first row, rows, dense rows×rows)`.
@@ -683,6 +977,11 @@ fn evaluate(rows: &Rows, jar: &[f64]) -> (f64, Vec<f64>, Blocks) {
                         }
                     }
                     hess.push((i, dim, hb));
+                }
+            }
+            RowKind::Equality => {
+                for k in g.start..g.start + g.len {
+                    quad(k, &mut cost, &mut force, &mut hess);
                 }
             }
             _ => {
@@ -902,4 +1201,65 @@ pub fn contact_force(rows: &Rows, contact: usize) -> Vec3 {
         add(scale(con.frame[0], fnorm), scale(con.frame[1], ft[0])),
         scale(con.frame[2], ft[1]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{BodyDesc, JointKind, Model, Solver, WORLD};
+    use crate::{Data, step};
+
+    fn block(pos: [f64; 3]) -> BodyDesc {
+        BodyDesc {
+            pos,
+            mass: 1.0,
+            inertia: [0.01; 3],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_connect_holds_a_free_block_like_a_pendulum() {
+        let mut m = Model::new(0.002);
+        m.solver = Solver::Constraint(Default::default());
+        let b = m.add_body("block", WORLD, block([0.0; 3]));
+        m.add_joint(b, JointKind::Free, [0.0, 0.0, 1.0]);
+        m.qpos0[..3].copy_from_slice(&[0.3, 0.0, 1.0]); // free joints start at qpos0
+        // Hang its corner (-0.3, 0, 0 in its frame) on the world point (0, 0, 1).
+        m.add_connect(b, WORLD, [-0.3, 0.0, 0.0]);
+        let mut d = Data::new(&m);
+        for _ in 0..500 {
+            step(&m, &mut d);
+        }
+        // It swung down, but the corner stayed put.
+        assert!(d.xpos[b][2] < 0.9, "it swings: z = {}", d.xpos[b][2]);
+        let r = crate::math::quat_rotate(d.xquat[b], [-0.3, 0.0, 0.0]);
+        let corner = crate::math::add(d.xpos[b], r);
+        let err = crate::math::sub(corner, [0.0, 0.0, 1.0]);
+        assert!(
+            crate::math::dot(err, err).sqrt() < 2e-3,
+            "corner drifted to {corner:?}"
+        );
+    }
+
+    #[test]
+    fn coupled_joints_turn_together() {
+        let mut m = Model::new(0.002);
+        m.solver = Solver::Constraint(Default::default());
+        let a = m.add_body("a", WORLD, block([0.0, 0.0, 1.0]));
+        let ja = m.add_joint(a, JointKind::Hinge, [0.0, 1.0, 0.0]);
+        let b = m.add_body("b", WORLD, block([1.0, 0.0, 1.0]));
+        let jb = m.add_joint(b, JointKind::Hinge, [0.0, 1.0, 0.0]);
+        m.bodies.ipos[a] = [0.2, 0.0, 0.0]; // only `a` is pulled by gravity
+        m.add_joint_coupling(jb, Some(ja), [0.0, -2.0, 0.0, 0.0, 0.0]);
+        let mut d = Data::new(&m);
+        for _ in 0..300 {
+            step(&m, &mut d);
+        }
+        let (qa, qb) = (d.qpos[0], d.qpos[1]);
+        assert!(qa.abs() > 0.1, "a swings: {qa}");
+        assert!(
+            (qb + 2.0 * qa).abs() < 1e-2 * qa.abs(),
+            "b = -2 a: {qb} vs {qa}"
+        );
+    }
 }
