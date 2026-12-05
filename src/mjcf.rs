@@ -35,7 +35,7 @@ use crate::math::{
     Quat, Vec3, add, cross, dot, quat_from_axis_angle, quat_from_matrix, quat_mul, quat_normalize,
     quat_rotate, scale, sub, sym_eigen,
 };
-use crate::model::{GroundContact, Surface, VisualShape};
+use crate::model::{GeomShape, GroundContact, Surface, VisualShape};
 use crate::{BodyDesc, Data, JointKind, Model, WORLD};
 use roxmltree::Node;
 use std::collections::{BTreeSet, HashMap};
@@ -221,6 +221,9 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     model.gravity = gravity;
     if opts.constraint_solver {
         model.solver = crate::Solver::Constraint(copts);
+        // MuJoCo's rule: a robot's own parts touch each other (except parent and child),
+        // filtered by contype/conaffinity.
+        model.self_collision = true;
     }
     for w in option_warnings {
         b.warn(w);
@@ -625,6 +628,8 @@ impl<'a> Builder<'a, '_> {
             }
         }
         s.margin = self.num(g, class, "margin", 0.0)?;
+        s.contype = self.num(g, class, "contype", 1.0)? as u32;
+        s.conaffinity = self.num(g, class, "conaffinity", 1.0)? as u32;
         if self.num(g, class, "gap", 0.0)? != 0.0 {
             self.warn("geom gap is ignored".into());
         }
@@ -852,41 +857,54 @@ impl<'a> Builder<'a, '_> {
             let surface = self.surface(g, class)?;
             let (s0, g0) = (model.spheres.body.len(), model.geoms.body.len());
             let shapes = self.opts.collision_shapes;
-            match ty {
-                "box" if !moves => {
+            let (r, half) = (s(0), s(1));
+            // Exact for the constraint solver, stand-in spheres for the penalty solver.
+            let exact = match ty {
+                "box" => Some(GeomShape::Box {
+                    half: [s(0), s(1), s(2)],
+                }),
+                "capsule" => Some(GeomShape::Capsule {
+                    radius: r,
+                    half_length: half,
+                }),
+                "cylinder" => Some(GeomShape::Cylinder {
+                    radius: r,
+                    half_length: half,
+                }),
+                _ => None,
+            };
+            use crate::model::UsedBy;
+            match (ty, exact) {
+                ("box", _) if !moves => {
                     model.add_geom_box(body, pos, quat, [s(0), s(1), s(2)]);
                 }
-                _ if !moves => self.warn(format!(
-                    "body '{body_name}': fixed <geom type=\"{ty}\"> is not touchable (only boxes, planes and heightfields are)"
-                )),
-                "sphere" => {
-                    model.add_sphere(body, pos, s(0));
+                ("sphere", _) if !moves => {
+                    let shape = GeomShape::Sphere { radius: r };
+                    model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
                 }
-                "box" if shapes || is_object => {
-                    let half = [s(0), s(1), s(2)];
-                    let r = (0.2 * half.iter().copied().fold(f64::MAX, f64::min)).min(0.01);
-                    model.add_box_points(body, pos, quat, half, r);
-                    if is_object {
-                        // A free box is also something others can rest on and push.
-                        model.add_geom_box(body, pos, quat, half);
+                ("sphere", _) => {
+                    model.add_sphere(body, pos, r);
+                }
+                (_, Some(shape)) if !moves => {
+                    model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
+                }
+                (_, Some(shape)) if shapes || (is_object && ty == "box") => {
+                    let pr = (0.2 * [s(0), s(1), s(2)].into_iter().fold(f64::MAX, f64::min))
+                        .min(0.01);
+                    let g = model.add_shape(body, pos, quat, shape, pr);
+                    if is_object && ty == "box" {
+                        // A free box is also something penalty spheres can rest on and push.
+                        model.geoms.used_by[g] = UsedBy::Both;
                     }
                 }
-                "capsule" | "cylinder" if shapes => {
-                    // A cylinder's flat ends get rounded off.
-                    let (r, half) = (s(0), s(1));
-                    let h = if ty == "capsule" { half } else { (half - r).max(0.0) };
-                    let end = |z: f64| add(pos, quat_rotate(quat, [0.0, 0.0, z]));
-                    if h > 0.0 {
-                        model.add_capsule_points(body, end(-h), end(h), r);
-                    } else {
-                        model.add_sphere(body, pos, r);
-                    }
+                (_, Some(shape)) => {
+                    model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
                 }
-                "ellipsoid" if shapes => {
+                ("ellipsoid", _) if shapes => {
                     self.warn("ellipsoid collisions are approximated by spheres".into());
                     model.add_sphere(body, pos, (s(0) * s(1) * s(2)).cbrt());
                 }
-                "mesh" => self.warn(format!(
+                ("mesh", _) => self.warn(format!(
                     "body '{body_name}': mesh collisions are skipped (spheres, boxes, capsules and cylinders collide)"
                 )),
                 _ => {}

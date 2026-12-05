@@ -90,6 +90,10 @@ pub struct Surface {
     pub solimp: [f64; 5],
     /// Contacts start this far before the surfaces touch (m).
     pub margin: f64,
+    /// MuJoCo's collision filter bits: two shapes can touch if `contype` of either shares a
+    /// bit with `conaffinity` of the other.
+    pub contype: u32,
+    pub conaffinity: u32,
 }
 
 impl Default for Surface {
@@ -101,7 +105,29 @@ impl Default for Surface {
             solref: SOLREF,
             solimp: SOLIMP,
             margin: 0.0,
+            contype: 1,
+            conaffinity: 1,
         }
+    }
+}
+
+/// Which contact solver a collision shape is for. A box, capsule or cylinder on a moving
+/// body is exact for the constraint solver (`Constraint`), and stood in for by spheres for
+/// the penalty solver and GPU (`Penalty`), which only know spheres against boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsedBy {
+    #[default]
+    Both,
+    Penalty,
+    Constraint,
+}
+
+impl UsedBy {
+    pub fn penalty(self) -> bool {
+        self != UsedBy::Constraint
+    }
+    pub fn constraint(self) -> bool {
+        self != UsedBy::Penalty
     }
 }
 
@@ -114,6 +140,7 @@ pub struct Spheres {
     pub radius: Vec<f64>,
     /// How the sphere touches things with the constraint solver (see `Surface`).
     pub surface: Vec<Surface>,
+    pub used_by: Vec<UsedBy>,
 }
 
 /// How contacts and joint limits push back.
@@ -184,11 +211,27 @@ impl Default for GroundContact {
     }
 }
 
-/// Shape of a world geom: something spheres can touch (besides the ground plane).
+/// Shape of a geom. Every solver handles boxes and heightfields; spheres, capsules and
+/// cylinders are for the constraint solver (`UsedBy::Constraint`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeomShape {
     /// A box with these half sizes, centred on the geom frame.
-    Box { half: [f64; 3] },
+    Box {
+        half: [f64; 3],
+    },
+    Sphere {
+        radius: f64,
+    },
+    /// Along the local z axis, centred; `half_length` excludes the round ends (MuJoCo's size).
+    Capsule {
+        radius: f64,
+        half_length: f64,
+    },
+    /// Along the local z axis, centred.
+    Cylinder {
+        radius: f64,
+        half_length: f64,
+    },
     /// A height grid: `heights[iy * nx + ix]` is the surface height at
     /// `(ix · cell, iy · cell)` relative to the geom frame's origin (its rotation is ignored).
     /// Smoothly interpolated in between: for rough or hilly ground. Only on the world body.
@@ -210,8 +253,9 @@ pub struct Geoms {
     pub shape: Vec<GeomShape>,
     /// RGBA colour for the viewer.
     pub rgba: Vec<[f32; 4]>,
-    /// How spheres touch it with the constraint solver.
+    /// How it touches things with the constraint solver.
     pub surface: Vec<Surface>,
+    pub used_by: Vec<UsedBy>,
 }
 
 /// What a visual looks like. Visuals are only drawn, never simulated.
@@ -608,7 +652,78 @@ impl Model {
         g.shape.push(shape);
         g.rgba.push(rgba);
         g.surface.push(Surface::default());
+        g.used_by.push(UsedBy::Both);
         g.body.len() - 1
+    }
+
+    /// Add a solid shape (box, sphere, capsule, cylinder) to `body`, exact for the
+    /// constraint solver (`UsedBy::Constraint`), with stand-in spheres for the penalty
+    /// solver (`UsedBy::Penalty`; `point_radius` is the box corners' radius). Returns the
+    /// geom.
+    pub fn add_shape(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        shape: GeomShape,
+        point_radius: f64,
+    ) -> usize {
+        assert!(body < self.nbody(), "body {body} does not exist");
+        let s0 = self.spheres.body.len();
+        let end = |z: f64| {
+            let p = crate::math::quat_rotate(normalize(quat), [0.0, 0.0, z]);
+            [pos[0] + p[0], pos[1] + p[1], pos[2] + p[2]]
+        };
+        match shape {
+            GeomShape::Box { half } => self.add_box_points(body, pos, quat, half, point_radius),
+            GeomShape::Sphere { radius } => {
+                self.add_sphere(body, pos, radius);
+            }
+            GeomShape::Capsule {
+                radius,
+                half_length,
+            } => {
+                self.add_capsule_points(body, end(-half_length), end(half_length), radius);
+            }
+            GeomShape::Cylinder {
+                radius,
+                half_length,
+            } => {
+                // The flat ends get rounded off.
+                let h = (half_length - radius).max(0.0);
+                if h > 0.0 {
+                    self.add_capsule_points(body, end(-h), end(h), radius);
+                } else {
+                    self.add_sphere(body, pos, radius);
+                }
+            }
+            GeomShape::Heightfield { .. } => panic!("use add_heightfield"),
+        }
+        self.only_for(s0, UsedBy::Penalty);
+        let g = self.push_geom(body, pos, quat, shape, [0.6, 0.6, 0.6, 1.0]);
+        self.geoms.used_by[g] = UsedBy::Constraint;
+        g
+    }
+
+    /// Add a geom to `body` with no stand-in spheres, for the solvers in `used_by`
+    /// (spheres, capsules and cylinders only work with the constraint solver).
+    pub fn add_geom(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        shape: GeomShape,
+        used_by: UsedBy,
+    ) -> usize {
+        assert!(body < self.nbody(), "body {body} does not exist");
+        let g = self.push_geom(body, pos, quat, shape, [0.6, 0.6, 0.6, 1.0]);
+        self.geoms.used_by[g] = used_by;
+        g
+    }
+
+    /// Mark spheres `from..` as used by one solver only.
+    pub fn only_for(&mut self, from: usize, used_by: UsedBy) {
+        self.spheres.used_by[from..].fill(used_by);
     }
 
     /// Make a box-shaped part of `body` touch things: a contact sphere of radius `r` in each
@@ -669,6 +784,7 @@ impl Model {
         self.spheres.pos.push(pos);
         self.spheres.radius.push(radius);
         self.spheres.surface.push(Surface::default());
+        self.spheres.used_by.push(UsedBy::Both);
         self.spheres.body.len() - 1
     }
 

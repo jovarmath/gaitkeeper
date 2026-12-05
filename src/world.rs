@@ -155,6 +155,9 @@ pub fn add_crate(model: &mut Model, name: &str, pos: [f64; 3], half: [f64; 3], m
     ];
     let body = free_body(model, name, pos, mass, inertia);
     let id = [1.0, 0.0, 0.0, 0.0];
+    // Corner spheres for the penalty solver; the box itself for both (others push it, and
+    // the constraint solver uses it exactly).
+    let s0 = model.spheres.body.len();
     model.add_box_points(
         body,
         [0.0; 3],
@@ -162,6 +165,7 @@ pub fn add_crate(model: &mut Model, name: &str, pos: [f64; 3], half: [f64; 3], m
         half,
         0.01_f64.min(0.2 * half.iter().copied().fold(f64::MAX, f64::min)),
     );
+    model.only_for(s0, crate::model::UsedBy::Penalty);
     model.add_geom_box(body, [0.0; 3], id, half);
     model.add_visual(
         body,
@@ -264,7 +268,7 @@ mod tests {
         let between = |from: usize, to: usize| {
             d.contacts
                 .iter()
-                .filter(|c| model.spheres.body[c.contact.sphere] == from && c.contact.body == to)
+                .filter(|c| c.contact.body == [to, from])
                 .count()
         };
         assert_eq!(

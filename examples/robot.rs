@@ -539,11 +539,20 @@ fn report(sb: &Sandbox) {
     // What the robot is touching (body: what), e.g. to see why it got stuck.
     let mut touching = std::collections::BTreeSet::new();
     for c in &data.contacts {
-        let b = model.spheres.body[c.contact.sphere];
-        let what = match (c.contact.geom, c.contact.other_sphere) {
-            (Some(g), _) => format!("geom {g}"),
-            (_, Some(_)) => model.bodies.name[c.contact.body].clone(),
-            _ => "floor".into(),
+        use gaitkeeper::collision::{Collider, tree_root};
+        // Name the moving side (the robot's if it is one of the two), then what it touches.
+        let [b0, b1] = c.contact.body;
+        let first =
+            b0 != gaitkeeper::WORLD && (tree_root(model, b0) == 1 || b1 == gaitkeeper::WORLD);
+        let (b, other, what) = if first {
+            (b0, b1, c.contact.pair[1])
+        } else {
+            (b1, b0, c.contact.pair[0])
+        };
+        let what = match what {
+            Collider::Ground => "floor".into(),
+            _ if other == gaitkeeper::WORLD => "terrain".into(),
+            _ => model.bodies.name[other].clone(),
         };
         touching.insert(format!("{}: {what}", model.bodies.name[b]));
     }

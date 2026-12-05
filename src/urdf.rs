@@ -23,8 +23,8 @@
 //!
 //! Visual meshes are ignored; the viewer draws bodies, joints and spheres.
 
-use crate::math::{Vec3, add, quat_from_matrix, quat_from_rpy, quat_mul, quat_rotate, sym_eigen};
-use crate::model::{GroundContact, VisualShape};
+use crate::math::{Vec3, quat_from_matrix, quat_from_rpy, quat_mul, quat_rotate, sym_eigen};
+use crate::model::{GeomShape, GroundContact, VisualShape};
 use crate::{BodyDesc, JointKind, Model, WORLD};
 use std::collections::HashMap;
 
@@ -370,22 +370,19 @@ fn add_link(
             Some(s) if s.has_tag_name("sphere") => {
                 model.add_sphere(body, o.pos, num_attr(s, "radius")?);
             }
+            // Exact for the constraint solver, stand-in spheres for the penalty solver.
             Some(s) if shapes && s.has_tag_name("box") => {
                 let half = vec3(attr(s, "size")?)?.map(|x| 0.5 * x);
                 let r = (0.2 * half.iter().copied().fold(f64::MAX, f64::min)).min(0.01);
-                model.add_box_points(body, o.pos, o.quat, half, r);
+                model.add_shape(body, o.pos, o.quat, GeomShape::Box { half }, r);
             }
             Some(s) if shapes && s.has_tag_name("cylinder") => {
-                // A row of spheres along the cylinder's z axis (its round side is exact, its
-                // flat ends get rounded off).
                 let (r, len) = (num_attr(s, "radius")?, num_attr(s, "length")?);
-                let h = (0.5 * len - r).max(0.0);
-                let end = |z: f64| add(o.pos, quat_rotate(o.quat, [0.0, 0.0, z]));
-                if h > 0.0 {
-                    model.add_capsule_points(body, end(-h), end(h), r);
-                } else {
-                    model.add_sphere(body, o.pos, r);
-                }
+                let shape = GeomShape::Cylinder {
+                    radius: r,
+                    half_length: 0.5 * len,
+                };
+                model.add_shape(body, o.pos, o.quat, shape, r);
             }
             Some(s) if shapes => warnings.push(format!(
                 "link '{name}': <{}> collision skipped (spheres, boxes and cylinders collide)",

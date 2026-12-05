@@ -86,8 +86,8 @@ pub enum RowKind {
     Elliptic,
 }
 
-/// A contact in MuJoCo's form: body 2 (the sphere's) is pushed along `frame[0]` away from
-/// body 1, `dist < 0` when they overlap, `pos` is halfway between the surfaces.
+/// A contact in MuJoCo's form: body 2 is pushed along `frame[0]` away from body 1,
+/// `dist < 0` when they overlap, `pos` is halfway between the surfaces.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConContact {
     pub body: [usize; 2],
@@ -105,9 +105,6 @@ pub struct ConContact {
     pub solimp: [f64; 5],
     /// Friction coefficient of the regularized cone (MuJoCo's `contact.mu`).
     pub mu: f64,
-    /// Sphere–sphere contacts are ordered as MuJoCo orders geoms (normal from the lower
-    /// sphere index to the higher); `true` when that put the collision's sphere first.
-    pub flipped: bool,
 }
 
 /// A group of rows enforced together: one row, a contact's pyramid or elliptic cone.
@@ -241,9 +238,11 @@ fn dot_n(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// MuJoCo's `mju_makeFrame`: two tangents for a contact normal.
-pub fn make_frame(n: Vec3) -> [Vec3; 3] {
+pub fn make_frame(n: Vec3, tangent: Vec3) -> [Vec3; 3] {
     let n = scale(n, 1.0 / dot(n, n).sqrt());
-    let mut y = if n[1] < 0.5 && n[1] > -0.5 {
+    let mut y = if dot(tangent, tangent) >= 0.25 {
+        tangent
+    } else if n[1] < 0.5 && n[1] > -0.5 {
         [0.0, 1.0, 0.0]
     } else {
         [0.0, 0.0, 1.0]
@@ -333,30 +332,23 @@ fn mix(a: &Surface, b: &Surface) -> Surface {
 
 /// Contacts found by the collision pass (`data.contacts`), in MuJoCo's form.
 fn mujoco_contacts(model: &Model, data: &Data) -> Vec<ConContact> {
-    let sp = &model.spheres;
-    let ground = model.ground.map(|g| g.surface).unwrap_or_default();
+    use crate::collision::Collider;
+    let surface = |c: Collider| match c {
+        Collider::Ground => model.ground.map(|g| g.surface).unwrap_or_default(),
+        Collider::Sphere(s) => model.spheres.surface[s],
+        Collider::Geom(g) => model.geoms.surface[g],
+    };
     data.contacts
         .iter()
         .map(|cf| {
             let c = &cf.contact;
-            let other = match (c.other_sphere, c.geom) {
-                (Some(j), _) => sp.surface[j],
-                (None, Some(g)) => model.geoms.surface[g],
-                _ => ground,
-            };
-            let m = mix(&other, &sp.surface[c.sphere]);
+            let m = mix(&surface(c.pair[0]), &surface(c.pair[1]));
             let f = m.friction.map(|x| x.max(MINMU));
             let dist = c.margin - c.depth;
-            let flipped = c.other_sphere.is_some_and(|j| c.sphere < j);
-            let (body, normal) = if flipped {
-                ([sp.body[c.sphere], c.body], scale(c.normal, -1.0))
-            } else {
-                ([c.body, sp.body[c.sphere]], c.normal)
-            };
             ConContact {
-                body,
-                pos: add(c.pos, scale(c.normal, 0.5 * dist)),
-                frame: make_frame(normal),
+                body: c.body,
+                pos: c.pos,
+                frame: make_frame(c.normal, c.tangent),
                 dist,
                 margin: c.margin,
                 friction: [f[0], f[0], f[1], f[2], f[2]],
@@ -364,7 +356,6 @@ fn mujoco_contacts(model: &Model, data: &Data) -> Vec<ConContact> {
                 solref: m.solref,
                 solimp: m.solimp,
                 mu: f[0],
-                flipped,
             }
         })
         .collect()
@@ -889,7 +880,7 @@ fn cholesky_solve(a: &mut [f64], n: usize, b: &mut [f64]) {
     }
 }
 
-/// After `solve`: the force on each contact's (collision) sphere (world frame), for `data.contacts`
+/// After `solve`: the force on each contact's second shape (`pair[1]`, world frame), for `data.contacts`
 /// (the viewer's arrows and touch sensors).
 pub fn contact_force(rows: &Rows, contact: usize) -> Vec3 {
     let con = &rows.contacts[contact];
@@ -907,10 +898,8 @@ pub fn contact_force(rows: &Rows, contact: usize) -> Vec3 {
         RowKind::Elliptic if g.len >= 3 => (f[0], [f[1], f[2]]),
         _ => (f[0], [0.0; 2]),
     };
-    let f = add(
+    add(
         add(scale(con.frame[0], fnorm), scale(con.frame[1], ft[0])),
         scale(con.frame[2], ft[1]),
-    );
-    // The force on body 2; the collision's sphere is body 1 when flipped.
-    if con.flipped { scale(f, -1.0) } else { f }
+    )
 }

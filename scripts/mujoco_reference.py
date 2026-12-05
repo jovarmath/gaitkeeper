@@ -67,7 +67,7 @@ def contact_reference(m, rng, args):
     d.qvel = rng.normal(size=m.nv) * 0.5
     if m.nu:
         lo, hi = m.actuator_ctrlrange.T
-        d.ctrl = rng.uniform(lo, hi)
+        d.ctrl = rng.uniform(lo, hi) * args.ctrl_scale
     start = dict(qpos=d.qpos.tolist(), qvel=d.qvel.tolist(), ctrl=d.ctrl.tolist())
     samples, checkpoints = [], []
     sample_at = {0, 20, 60, 120, 200, 300, 400}
@@ -117,6 +117,7 @@ def main():
     p.add_argument("--samples", type=int, default=5)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--contact", action="store_true", help="keep contacts and joint limits")
+    p.add_argument("--ctrl-scale", type=float, default=1.0, help="--contact: scale the controls")
     args = p.parse_args()
 
     if args.strip_meshes:

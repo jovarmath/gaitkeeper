@@ -359,6 +359,8 @@ fn log_terrain(st: &mut Static, model: &Model) -> RecordingStreamResult<()> {
                 Transform3D::from_translation(f3(gm.pos[g])),
                 &heightfield_mesh(*nx, *ny, *cell, heights),
             )?,
+            // Drawn with the model's visuals.
+            GeomShape::Sphere { .. } | GeomShape::Capsule { .. } | GeomShape::Cylinder { .. } => {}
         }
     }
     if let Some(g) = model.ground {

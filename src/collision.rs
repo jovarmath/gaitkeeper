@@ -1,36 +1,65 @@
-//! Collision detection: where a collision sphere touches the world.
+//! Collision detection: where things touch.
 //!
-//! Every contact is a sphere against something: the ground plane, a box, a heightfield, or
-//! another sphere (see `sphere_pairs` for which spheres touch each other).
-//! A contact is a point on the other surface, the surface normal there (pointing out of it,
-//! towards the sphere), and how deep the sphere has sunk in.
+//! For the penalty solver (and the GPU) every contact is a collision sphere against
+//! something: the ground plane, a box, a heightfield, or another sphere (see
+//! `sphere_pairs`). The GPU shader (`gpu.rs`) has the same functions in WGSL; keep them in
+//! sync.
 //!
-//! The GPU shader (`gpu.rs`) has the same functions in WGSL; keep them in sync.
+//! For the constraint solver (`shape_contacts`) any two shapes touch as in MuJoCo: the
+//! ground, spheres, and geoms (boxes, capsules, cylinders), with MuJoCo's own collision
+//! functions (`narrowphase`) and its rules for which pairs can touch.
 
 use crate::math::{Vec3, add, dot, quat_rotate, scale, sub};
 use crate::model::GeomShape;
+use crate::narrowphase;
 use crate::{Data, Model, WORLD};
 
-/// One sphere touching one thing.
+/// Something that can touch things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Collider {
+    Ground,
+    /// A collision sphere (`model.spheres`).
+    Sphere(usize),
+    /// A geom (`model.geoms`): box, heightfield, capsule, ...
+    Geom(usize),
+}
+
+/// Two things touching at one point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Contact {
-    /// The collision sphere.
-    pub sphere: usize,
-    /// The body of the thing touched (`WORLD` for the ground and terrain).
-    pub body: usize,
-    /// The geom touched, `None` for the ground plane or another sphere.
-    pub geom: Option<usize>,
-    /// The other sphere, for sphere–sphere contact (it is on `body`).
-    pub other_sphere: Option<usize>,
-    /// Contact point, on the other surface (world frame).
+    /// What touches: the normal points from `pair[0]` towards `pair[1]`. For the penalty
+    /// solver `pair[1]` is always a collision sphere (see `Contact::sphere`).
+    pub pair: [Collider; 2],
+    /// Their bodies (`WORLD` for the ground and terrain).
+    pub body: [usize; 2],
+    /// Contact point (world frame). Penalty solver: on `pair[0]`'s surface; constraint
+    /// solver: midway between the two surfaces, as MuJoCo.
     pub pos: Vec3,
-    /// Unit surface normal at `pos`, pointing towards the sphere.
+    /// Unit surface normal, from `pair[0]` towards `pair[1]`.
     pub normal: Vec3,
     /// How far the sphere has sunk in (> 0), counting the pair's `margin`: with a margin
     /// the contact starts before the surfaces touch (`depth − margin` is the real overlap).
     pub depth: f64,
     /// The pair's contact margin (constraint solver; 0 by default).
     pub margin: f64,
+    /// Second axis of the contact frame when the shapes fix one (along a capsule lying on
+    /// the ground), else zero.
+    pub tangent: Vec3,
+}
+
+impl Contact {
+    /// The collision sphere of a penalty contact (`pair[1]`).
+    pub fn sphere(&self) -> usize {
+        match self.pair[1] {
+            Collider::Sphere(s) => s,
+            other => panic!("not a sphere contact: {other:?}"),
+        }
+    }
+
+    /// Is `body` one of the two touching?
+    pub fn involves(&self, body: usize) -> bool {
+        self.body.contains(&body)
+    }
 }
 
 /// A raw sphere–shape hit: (point on the surface, normal, depth).
@@ -176,10 +205,8 @@ pub fn tree_root(model: &Model, mut body: usize) -> usize {
 pub fn sphere_pairs(model: &Model) -> Vec<(usize, usize)> {
     let sp = &model.spheres;
     let parent = &model.bodies.parent;
-    let ok: Vec<bool> = sp
-        .body
-        .iter()
-        .map(|b| !model.geoms.body.contains(b))
+    let ok: Vec<bool> = (0..sp.body.len())
+        .map(|s| sp.used_by[s].penalty() && !has_penalty_geom(model, sp.body[s]))
         .collect();
     let root: Vec<usize> = sp.body.iter().map(|&b| tree_root(model, b)).collect();
     let moves = |b: usize| model.body_last_dof(b).is_some();
@@ -205,7 +232,13 @@ pub fn sphere_pairs(model: &Model) -> Vec<(usize, usize)> {
 /// When both are objects (both have geoms, like two crates), only one direction counts:
 /// otherwise each would touch the other twice (corners on box, both ways), doubling friction.
 pub fn pair_allowed(model: &Model, a: usize, b: usize) -> bool {
-    a != b && !(b != WORLD && a < b && model.geoms.body.contains(&a))
+    a != b && !(b != WORLD && a < b && has_penalty_geom(model, a))
+}
+
+/// Does `body` carry a geom the penalty solver uses (an object's box)?
+pub fn has_penalty_geom(model: &Model, body: usize) -> bool {
+    let gm = &model.geoms;
+    (0..gm.body.len()).any(|g| gm.body[g] == body && gm.used_by[g].penalty())
 }
 
 /// Call `f` for every contact of collision sphere `s`. Needs body poses (`fwd_position`).
@@ -217,27 +250,31 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
     let r = sp.radius[s];
     let own_margin = sp.surface[s].margin;
     // With a margin m the contact starts m before touching: test a sphere m bigger.
-    let mut emit = |b: usize, geom: Option<usize>, margin: f64, hit: Option<Hit>| {
+    let mut emit = |b: usize, other: Collider, margin: f64, hit: Option<Hit>| {
         if let Some((pos, normal, depth)) = hit {
             f(Contact {
-                sphere: s,
-                body: b,
-                geom,
-                other_sphere: None,
+                pair: [other, Collider::Sphere(s)],
+                body: [b, body],
                 pos,
                 normal,
                 depth,
                 margin,
+                tangent: [0.0; 3],
             });
         }
     };
     if let Some(g) = model.ground {
         let m = own_margin + g.surface.margin;
-        emit(WORLD, None, m, sphere_plane(center, r + m, g.height));
+        emit(
+            WORLD,
+            Collider::Ground,
+            m,
+            sphere_plane(center, r + m, g.height),
+        );
     }
     let gm = &model.geoms;
     for g in 0..gm.body.len() {
-        if !pair_allowed(model, body, gm.body[g]) {
+        if !gm.used_by[g].penalty() || !pair_allowed(model, body, gm.body[g]) {
             continue;
         }
         let (pos, quat) = geom_pose(model, data, g);
@@ -251,8 +288,253 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
                 cell,
                 heights,
             } => sphere_heightfield(center, r, pos, *nx, *ny, *cell, heights),
+            _ => None, // constraint-solver shapes
         };
-        emit(gm.body[g], Some(g), m, hit);
+        emit(gm.body[g], Collider::Geom(g), m, hit);
+    }
+}
+
+/// A shape for `shape_contacts`.
+struct Shape {
+    what: Collider,
+    body: usize,
+    prim: Option<narrowphase::Prim>,
+    surface: crate::Surface,
+}
+
+/// The body that `body` moves with: itself if it has a joint, else its parent's (MuJoCo's
+/// `body_weldid`; `WORLD` for anything fixed to the world).
+pub fn weld_ids(model: &Model) -> Vec<usize> {
+    let mut has_joint = vec![false; model.nbody()];
+    for &b in &model.joints.body {
+        has_joint[b] = true;
+    }
+    let mut weld = vec![WORLD; model.nbody()];
+    for b in 1..model.nbody() {
+        weld[b] = if has_joint[b] {
+            b
+        } else {
+            weld[model.bodies.parent[b].unwrap_or(WORLD)]
+        };
+    }
+    weld
+}
+
+/// Every contact for the constraint solver, as MuJoCo finds them (see `narrowphase`):
+/// - every pair of shapes (the ground, spheres, geoms), except two on bodies welded
+///   together or both fixed, a body and its parent, and pairs whose `contype`/`conaffinity`
+///   bits do not match; shapes of one robot only with `model.self_collision`;
+/// - ordered as MuJoCo orders them (by kind, then body), so the normal points the same way;
+/// - margins add; `pos` is midway between the surfaces.
+///
+/// Heightfields are touched by sample points (sphere centres, capsule ends, box corners),
+/// not MuJoCo's prism collision. Needs body poses (`fwd_position`).
+pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
+    use narrowphase::{Kind, Prim, quat_to_mat};
+    let mut shapes = Vec::new();
+    if let Some(g) = model.ground {
+        shapes.push(Shape {
+            what: Collider::Ground,
+            body: WORLD,
+            prim: Some(Prim {
+                kind: Kind::Plane,
+                pos: [0.0, 0.0, g.height],
+                mat: quat_to_mat([1.0, 0.0, 0.0, 0.0]),
+                size: [0.0; 3],
+            }),
+            surface: g.surface,
+        });
+    }
+    let sp = &model.spheres;
+    for s in (0..sp.body.len()).filter(|&s| sp.used_by[s].constraint()) {
+        let b = sp.body[s];
+        shapes.push(Shape {
+            what: Collider::Sphere(s),
+            body: b,
+            prim: Some(Prim {
+                kind: Kind::Sphere,
+                pos: add(data.xpos[b], quat_rotate(data.xquat[b], sp.pos[s])),
+                mat: quat_to_mat(data.xquat[b]),
+                size: [sp.radius[s], 0.0, 0.0],
+            }),
+            surface: sp.surface[s],
+        });
+    }
+    let gm = &model.geoms;
+    for g in (0..gm.body.len()).filter(|&g| gm.used_by[g].constraint()) {
+        let (pos, quat) = geom_pose(model, data, g);
+        let (kind, size) = match gm.shape[g] {
+            GeomShape::Box { half } => (Kind::Box, half),
+            GeomShape::Sphere { radius } => (Kind::Sphere, [radius, 0.0, 0.0]),
+            GeomShape::Capsule {
+                radius,
+                half_length,
+            } => (Kind::Capsule, [radius, half_length, 0.0]),
+            GeomShape::Cylinder {
+                radius,
+                half_length,
+            } => (Kind::Cylinder, [radius, half_length, 0.0]),
+            GeomShape::Heightfield { .. } => (Kind::Plane, [0.0; 3]), // marker, see below
+        };
+        let hfield = matches!(gm.shape[g], GeomShape::Heightfield { .. });
+        shapes.push(Shape {
+            what: Collider::Geom(g),
+            body: gm.body[g],
+            prim: (!hfield).then_some(Prim {
+                kind,
+                pos,
+                mat: quat_to_mat(quat),
+                size,
+            }),
+            surface: gm.surface[g],
+        });
+    }
+
+    let weld = weld_ids(model);
+    let moves = |b: usize| model.body_last_dof(b).is_some();
+    let weld_parent = |w: usize| weld[model.bodies.parent[w].unwrap_or(WORLD)];
+    let root: Vec<usize> = (0..model.nbody()).map(|b| tree_root(model, b)).collect();
+    let mut pre = Vec::new();
+    for i in 0..shapes.len() {
+        for j in i + 1..shapes.len() {
+            let (a, b) = (&shapes[i], &shapes[j]);
+            let (wa, wb) = (weld[a.body], weld[b.body]);
+            if wa == wb || !(moves(a.body) || moves(b.body)) {
+                continue;
+            }
+            if wa != WORLD && wb != WORLD && (wa == weld_parent(wb) || wb == weld_parent(wa)) {
+                continue;
+            }
+            if a.body != WORLD
+                && b.body != WORLD
+                && root[a.body] == root[b.body]
+                && !model.self_collision
+            {
+                continue;
+            }
+            let (sa, sb) = (&a.surface, &b.surface);
+            if sa.contype & sb.conaffinity == 0 && sb.contype & sa.conaffinity == 0 {
+                continue;
+            }
+            let margin = sa.margin + sb.margin;
+            match (&a.prim, &b.prim) {
+                (Some(pa), Some(pb)) => {
+                    // MuJoCo's order: lower kind first, then lower body.
+                    let swap = (pa.kind, a.body) > (pb.kind, b.body);
+                    let (s1, p1, s2, p2) = if swap { (b, pb, a, pa) } else { (a, pa, b, pb) };
+                    // Bounding spheres first.
+                    let near = if p1.kind == Kind::Plane {
+                        dot(sub(p2.pos, p1.pos), narrowphase::col(&p1.mat, 2))
+                            <= margin + p2.rbound()
+                    } else {
+                        let r = p1.rbound() + p2.rbound() + margin;
+                        let d = sub(p2.pos, p1.pos);
+                        dot(d, d) <= r * r
+                    };
+                    if !near {
+                        continue;
+                    }
+                    pre.clear();
+                    narrowphase::collide(p1, p2, margin, &mut pre);
+                    // MuJoCo keeps a contact only while `dist < margin`.
+                    for c in pre.iter().filter(|c| c.dist < margin) {
+                        out.push(Contact {
+                            pair: [s1.what, s2.what],
+                            body: [s1.body, s2.body],
+                            pos: c.pos,
+                            normal: c.normal,
+                            depth: margin - c.dist,
+                            margin,
+                            tangent: c.tangent,
+                        });
+                    }
+                }
+                (None, Some(p)) => heightfield_points(model, data, a, b, p, margin, out),
+                (Some(p), None) => heightfield_points(model, data, b, a, p, margin, out),
+                (None, None) => {}
+            }
+        }
+    }
+}
+
+/// A shape against heightfield `hf`: its sample points (see `shape_contacts`).
+fn heightfield_points(
+    model: &Model,
+    data: &Data,
+    hf: &Shape,
+    other: &Shape,
+    p: &narrowphase::Prim,
+    margin: f64,
+    out: &mut Vec<Contact>,
+) {
+    use narrowphase::{Kind, col};
+    let Collider::Geom(g) = hf.what else { return };
+    let GeomShape::Heightfield {
+        nx,
+        ny,
+        cell,
+        heights,
+    } = &model.geoms.shape[g]
+    else {
+        return;
+    };
+    let (origin, _) = geom_pose(model, data, g);
+    let s = p.size;
+    let (r, points): (f64, Vec<Vec3>) = match p.kind {
+        Kind::Sphere => (s[0], vec![p.pos]),
+        Kind::Capsule => {
+            let a = scale(col(&p.mat, 2), s[1]);
+            (s[0], vec![add(p.pos, a), sub(p.pos, a)])
+        }
+        Kind::Box | Kind::Cylinder => {
+            let mut pts = Vec::new();
+            for k in 0..8 {
+                let sg = |bit: usize| if k >> bit & 1 == 1 { 1.0 } else { -1.0 };
+                let local = if p.kind == Kind::Box {
+                    [sg(0) * s[0], sg(1) * s[1], sg(2) * s[2]]
+                } else {
+                    let a = k as f64 * std::f64::consts::FRAC_PI_4;
+                    [s[0] * a.cos(), s[0] * a.sin(), s[1]]
+                };
+                for z in if p.kind == Kind::Box {
+                    [1.0].as_slice()
+                } else {
+                    [1.0, -1.0].as_slice()
+                } {
+                    let l = [local[0], local[1], local[2] * z];
+                    let m = &p.mat;
+                    pts.push(add(
+                        p.pos,
+                        [
+                            m[0] * l[0] + m[1] * l[1] + m[2] * l[2],
+                            m[3] * l[0] + m[4] * l[1] + m[5] * l[2],
+                            m[6] * l[0] + m[7] * l[1] + m[8] * l[2],
+                        ],
+                    ));
+                }
+            }
+            (0.0, pts)
+        }
+        Kind::Plane => return,
+    };
+    for c in points {
+        if let Some((pos, normal, depth)) =
+            sphere_heightfield(c, r + margin, origin, *nx, *ny, *cell, heights)
+        {
+            let dist = margin - depth;
+            if dist >= margin {
+                continue;
+            }
+            out.push(Contact {
+                pair: [hf.what, other.what],
+                body: [hf.body, other.body],
+                pos: add(pos, scale(normal, 0.5 * dist)),
+                normal,
+                depth,
+                margin,
+                tangent: [0.0; 3],
+            });
+        }
     }
 }
 

@@ -1,0 +1,73 @@
+<!-- Boxes, capsules and cylinders on the floor, on a table and on each other (plane, sphere,
+     capsule, cylinder and box pairs; box stacking; a capsule chain that folds onto itself),
+     checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="contact_shapes">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom type="plane" size="5 5 0.1"/>
+    <geom name="table" type="box" pos="1 0 0.1" size="0.3 0.3 0.1"/>
+    <!-- A box tipped onto an edge, and a smaller one across it on top. -->
+    <body name="crate" pos="0 0 0.09" euler="8 4 0">
+      <freejoint/>
+      <geom type="box" size="0.1 0.08 0.06" mass="1"/>
+    </body>
+    <body name="lid" pos="0.01 0.005 0.22" euler="0 0 35">
+      <freejoint/>
+      <geom type="box" size="0.06 0.05 0.03" mass="0.3"/>
+    </body>
+    <!-- A log lying on the floor, a second one crossed on top. -->
+    <body name="log" pos="0 0.5 0.06" euler="0 88 0">
+      <freejoint/>
+      <geom type="capsule" size="0.04 0.2" mass="0.8"/>
+    </body>
+    <body name="log2" pos="0.03 0.5 0.16" euler="88 0 20">
+      <freejoint/>
+      <geom type="capsule" size="0.035 0.15" mass="0.4"/>
+    </body>
+    <!-- A can standing up, a ball dropped on its lid. -->
+    <body name="can" pos="0 -0.5 0.081" euler="1 0 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.09 0.08" mass="0.5"/>
+    </body>
+    <body name="ball" pos="0.01 -0.5 0.2">
+      <freejoint/>
+      <geom type="sphere" size="0.04" mass="0.2"/>
+    </body>
+    <!-- A ball resting against the log. -->
+    <body name="pebble" pos="-0.1 0.43 0.035">
+      <freejoint/>
+      <geom type="sphere" size="0.035" mass="0.1"/>
+    </body>
+    <!-- A pill and a ball on the table, a tipped box landing on a corner. -->
+    <body name="pill" pos="0.9 0.1 0.24" euler="0 80 30">
+      <freejoint/>
+      <geom type="capsule" size="0.03 0.08" mass="0.2"/>
+    </body>
+    <body name="marble" pos="1.25 -0.2 0.25">
+      <freejoint/>
+      <geom type="sphere" size="0.03" mass="0.1"/>
+    </body>
+    <body name="tumbler" pos="1.05 -0.1 0.3" euler="40 30 0">
+      <freejoint/>
+      <geom type="box" size="0.04 0.04 0.04" mass="0.3"/>
+    </body>
+    <!-- A lying cylinder (rim contacts on the floor). -->
+    <body name="roller" pos="-0.5 0 0.06" euler="90 0 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.05 0.1" mass="0.6"/>
+    </body>
+    <!-- A three-link chain hanging off a post: its last link folds onto its first. -->
+    <body name="l1" pos="-1 0 1.0">
+      <joint name="j1" axis="0 1 0" damping="0.05"/>
+      <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.03" mass="0.3"/>
+      <body name="l2" pos="0.25 0 0">
+        <joint name="j2" axis="0 1 0" damping="0.05"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.2" size="0.03" mass="0.3"/>
+        <body name="l3" pos="0 0 -0.2">
+          <joint name="j3" axis="0 1 0" damping="0.05"/>
+          <geom type="capsule" fromto="0 0 0 -0.22 0 0.145" size="0.03" mass="0.3"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

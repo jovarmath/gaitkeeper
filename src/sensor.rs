@@ -406,7 +406,7 @@ fn touch(model: &Model, data: &Data, site: usize) -> f64 {
     let mut total = 0.0;
     for cf in &data.contacts {
         let c = &cf.contact;
-        if model.spheres.body[c.sphere] != b && c.body != b {
+        if !c.involves(b) {
             continue;
         }
         if inside(shape, size, quat_rotate(quat_conj(q), sub(c.pos, p))) {

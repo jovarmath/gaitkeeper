@@ -484,7 +484,7 @@ fn world_layout(model: &Model) -> WorldLayout {
     use crate::model::GeomShape;
     let gm = &model.geoms;
     let statics: Vec<usize> = (0..gm.body.len())
-        .filter(|&g| gm.body[g] == crate::WORLD)
+        .filter(|&g| gm.body[g] == crate::WORLD && gm.used_by[g].penalty())
         .collect();
     let mut data = Vec::new();
     let mut n_boxes = 0;
@@ -773,6 +773,7 @@ fn generate_wgsl(model: &Model) -> String {
     let moving_geom = |a: usize, g: usize| {
         let bb = gm.body[g];
         matches!(gm.shape[g], crate::model::GeomShape::Box { .. })
+            && gm.used_by[g].penalty()
             && bb != crate::WORLD
             && crate::collision::pair_allowed(model, a, bb)
     };
@@ -1304,27 +1305,29 @@ mod tests {
         };
         let d = &all[0];
         let crate_b = model.body_id("crate").unwrap();
-        assert!(touches(&|c| c.geom == Some(0)), "ball on the platform");
-        assert!(touches(&|c| c.geom == Some(1)), "ball on the heightfield");
-        assert!(touches(&|c| c.body == crate_b), "ball on the crate");
+        use crate::collision::Collider;
         assert!(
-            touches(&|c| model.spheres.body[c.sphere] == crate_b && c.body == crate::WORLD),
+            touches(&|c| c.pair[0] == Collider::Geom(0)),
+            "ball on the platform"
+        );
+        assert!(
+            touches(&|c| c.pair[0] == Collider::Geom(1)),
+            "ball on the heightfield"
+        );
+        assert!(touches(&|c| c.body[0] == crate_b), "ball on the crate");
+        assert!(
+            touches(&|c| c.body == [crate::WORLD, crate_b]),
             "crate on the ground"
         );
+        let ball_on_ball = |c: &crate::collision::Contact, b: usize| {
+            matches!(c.pair[0], Collider::Sphere(_)) && c.involves(b)
+        };
         let (bottom, post) = (
             model.body_id("bottom").unwrap(),
             model.body_id("post").unwrap(),
         );
-        assert!(
-            touches(&|c| c.other_sphere.is_some()
-                && (c.body == bottom || model.spheres.body[c.sphere] == bottom)),
-            "ball on a ball"
-        );
-        assert!(
-            touches(&|c| c.other_sphere.is_some()
-                && (c.body == post || model.spheres.body[c.sphere] == post)),
-            "ball on the post"
-        );
+        assert!(touches(&|c| ball_on_ball(c, bottom)), "ball on a ball");
+        assert!(touches(&|c| ball_on_ball(c, post)), "ball on the post");
         let q = d.qpos[model.joints.qpos_adr[model.joint_id("arm").unwrap()]];
         assert!(
             !(0.2..=0.5).contains(&q),

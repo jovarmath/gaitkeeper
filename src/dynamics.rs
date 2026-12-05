@@ -122,7 +122,7 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
         if ct == 0.0 && cn == 0.0 {
             continue;
         }
-        let bodies = [model.spheres.body[cf.contact.sphere], cf.contact.body];
+        let bodies = cf.contact.body;
         for body in bodies {
             let mut i = model.body_last_dof(body);
             while let Some(ii) = i {
@@ -288,16 +288,16 @@ pub fn find_contacts(model: &Model, data: &mut Data) {
         if let Some((pos, normal, depth)) =
             crate::collision::sphere_sphere(ci, sp.radius[i] + margin, cj, sp.radius[j])
         {
+            use crate::collision::Collider;
             data.contacts.push(ContactForce {
                 contact: crate::collision::Contact {
-                    sphere: i,
-                    body: sp.body[j],
-                    geom: None,
-                    other_sphere: Some(j),
+                    pair: [Collider::Sphere(j), Collider::Sphere(i)],
+                    body: [sp.body[j], sp.body[i]],
                     pos,
                     normal,
                     depth,
                     margin,
+                    tangent: [0.0; 3],
                 },
                 force: [0.0; 3],
                 damping: [0.0; 2],
@@ -314,11 +314,11 @@ pub fn find_contacts(model: &Model, data: &mut Data) {
 /// *relative* to the touched body, which gets the equal and opposite force.
 pub fn contact_forces(model: &Model, data: &mut Data) {
     find_contacts(model, data);
-    let sp = &model.spheres;
     let p = model.contact_params();
     for k in 0..data.contacts.len() {
         let c = data.contacts[k].contact;
-        let (a, b, n) = (sp.body[c.sphere], c.body, c.normal);
+        let s = c.sphere();
+        let (a, b, n) = (c.body[1], c.body[0], c.normal);
         // Velocity of the contact point on the sphere's body, relative to the other body.
         let vel = sub(
             point_velocity(&data.cvel[a], c.pos),
@@ -335,11 +335,11 @@ pub fn contact_forces(model: &Model, data: &mut Data) {
         ];
         data.contacts[k].force = force;
         data.contacts[k].damping = damping;
-        data.sphere_force[c.sphere] = add(data.sphere_force[c.sphere], force);
-        let sd = &mut data.sphere_damping[c.sphere];
+        data.sphere_force[s] = add(data.sphere_force[s], force);
+        let sd = &mut data.sphere_damping[s];
         sd[0] += damping[0];
         sd[1] += damping[1];
-        if let Some(j) = c.other_sphere {
+        if let crate::collision::Collider::Sphere(j) = c.pair[0] {
             data.sphere_force[j] = sub(data.sphere_force[j], force);
             data.sphere_damping[j][0] += damping[0];
             data.sphere_damping[j][1] += damping[1];
@@ -395,7 +395,22 @@ pub fn forward(model: &Model, data: &mut Data) {
 /// Contacts and joint limits as MuJoCo-style constraints (see `constraint`): fills
 /// `qfrc_contact` (contacts and limits), `efc`, `qacc_smooth`, and each contact's force.
 fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::ConstraintOptions) {
-    find_contacts(model, data);
+    data.qfrc_contact.fill(0.0);
+    let sp = &model.spheres;
+    for s in 0..sp.body.len() {
+        let body = sp.body[s];
+        data.sphere_xpos[s] = add(data.xpos[body], quat_rotate(data.xquat[body], sp.pos[s]));
+        data.sphere_damping[s] = [0.0; 2];
+    }
+    let mut found = Vec::new();
+    crate::collision::shape_contacts(model, data, &mut found);
+    data.contacts.clear();
+    data.contacts
+        .extend(found.into_iter().map(|contact| ContactForce {
+            contact,
+            force: [0.0; 3],
+            damping: [0.0; 2],
+        }));
     let nv = model.nv();
     // Acceleration without constraints, with the plain mass matrix (as MuJoCo).
     let mut a0: Vec<f64> = (0..nv)
@@ -411,12 +426,15 @@ fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::C
     data.qacc_smooth = a0;
     data.sphere_force.fill([0.0; 3]);
     for k in 0..data.contacts.len() {
+        use crate::collision::Collider;
         let f = crate::constraint::contact_force(&rows, k);
         let c = data.contacts[k].contact;
         data.contacts[k].force = f;
-        data.sphere_force[c.sphere] = add(data.sphere_force[c.sphere], f);
-        if let Some(j) = c.other_sphere {
-            data.sphere_force[j] = sub(data.sphere_force[j], f);
+        if let Collider::Sphere(s) = c.pair[1] {
+            data.sphere_force[s] = add(data.sphere_force[s], f);
+        }
+        if let Collider::Sphere(s) = c.pair[0] {
+            data.sphere_force[s] = sub(data.sphere_force[s], f);
         }
     }
     data.efc = rows;
@@ -439,9 +457,7 @@ pub fn couple_contacts(model: &Model, data: &mut Data) {
     let moving = |b: usize| model.body_last_dof(b).is_some();
     let two_body = |c: &ContactForce| {
         let k = &c.contact;
-        (c.damping[0] != 0.0 || c.damping[1] != 0.0)
-            && moving(model.spheres.body[k.sphere])
-            && moving(k.body)
+        (c.damping[0] != 0.0 || c.damping[1] != 0.0) && moving(k.body[0]) && moving(k.body[1])
     };
     if !data.contacts.iter().any(two_body) {
         return;
@@ -453,7 +469,7 @@ pub fn couple_contacts(model: &Model, data: &mut Data) {
         for cf in data.contacts.iter().filter(|c| two_body(c)) {
             let (c, n) = (cf.contact.pos, cf.contact.normal);
             let [ct, cn] = cf.damping;
-            let (a, b) = (model.spheres.body[cf.contact.sphere], cf.contact.body);
+            let (a, b) = (cf.contact.body[1], cf.contact.body[0]);
             // Acceleration of the contact point on each body, from the current solution.
             let point_acc = |body: usize| {
                 let mut p = [0.0; 3];

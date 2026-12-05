@@ -18,6 +18,16 @@ fn fixture(name: &str) -> (Model, Value) {
     model.joints.range.fill(None);
     model.joints.frictionloss.fill(0.0);
     model.ground = None;
+    model
+        .spheres
+        .surface
+        .iter_mut()
+        .for_each(|s| (s.contype, s.conaffinity) = (0, 0));
+    model
+        .geoms
+        .surface
+        .iter_mut()
+        .for_each(|s| (s.contype, s.conaffinity) = (0, 0));
     let json = std::fs::read_to_string(format!("{dir}{name}.json")).unwrap();
     (model, serde_json::from_str(&json).unwrap())
 }
@@ -115,22 +125,38 @@ fn menagerie_go2_matches_mujoco() {
 /// Contacts and joint limits on: the constraint solver against MuJoCo's own.
 #[test]
 fn contacts_and_limits_match_mujoco() {
-    check_contact("contact");
+    check_contact("contact", 1e-8);
 }
 
 /// condim 4 and 6, priority, solref/solimp, margins, joint friction, limit parameters.
 #[test]
 fn contact_features_match_mujoco_pyramidal() {
-    check_contact("contact_pyramid");
+    check_contact("contact_pyramid", 1e-8);
 }
 
 /// The same with elliptic friction cones and impratio.
 #[test]
 fn contact_features_match_mujoco_elliptic() {
-    check_contact("contact_elliptic");
+    check_contact("contact_elliptic", 1e-8);
 }
 
-fn check_contact(name: &str) {
+/// Boxes, capsules and cylinders: MuJoCo's own collision functions for each pair of shapes.
+#[test]
+fn shape_contacts_match_mujoco() {
+    check_contact("contact_shapes", 1e-8);
+}
+
+/// The Menagerie Go2 dropped on the floor with random motor torques: elliptic cones
+/// (impratio 100), condim 6 feet with priority and their own solimp, joint friction, box
+/// and cylinder links.
+#[test]
+fn go2_on_the_floor_matches_mujoco() {
+    check_contact("go2_floor", 1e-6);
+}
+
+/// `traj_tol`: how far 400 steps may drift. Stiff contact (elliptic cones, impratio 100)
+/// amplifies rounding at every stick/slip switch; the forces themselves must agree to 1e-9.
+fn check_contact(name: &str, traj_tol: f64) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
     let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
     assert!(mjcf.warnings.is_empty(), "{:?}", mjcf.warnings);
@@ -186,5 +212,5 @@ fn check_contact(name: &str) {
         worst_f < 1e-9 && worst_rows < 1e-9,
         "constraint forces differ"
     );
-    assert!(worst_t < 1e-8, "trajectory differs");
+    assert!(worst_t < traj_tol, "trajectory differs");
 }
