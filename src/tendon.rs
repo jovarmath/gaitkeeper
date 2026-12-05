@@ -265,6 +265,7 @@ pub(crate) fn lengths(model: &Model, data: &mut Data) {
         let mut len = 0.0;
         let mut jac = vec![0.0; nv];
         let mut strands: Vec<Vec<Vec3>> = Vec::new();
+        let mut segments: Vec<([usize; 2], [Vec3; 2], f64)> = Vec::new();
         let path = &tn.path[t];
         if tn.is_fixed(t) {
             for e in path {
@@ -333,6 +334,7 @@ pub(crate) fn lengths(model: &Model, data: &mut Data) {
                 };
                 for k in 0..pts.len() - 1 {
                     if bodies[k] != bodies[k + 1] {
+                        segments.push(([bodies[k], bodies[k + 1]], [pts[k], pts[k + 1]], divisor));
                         let dir = normalize3(sub(pts[k + 1], pts[k]));
                         segment(
                             model,
@@ -357,6 +359,7 @@ pub(crate) fn lengths(model: &Model, data: &mut Data) {
         data.ten_length[t] = len;
         data.ten_j[t] = jac;
         data.ten_path[t] = strands;
+        data.ten_segments[t] = segments;
     }
 }
 
@@ -678,19 +681,23 @@ fn wrap_inside(end: &[f64; 4], radius: f64) -> Option<(f64, [f64; 4])> {
 }
 
 /// Tendon springs and dampers into `qfrc_passive` (MuJoCo's `mj_passive`, tendon part).
+/// How far tendon `t` is stretched past its spring's relaxed lengths (signed; 0 within).
+pub(crate) fn spring_stretch(model: &Model, data: &Data, t: usize) -> f64 {
+    let len = data.ten_length[t];
+    let [lo, hi] = model.tendons.spring_length[t].unwrap_or([data.ten_length0[t]; 2]);
+    if len > hi {
+        len - hi
+    } else if len < lo {
+        len - lo
+    } else {
+        0.0
+    }
+}
+
 pub(crate) fn passive(model: &Model, data: &mut Data) {
     let tn = &model.tendons;
     for t in 0..tn.len() {
-        let len = data.ten_length[t];
-        let [lo, hi] = tn.spring_length[t].unwrap_or([data.ten_length0[t]; 2]);
-        let x = if len > hi {
-            len - hi
-        } else if len < lo {
-            len - lo
-        } else {
-            0.0
-        };
-        let spring = -x * tn.stiffness[t];
+        let spring = -spring_stretch(model, data, t) * tn.stiffness[t];
         let damper = -data.ten_velocity[t] * tn.damping[t];
         if spring != 0.0 || damper != 0.0 {
             for (d, j) in data.ten_j[t].iter().enumerate() {

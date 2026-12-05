@@ -63,8 +63,10 @@ pub enum Frame {
     Inertial(usize),
 }
 
-/// What a sensor measures. Vectors are in the world frame unless the name says otherwise
-/// (gyro, velocimeter and accelerometer read in their site's frame, like the real thing).
+/// What a sensor measures, as MuJoCo's sensors of the same names. Vectors are in the
+/// world frame unless the name says otherwise (gyro, velocimeter, accelerometer, force,
+/// torque and magnetometer read in their site's frame, like the real thing); frame
+/// sensors can be given a reference frame instead (`Model::add_sensor_in_frame`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SensorKind {
     /// Position of a hinge or slide joint (rad or m). 1 number.
@@ -75,10 +77,27 @@ pub enum SensorKind {
     BallQuat(usize),
     /// Angular velocity of a ball joint, in the child's frame. 3 numbers.
     BallAngVel(usize),
+    /// Length and lengthening speed of a tendon. 1 number each.
+    TendonPos(usize),
+    TendonVel(usize),
+    /// An actuator's length and velocity (gear × joint position, or tendon length). 1 each.
+    ActuatorPos(usize),
+    ActuatorVel(usize),
     /// An actuator's force in its own units (the joint torque divided by its `gear`). 1 number.
     ActuatorForce(usize),
     /// The total actuator torque/force on a hinge or slide joint. 1 number.
     JointActuatorForce(usize),
+    /// The total actuator force along a tendon. 1 number.
+    TendonActuatorForce(usize),
+    /// A joint's limit (constraint solver): distance from the limit minus its margin, the
+    /// speed towards it and the force holding it; 0 while the limit is inactive. 1 each.
+    JointLimitPos(usize),
+    JointLimitVel(usize),
+    JointLimitForce(usize),
+    /// The same for a tendon's length range.
+    TendonLimitPos(usize),
+    TendonLimitVel(usize),
+    TendonLimitForce(usize),
     /// Position of a frame. 3 numbers.
     FramePos(Frame),
     /// Orientation of a frame, `[w x y z]`. 4 numbers.
@@ -102,11 +121,27 @@ pub enum SensorKind {
     Velocimeter(usize),
     /// An IMU's accelerometer: `FrameLinAcc` in the site's frame (m/s²). 3 numbers.
     Accelerometer(usize),
-    /// Total normal contact force through the site's volume on its body (N, ≥ 0). Make the
-    /// site enclose where the body touches things, e.g. a sphere around a foot. 1 number.
+    /// The model's magnetic field (`Model::magnetic`) in the site's frame. 3 numbers.
+    Magnetometer(usize),
+    /// Distance along the site's z axis to the first thing it sees (other than its own
+    /// body), −1 if nothing. 1 number.
+    Rangefinder(usize),
+    /// Force and torque the site's body gets from its parent (what a force/torque sensor
+    /// between them measures), in the site's frame, torque about the site. 3 numbers each.
+    Force(usize),
+    Torque(usize),
+    /// Total normal contact force on the site's body through the site's volume (N, ≥ 0):
+    /// contacts whose normal, from the contact point, goes through the site. Make the site
+    /// enclose where the body touches things, e.g. a sphere around a foot. 1 number.
     Touch(usize),
-    /// Centre of mass of a body and everything attached below it. 3 numbers.
+    /// Centre of mass, its velocity and the angular momentum about it of a body and
+    /// everything attached below it. 3 numbers each.
     SubtreeCom(usize),
+    SubtreeLinVel(usize),
+    SubtreeAngMom(usize),
+    /// Potential (gravity and springs) and kinetic energy of the whole model. 1 each.
+    PotentialEnergy,
+    KineticEnergy,
     /// Simulation time. 1 number.
     Clock,
 }
@@ -118,9 +153,23 @@ impl SensorKind {
         match self {
             JointPos(_)
             | JointVel(_)
+            | TendonPos(_)
+            | TendonVel(_)
+            | ActuatorPos(_)
+            | ActuatorVel(_)
             | ActuatorForce(_)
             | JointActuatorForce(_)
+            | TendonActuatorForce(_)
+            | JointLimitPos(_)
+            | JointLimitVel(_)
+            | JointLimitForce(_)
+            | TendonLimitPos(_)
+            | TendonLimitVel(_)
+            | TendonLimitForce(_)
+            | Rangefinder(_)
             | Touch(_)
+            | PotentialEnergy
+            | KineticEnergy
             | Clock => 1,
             BallQuat(_) | FrameQuat(_) => 4,
             _ => 3,
@@ -135,6 +184,21 @@ impl SensorKind {
             BallQuat(_) | FrameQuat(_) | FrameXAxis(_) | FrameYAxis(_) | FrameZAxis(_)
         )
     }
+
+    /// Frame sensors that can be read in another frame.
+    fn takes_reference(&self) -> bool {
+        use SensorKind::*;
+        matches!(
+            self,
+            FramePos(_)
+                | FrameQuat(_)
+                | FrameXAxis(_)
+                | FrameYAxis(_)
+                | FrameZAxis(_)
+                | FrameLinVel(_)
+                | FrameAngVel(_)
+        )
+    }
 }
 
 /// The sensors of a model, in the order of `Data::sensordata`.
@@ -144,8 +208,11 @@ pub struct Sensors {
     pub kind: Vec<SensorKind>,
     /// Where each sensor's numbers start in `sensordata`.
     pub adr: Vec<usize>,
-    /// If > 0, readings are clipped to `±cutoff` (touch: to `cutoff`), like a sensor's range.
+    /// If > 0, readings are clipped to `±cutoff` (touch: to at most `cutoff`), like a
+    /// sensor's range.
     pub cutoff: Vec<f64>,
+    /// The frame a frame sensor reads in (`None`: the world).
+    pub reference: Vec<Option<Frame>>,
 }
 
 impl Sensors {
@@ -189,7 +256,12 @@ impl Model {
         let hinge_or_slide =
             |j: usize| matches!(self.joints.kind[j], JointKind::Hinge | JointKind::Slide);
         match kind {
-            JointPos(j) | JointVel(j) | JointActuatorForce(j) => assert!(
+            JointPos(j)
+            | JointVel(j)
+            | JointActuatorForce(j)
+            | JointLimitPos(j)
+            | JointLimitVel(j)
+            | JointLimitForce(j) => assert!(
                 hinge_or_slide(j),
                 "sensor '{name}': needs a hinge or slide joint"
             ),
@@ -197,11 +269,24 @@ impl Model {
                 self.joints.kind[j] == JointKind::Ball,
                 "sensor '{name}': needs a ball joint"
             ),
-            ActuatorForce(a) => assert!(a < self.nu(), "sensor '{name}': no actuator {a}"),
-            Gyro(s) | Velocimeter(s) | Accelerometer(s) | Touch(s) => {
+            ActuatorForce(a) | ActuatorPos(a) | ActuatorVel(a) => {
+                assert!(a < self.nu(), "sensor '{name}': no actuator {a}")
+            }
+            TendonPos(t)
+            | TendonVel(t)
+            | TendonActuatorForce(t)
+            | TendonLimitPos(t)
+            | TendonLimitVel(t)
+            | TendonLimitForce(t) => {
+                assert!(t < self.tendons.len(), "sensor '{name}': no tendon {t}")
+            }
+            Gyro(s) | Velocimeter(s) | Accelerometer(s) | Magnetometer(s) | Rangefinder(s)
+            | Force(s) | Torque(s) | Touch(s) => {
                 assert!(s < self.sites.name.len(), "sensor '{name}': no site {s}")
             }
-            SubtreeCom(b) => assert!(b < self.nbody(), "sensor '{name}': no body {b}"),
+            SubtreeCom(b) | SubtreeLinVel(b) | SubtreeAngMom(b) => {
+                assert!(b < self.nbody(), "sensor '{name}': no body {b}")
+            }
             _ => {}
         }
         let adr = self.sensors.ndata();
@@ -210,7 +295,20 @@ impl Model {
         s.kind.push(kind);
         s.adr.push(adr);
         s.cutoff.push(0.0);
+        s.reference.push(None);
         s.name.len() - 1
+    }
+
+    /// A frame sensor (position, orientation, axes, velocities) that reads in `reference`'s
+    /// frame instead of the world's, e.g. a foot's position relative to the torso.
+    pub fn add_sensor_in_frame(&mut self, name: &str, kind: SensorKind, reference: Frame) -> usize {
+        assert!(
+            kind.takes_reference(),
+            "sensor '{name}': only frame position, orientation, axis and velocity sensors take a reference frame"
+        );
+        let i = self.add_sensor(name, kind);
+        self.sensors.reference[i] = Some(reference);
+        i
     }
 
     pub fn sensor_id(&self, name: &str) -> Option<usize> {
@@ -260,8 +358,17 @@ fn quat_conj(q: Quat) -> Quat {
     [q[0], -q[1], -q[2], -q[3]]
 }
 
-/// Fill `data.sensordata`. Called at the end of `forward`, so everything (`qacc` included)
-/// is up to date.
+/// `Rᵀ v` for a row-major rotation matrix.
+fn mat_t_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
+    [
+        m[0] * v[0] + m[3] * v[1] + m[6] * v[2],
+        m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
+        m[2] * v[0] + m[5] * v[1] + m[8] * v[2],
+    ]
+}
+
+/// Fill `data.sensordata`. Called at the end of `forward`, so everything (`qacc` and the
+/// constraint forces included) is up to date.
 pub fn compute_sensors(model: &Model, data: &mut Data) {
     let s = &model.sensors;
     if s.kind.is_empty() {
@@ -270,12 +377,19 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
     use SensorKind::*;
     // Body accelerations with the actual `qacc` (cacc from the bias pass assumed qacc = 0),
     // only if a sensor needs them. Spatial, at the world origin, gravity included.
-    let needs_acc = s
-        .kind
-        .iter()
-        .any(|k| matches!(k, FrameLinAcc(_) | FrameAngAcc(_) | Accelerometer(_)));
+    let needs_force = s.kind.iter().any(|k| matches!(k, Force(_) | Torque(_)));
+    let needs_acc = needs_force
+        || s.kind
+            .iter()
+            .any(|k| matches!(k, FrameLinAcc(_) | FrameAngAcc(_) | Accelerometer(_)));
     let mut acc = Vec::new();
     if needs_acc {
+        // MuJoCo's qacc: M⁻¹ · (all forces), with damping explicit (the integrator's
+        // implicit damping only shapes the step, not what sensors read).
+        let mut ld = data.qm.clone();
+        crate::dynamics::factor_ld(model, &mut ld);
+        let mut qacc = data.qfrc_total.clone();
+        crate::dynamics::solve_mass_matrix(model, &ld, &mut qacc);
         acc = vec![[0.0; 6]; model.nbody()];
         let g = model.gravity;
         acc[0] = [0.0, 0.0, 0.0, -g[0], -g[1], -g[2]];
@@ -283,11 +397,25 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
             let mut a = acc[model.bodies.parent[body].unwrap()];
             for d in model.body_dofs(body) {
                 sp_add_scaled(&mut a, &data.cdof_dot[d], data.qvel[d]);
-                sp_add_scaled(&mut a, &data.cdof[d], data.qacc[d]);
+                sp_add_scaled(&mut a, &data.cdof[d], qacc[d]);
             }
             acc[body] = a;
         }
     }
+    let cfrc_int = if needs_force {
+        interaction_forces(model, data, &acc)
+    } else {
+        Vec::new()
+    };
+    let needs_subtree = s
+        .kind
+        .iter()
+        .any(|k| matches!(k, SubtreeLinVel(_) | SubtreeAngMom(_)));
+    let subtree = if needs_subtree {
+        subtree_velocity(model, data)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     // Velocity and (classical) acceleration of a point p moving with body b.
     let point_vel = |b: usize, p: Vec3| add(lin(&data.cvel[b]), cross(ang(&data.cvel[b]), p));
     let point_acc = |b: usize, p: Vec3| {
@@ -295,11 +423,29 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
         let w = ang(&data.cvel[b]);
         add(add(lin(a), cross(ang(a), p)), cross(w, point_vel(b, p)))
     };
+    // A constraint row of `kind` for object `id`, if active.
+    let limit_row = |kind: crate::constraint::RowKind, id: usize| {
+        (0..data.efc.len()).find(|&r| data.efc.kind[r] == kind && data.efc.id[r] == id)
+    };
+    let row_vel = |r: usize| {
+        let nv = model.nv();
+        let jac = &data.efc.jac[r * nv..(r + 1) * nv];
+        jac.iter().zip(&data.qvel).map(|(a, b)| a * b).sum::<f64>()
+    };
 
     for i in 0..s.kind.len() {
         let mut out = [0.0f64; 4];
         let kind = s.kind[i];
         let j = &model.joints;
+        let site = |st: usize| {
+            let (b, p, q) = frame_pose(model, data, Frame::Site(st));
+            (b, p, crate::narrowphase::quat_to_mat(q))
+        };
+        let reference = s.reference[i].map(|f| {
+            let (b, p, q) = frame_pose(model, data, f);
+            (b, p, q, crate::narrowphase::quat_to_mat(q))
+        });
+        use crate::constraint::RowKind as RK;
         match kind {
             JointPos(jn) => out[0] = data.qpos[j.qpos_adr[jn]],
             JointVel(jn) => out[0] = data.qvel[j.dof_adr[jn]],
@@ -317,30 +463,88 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
                 let a = j.dof_adr[jn];
                 out[..3].copy_from_slice(&data.qvel[a..a + 3]);
             }
-            ActuatorForce(a) => {
-                out[0] = data.actuator_force[a];
-            }
+            TendonPos(t) => out[0] = data.ten_length[t],
+            TendonVel(t) => out[0] = data.ten_velocity[t],
+            ActuatorPos(a) => out[0] = data.actuator_length[a],
+            ActuatorVel(a) => out[0] = data.actuator_velocity[a],
+            ActuatorForce(a) => out[0] = data.actuator_force[a],
             JointActuatorForce(jn) => out[0] = data.qfrc_actuator[j.dof_adr[jn]],
-            FramePos(f) => out[..3].copy_from_slice(&frame_pose(model, data, f).1),
-            FrameQuat(f) => out = frame_pose(model, data, f).2,
+            TendonActuatorForce(t) => {
+                out[0] = (0..model.nu())
+                    .filter(|&a| model.actuators.tendon[a] == Some(t))
+                    .map(|a| data.actuator_force[a])
+                    .sum();
+            }
+            JointLimitPos(id) | TendonLimitPos(id) => {
+                let rk = if matches!(kind, JointLimitPos(_)) {
+                    RK::Limit
+                } else {
+                    RK::TendonLimit
+                };
+                if let Some(r) = limit_row(rk, id) {
+                    out[0] = data.efc.pos[r] - data.efc.margin[r];
+                }
+            }
+            JointLimitVel(id) | TendonLimitVel(id) => {
+                let rk = if matches!(kind, JointLimitVel(_)) {
+                    RK::Limit
+                } else {
+                    RK::TendonLimit
+                };
+                if let Some(r) = limit_row(rk, id) {
+                    out[0] = row_vel(r);
+                }
+            }
+            JointLimitForce(id) | TendonLimitForce(id) => {
+                let rk = if matches!(kind, JointLimitForce(_)) {
+                    RK::Limit
+                } else {
+                    RK::TendonLimit
+                };
+                if let Some(r) = limit_row(rk, id) {
+                    out[0] = data.efc.force[r];
+                }
+            }
+            FramePos(f) => {
+                let p = frame_pose(model, data, f).1;
+                let v = match reference {
+                    Some((_, pr, _, mr)) => mat_t_vec(&mr, sub(p, pr)),
+                    None => p,
+                };
+                out[..3].copy_from_slice(&v);
+            }
+            FrameQuat(f) => {
+                let q = frame_pose(model, data, f).2;
+                out = match reference {
+                    Some((_, _, qr, _)) => quat_mul(quat_conj(qr), q),
+                    None => q,
+                };
+            }
             FrameXAxis(f) | FrameYAxis(f) | FrameZAxis(f) => {
                 let k = match kind {
                     FrameXAxis(_) => 0,
                     FrameYAxis(_) => 1,
                     _ => 2,
                 };
-                let mut e = [0.0; 3];
-                e[k] = 1.0;
-                let q = frame_pose(model, data, f).2;
-                out[..3].copy_from_slice(&quat_rotate(q, e));
+                let m = crate::narrowphase::quat_to_mat(frame_pose(model, data, f).2);
+                let axis = [m[k], m[3 + k], m[6 + k]];
+                let v = match reference {
+                    Some((_, _, _, mr)) => mat_t_vec(&mr, axis),
+                    None => axis,
+                };
+                out[..3].copy_from_slice(&v);
             }
-            FrameLinVel(f) => {
+            FrameLinVel(f) | FrameAngVel(f) => {
                 let (b, p, _) = frame_pose(model, data, f);
-                out[..3].copy_from_slice(&point_vel(b, p));
-            }
-            FrameAngVel(f) => {
-                let b = frame_pose(model, data, f).0;
-                out[..3].copy_from_slice(&ang(&data.cvel[b]));
+                let (mut w, mut v) = (ang(&data.cvel[b]), point_vel(b, p));
+                if let Some((br, pr, _, mr)) = reference {
+                    let (wr, vr) = (ang(&data.cvel[br]), point_vel(br, pr));
+                    let rel_v = add(sub(v, vr), cross(sub(p, pr), wr));
+                    w = mat_t_vec(&mr, sub(w, wr));
+                    v = mat_t_vec(&mr, rel_v);
+                }
+                let x = if matches!(kind, FrameLinVel(_)) { v } else { w };
+                out[..3].copy_from_slice(&x);
             }
             FrameLinAcc(f) => {
                 let (b, p, _) = frame_pose(model, data, f);
@@ -350,30 +554,46 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
                 let b = frame_pose(model, data, f).0;
                 out[..3].copy_from_slice(&ang(&acc[b]));
             }
-            Gyro(site) | Velocimeter(site) | Accelerometer(site) => {
-                let (b, p, q) = frame_pose(model, data, Frame::Site(site));
+            Gyro(st) | Velocimeter(st) | Accelerometer(st) => {
+                let (b, p, m) = site(st);
                 let world = match kind {
                     Gyro(_) => ang(&data.cvel[b]),
                     Velocimeter(_) => point_vel(b, p),
                     _ => point_acc(b, p),
                 };
-                out[..3].copy_from_slice(&quat_rotate(quat_conj(q), world));
+                out[..3].copy_from_slice(&mat_t_vec(&m, world));
             }
-            Touch(site) => out[0] = touch(model, data, site),
-            SubtreeCom(body) => {
-                let (mut m, mut c) = (0.0, [0.0; 3]);
-                // Bodies come after their parents: the subtree is a run of descendants.
-                for b in body..model.nbody() {
-                    if b == body || is_below(model, b, body) {
-                        m += model.bodies.mass[b];
-                        c = add(c, scale(data.xipos[b], model.bodies.mass[b]));
-                    }
-                }
-                if m > 0.0 {
-                    out[..3].copy_from_slice(&scale(c, 1.0 / m));
+            Magnetometer(st) => {
+                out[..3].copy_from_slice(&mat_t_vec(&site(st).2, model.magnetic));
+            }
+            Rangefinder(st) => {
+                let (b, p, m) = site(st);
+                let z = [m[2], m[5], m[8]];
+                out[0] = crate::ray::cast(model, data, p, z, Some(b)).map_or(-1.0, |h| h.dist);
+            }
+            Force(st) | Torque(st) => {
+                let (b, p, m) = site(st);
+                let f = &cfrc_int[b];
+                let v = if matches!(kind, Force(_)) {
+                    lin(f)
                 } else {
-                    out[..3].copy_from_slice(&data.xipos[body]);
+                    sub(ang(f), cross(p, lin(f)))
+                };
+                out[..3].copy_from_slice(&mat_t_vec(&m, v));
+            }
+            Touch(st) => out[0] = touch(model, data, st),
+            SubtreeCom(body) => out[..3].copy_from_slice(&subtree_com(model, data, body)),
+            SubtreeLinVel(body) => out[..3].copy_from_slice(&subtree.0[body]),
+            SubtreeAngMom(body) => out[..3].copy_from_slice(&subtree.1[body]),
+            PotentialEnergy => out[0] = potential_energy(model, data),
+            KineticEnergy => {
+                let nv = model.nv();
+                let mut e = 0.0;
+                for r in 0..nv {
+                    let mv: f64 = (0..nv).map(|c| data.qm[r * nv + c] * data.qvel[c]).sum();
+                    e += mv * data.qvel[r];
                 }
+                out[0] = 0.5 * e;
             }
             Clock => out[0] = data.time,
         }
@@ -381,11 +601,268 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
         let cut = s.cutoff[i];
         if cut > 0.0 && !kind.is_direction() {
             for x in &mut out[..n] {
-                *x = x.clamp(if matches!(kind, Touch(_)) { 0.0 } else { -cut }, cut);
+                *x = if matches!(kind, Touch(_)) {
+                    x.min(cut)
+                } else {
+                    x.clamp(-cut, cut)
+                };
             }
         }
         data.sensordata[s.adr[i]..s.adr[i] + n].copy_from_slice(&out[..n]);
     }
+}
+
+/// Bodies of a subtree: `body` and everything below it (bodies come after their parents).
+fn subtree_bodies(model: &Model, body: usize) -> impl Iterator<Item = usize> + '_ {
+    (body..model.nbody()).filter(move |&b| b == body || is_below(model, b, body))
+}
+
+fn subtree_com(model: &Model, data: &Data, body: usize) -> Vec3 {
+    let (mut m, mut c) = (0.0, [0.0; 3]);
+    for b in subtree_bodies(model, body) {
+        m += model.bodies.mass[b];
+        c = add(c, scale(data.xipos[b], model.bodies.mass[b]));
+    }
+    if m >= 1e-15 {
+        scale(c, 1.0 / m)
+    } else {
+        data.xipos[body]
+    }
+}
+
+/// Each subtree's centre-of-mass velocity and angular momentum about its centre of mass
+/// (MuJoCo's `mj_subtreeVel`).
+fn subtree_velocity(model: &Model, data: &Data) -> (Vec<Vec3>, Vec<Vec3>) {
+    let nb = model.nbody();
+    let bd = &model.bodies;
+    let mut linvel = vec![[0.0; 3]; nb];
+    let mut angmom = vec![[0.0; 3]; nb];
+    let mut body_vel = vec![[0.0; 3]; nb];
+    let mut mass = bd.mass.clone();
+    let com: Vec<Vec3> = (0..nb).map(|b| subtree_com(model, data, b)).collect();
+    for b in 0..nb {
+        let w = ang(&data.cvel[b]);
+        let v = add(lin(&data.cvel[b]), cross(w, data.xipos[b]));
+        body_vel[b] = v;
+        linvel[b] = scale(v, bd.mass[b]);
+        let m = crate::narrowphase::quat_to_mat(quat_mul(data.xquat[b], bd.iquat[b]));
+        let local = mat_t_vec(&m, w);
+        let l = [0, 1, 2].map(|k| local[k] * bd.inertia[b][k]);
+        angmom[b] = [
+            m[0] * l[0] + m[1] * l[1] + m[2] * l[2],
+            m[3] * l[0] + m[4] * l[1] + m[5] * l[2],
+            m[6] * l[0] + m[7] * l[1] + m[8] * l[2],
+        ];
+    }
+    for b in (0..nb).rev() {
+        if let Some(p) = bd.parent[b] {
+            linvel[p] = add(linvel[p], linvel[b]);
+            mass[p] += mass[b];
+        }
+        linvel[b] = scale(linvel[b], 1.0 / mass[b].max(1e-15));
+    }
+    for b in (1..nb).rev() {
+        let p = bd.parent[b].unwrap();
+        let dx = sub(data.xipos[b], com[b]);
+        let dv = sub(body_vel[b], linvel[b]);
+        angmom[b] = add(angmom[b], cross(dx, scale(dv, bd.mass[b])));
+        angmom[p] = add(angmom[p], angmom[b]);
+        let dx = sub(com[b], com[p]);
+        let dv = scale(sub(linvel[b], linvel[p]), mass[b]);
+        angmom[p] = add(angmom[p], cross(dx, dv));
+    }
+    (linvel, angmom)
+}
+
+/// Gravity and spring potential energy (MuJoCo's `mj_energyPos`).
+pub fn potential_energy(model: &Model, data: &Data) -> f64 {
+    let mut e = 0.0;
+    for b in 1..model.nbody() {
+        e -= model.bodies.mass[b] * dot(model.gravity, data.xipos[b]);
+    }
+    let j = &model.joints;
+    for jnt in 0..model.njoints() {
+        let k = j.stiffness[jnt];
+        if k == 0.0 {
+            continue;
+        }
+        let mut qa = j.qpos_adr[jnt];
+        let q = &data.qpos;
+        match j.kind[jnt] {
+            JointKind::Hinge | JointKind::Slide => {
+                let x = q[qa] - j.springref[jnt];
+                e += 0.5 * k * x * x;
+                continue;
+            }
+            JointKind::Free => {
+                let d = sub(
+                    [q[qa], q[qa + 1], q[qa + 2]],
+                    [model.qpos0[qa], model.qpos0[qa + 1], model.qpos0[qa + 2]],
+                );
+                e += 0.5 * k * dot(d, d);
+                qa += 3;
+            }
+            JointKind::Ball => {}
+        }
+        let quat = |v: &[f64]| quat_normalize([v[qa], v[qa + 1], v[qa + 2], v[qa + 3]]);
+        let d = crate::dynamics::sub_quat(quat(q), quat(&model.qpos0));
+        e += 0.5 * k * dot(d, d);
+    }
+    for t in 0..model.tendons.len() {
+        let x = crate::tendon::spring_stretch(model, data, t);
+        e += 0.5 * model.tendons.stiffness[t] * x * x;
+    }
+    e
+}
+
+/// The spatial force (world origin) each body gets from its parent, given body
+/// accelerations `acc` (MuJoCo's `mj_rnePostConstraint`): what the body's motion needs,
+/// minus the contact, equality and tendon forces acting on it, summed over its subtree.
+fn interaction_forces(model: &Model, data: &Data, acc: &[Spatial]) -> Vec<Spatial> {
+    let nb = model.nbody();
+    let mut ext = vec![[0.0; 6]; nb];
+    // Force `f` and torque `t` (world) acting at point `p` on body `b`, times `sign`.
+    let mut add_ext = |b: usize, p: Vec3, t: Vec3, f: Vec3, sign: f64| {
+        if b == crate::WORLD {
+            return;
+        }
+        let tq = add(t, cross(p, f));
+        for k in 0..3 {
+            ext[b][k] += sign * tq[k];
+            ext[b][3 + k] += sign * f[k];
+        }
+    };
+    let rows = &data.efc;
+    if rows.contacts.is_empty() {
+        // Penalty contacts: the force on the second body.
+        for cf in &data.contacts {
+            let c = &cf.contact;
+            add_ext(c.body[1], c.pos, [0.0; 3], cf.force, 1.0);
+            add_ext(c.body[0], c.pos, [0.0; 3], cf.force, -1.0);
+        }
+    }
+    for (i, con) in rows.contacts.iter().enumerate() {
+        let w = crate::constraint::contact_wrench(rows, i);
+        let fr = &con.frame;
+        let world = |o: usize| {
+            [0, 1, 2].map(|k| fr[0][k] * w[o] + fr[1][k] * w[o + 1] + fr[2][k] * w[o + 2])
+        };
+        let (f, t) = (world(0), world(3));
+        add_ext(con.body[0], con.pos, t, f, -1.0);
+        add_ext(con.body[1], con.pos, t, f, 1.0);
+    }
+    // Equality constraints: connect and weld act on their bodies; tendon couplings pull
+    // along their tendons (below).
+    use crate::constraint::RowKind;
+    use crate::model::EqualityKind;
+    let eq = &model.equalities;
+    let nt = model.tendons.len();
+    let mut ten_frc = vec![0.0; nt];
+    let mut r = 0;
+    while r < rows.len() {
+        if rows.kind[r] != RowKind::Equality {
+            r += 1;
+            continue;
+        }
+        let id = rows.id[r];
+        let d = &data.eq_data[id];
+        match eq.kind[id] {
+            EqualityKind::Connect | EqualityKind::Weld => {
+                let weld = eq.kind[id] == EqualityKind::Weld;
+                let (b1, b2) = (eq.obj1[id], eq.obj2[id].unwrap_or(crate::WORLD));
+                let f = [rows.force[r], rows.force[r + 1], rows.force[r + 2]];
+                let mut t = [0.0; 3];
+                if weld {
+                    let q0 = quat_mul(data.xquat[b1], [d[6], d[7], d[8], d[9]]);
+                    let q1 = data.xquat[b2];
+                    let axis = [rows.force[r + 3], rows.force[r + 4], rows.force[r + 5]];
+                    let q = quat_mul(
+                        quat_mul(q1, [0.0, axis[0], axis[1], axis[2]]),
+                        quat_conj(q0),
+                    );
+                    t = scale([q[1], q[2], q[3]], 0.5 * d[10]);
+                }
+                let local = |o: usize| [d[o], d[o + 1], d[o + 2]];
+                let (o1, o2) = if weld { (3, 0) } else { (0, 3) };
+                let at = |b: usize, o: Vec3| add(data.xpos[b], quat_rotate(data.xquat[b], o));
+                add_ext(b1, at(b1, local(o1)), t, f, 1.0);
+                add_ext(b2, at(b2, local(o2)), t, f, -1.0);
+                r += if weld { 6 } else { 3 };
+            }
+            EqualityKind::Tendon => {
+                let f = rows.force[r];
+                ten_frc[eq.obj1[id]] += f;
+                if let Some(t2) = eq.obj2[id] {
+                    let x = data.ten_length[t2] - data.ten_length0[t2];
+                    let deriv = d[1] + 2.0 * d[2] * x + 3.0 * d[3] * x * x + 4.0 * d[4] * x * x * x;
+                    ten_frc[t2] -= deriv * f;
+                }
+                r += 1;
+            }
+            EqualityKind::Joint => r += 1,
+        }
+    }
+    if nt > 0 {
+        let nv = model.nv();
+        for r in 0..rows.len() {
+            let t = rows.id[r];
+            match rows.kind[r] {
+                RowKind::TendonFriction => ten_frc[t] += rows.force[r],
+                RowKind::TendonLimit => {
+                    // The row's Jacobian is ± the tendon's.
+                    let jac = &rows.jac[r * nv..(r + 1) * nv];
+                    let s: f64 = jac.iter().zip(&data.ten_j[t]).map(|(a, b)| a * b).sum();
+                    ten_frc[t] += s.signum() * rows.force[r];
+                }
+                _ => {}
+            }
+        }
+        let a = &model.actuators;
+        for u in 0..model.nu() {
+            if let Some(t) = a.tendon[u] {
+                ten_frc[t] += data.actuator_force[u] * a.gear[u];
+            }
+        }
+        let tn = &model.tendons;
+        for t in 0..nt {
+            if tn.is_fixed(t) {
+                continue;
+            }
+            ten_frc[t] += -crate::tendon::spring_stretch(model, data, t) * tn.stiffness[t]
+                - data.ten_velocity[t] * tn.damping[t];
+            if ten_frc[t] == 0.0 {
+                continue;
+            }
+            for &([b0, b1], [p0, p1], div) in &data.ten_segments[t] {
+                let d = sub(p1, p0);
+                let n = dot(d, d).sqrt();
+                if n >= 1e-15 {
+                    let f = scale(d, ten_frc[t] / (n * div));
+                    add_ext(b1, p1, [0.0; 3], f, 1.0);
+                    add_ext(b0, p0, [0.0; 3], f, -1.0);
+                }
+            }
+        }
+    }
+    // Forward: the force each body's motion needs, minus what acts on it from outside;
+    // backward: children's forces pass on to their parents.
+    let mut int = vec![[0.0; 6]; nb];
+    for b in 1..nb {
+        let v = &data.cvel[b];
+        let mut f = mat6_mul(&data.cinert[b], &acc[b]);
+        let corr = cross_force(v, &mat6_mul(&data.cinert[b], v));
+        for k in 0..6 {
+            f[k] += corr[k];
+            int[b][k] = f[k] - ext[b][k];
+        }
+    }
+    for b in (1..nb).rev() {
+        let p = model.bodies.parent[b].unwrap();
+        for k in 0..6 {
+            int[p][k] += int[b][k];
+        }
+    }
+    int
 }
 
 fn is_below(model: &Model, mut b: usize, ancestor: usize) -> bool {
@@ -398,8 +875,47 @@ fn is_below(model: &Model, mut b: usize, ancestor: usize) -> bool {
     false
 }
 
-/// Normal force of every contact on the site's body whose point is inside the site.
+/// Touch: with the constraint solver, as MuJoCo (contacts on the site's body whose normal
+/// ray from the contact point passes through the site); with penalty contacts, those whose
+/// point is inside the site.
 fn touch(model: &Model, data: &Data, site: usize) -> f64 {
+    let rows = &data.efc;
+    if rows.contacts.is_empty() {
+        return touch_penalty(model, data, site);
+    }
+    let (b, p, q) = frame_pose(model, data, Frame::Site(site));
+    let m = crate::narrowphase::quat_to_mat(q);
+    let sz = model.sites.size[site];
+    use crate::ray::RayShape;
+    let shape = match model.sites.shape[site] {
+        SiteShape::Sphere => RayShape::Sphere(sz[0]),
+        SiteShape::Capsule => RayShape::Capsule(sz[0], sz[1]),
+        SiteShape::Cylinder => RayShape::Cylinder(sz[0], sz[1]),
+        SiteShape::Box => RayShape::Box(sz),
+        SiteShape::Ellipsoid => RayShape::Ellipsoid(sz),
+    };
+    let mut total = 0.0;
+    for (i, con) in rows.contacts.iter().enumerate() {
+        if con.body[0] != b && con.body[1] != b {
+            continue;
+        }
+        let fnorm = crate::constraint::contact_wrench(rows, i)[0];
+        if fnorm <= 0.0 {
+            continue;
+        }
+        let mut dir = con.frame[0];
+        if b == con.body[1] {
+            dir = scale(dir, -1.0);
+        }
+        if crate::ray::ray_shape(p, &m, shape, con.pos, dir) >= 0.0 {
+            total += fnorm;
+        }
+    }
+    total
+}
+
+/// Normal force of every penalty contact on the site's body whose point is inside the site.
+fn touch_penalty(model: &Model, data: &Data, site: usize) -> f64 {
     let (b, p, q) = frame_pose(model, data, Frame::Site(site));
     let size = model.sites.size[site];
     let shape = model.sites.shape[site];
@@ -436,6 +952,99 @@ mod tests {
     use super::*;
     use crate::model::{BodyDesc, GroundContact, WORLD};
     use crate::{forward, step};
+
+    /// A 2 kg weight hanging from the world on a hinge-free slide, a site at the hinge.
+    fn hanging(stiffness: f64) -> (Model, usize) {
+        let mut m = Model::new(0.001);
+        let b = m.add_body(
+            "weight",
+            WORLD,
+            BodyDesc {
+                mass: 2.0,
+                inertia: [0.01; 3],
+                ..Default::default()
+            },
+        );
+        let j = m.add_joint(b, JointKind::Slide, [0.0, 0.0, 1.0]);
+        m.set_joint_spring(j, stiffness, 0.0);
+        let s = m.add_site(
+            "top",
+            b,
+            [0.0, 0.0, 0.1],
+            [1.0, 0.0, 0.0, 0.0],
+            SiteShape::Sphere,
+            [0.01; 3],
+        );
+        (m, s)
+    }
+
+    #[test]
+    fn spring_oscillates_at_its_natural_frequency() {
+        // m = 2, k = 200: ω = 10 rad/s. Start 1 cm up, no gravity: back at the top after 2π/ω.
+        let (mut m, _) = hanging(200.0);
+        m.gravity = [0.0; 3];
+        m.integrator = crate::model::Integrator::RK4;
+        let mut d = Data::new(&m);
+        d.qpos[0] = 0.01;
+        let period = 2.0 * std::f64::consts::PI / 10.0;
+        let n = (period / m.timestep).round() as usize;
+        for _ in 0..n {
+            step(&m, &mut d);
+        }
+        assert!((d.qpos[0] - 0.01).abs() < 2e-5, "{}", d.qpos[0]);
+        // And the energy sensors see spring energy turn into motion.
+        let pe = m.add_sensor("pe", SensorKind::PotentialEnergy);
+        let ke = m.add_sensor("ke", SensorKind::KineticEnergy);
+        let mut d = Data::new(&m);
+        d.qpos[0] = 0.01;
+        forward(&m, &mut d);
+        let (p, k) = (
+            d.sensordata[m.sensors.adr[pe]],
+            d.sensordata[m.sensors.adr[ke]],
+        );
+        assert!((p - 0.5 * 200.0 * 1e-4).abs() < 1e-12 && k == 0.0);
+    }
+
+    #[test]
+    fn force_sensor_feels_the_weight_it_holds() {
+        // Held still by its spring under gravity: the joint carries m·g, felt in the site frame.
+        let (mut m, s) = hanging(1e4);
+        m.add_sensor("f", SensorKind::Force(s));
+        let mut d = Data::new(&m);
+        d.qpos[0] = -2.0 * 9.81 / 1e4; // spring balances gravity
+        forward(&m, &mut d);
+        let r = d.sensor(&m, "f").unwrap();
+        assert!(r[0].abs() < 1e-9 && r[1].abs() < 1e-9, "{r:?}");
+        assert!((r[2] - 2.0 * 9.81).abs() < 1e-9, "{r:?}");
+    }
+
+    #[test]
+    fn rangefinder_and_relative_frames() {
+        let (mut m, s) = hanging(0.0);
+        m.ground = Some(GroundContact::default());
+        m.gravity = [0.0; 3];
+        // A rangefinder on the weight looking down (its z axis flipped).
+        let down = m.add_site(
+            "eye",
+            1,
+            [0.0; 3],
+            [0.0, 1.0, 0.0, 0.0],
+            SiteShape::Sphere,
+            [0.01; 3],
+        );
+        m.add_sensor("range", SensorKind::Rangefinder(down));
+        m.add_sensor_in_frame(
+            "top_in_body",
+            SensorKind::FramePos(Frame::Site(s)),
+            Frame::Body(1),
+        );
+        let mut d = Data::new(&m);
+        d.qpos[0] = 0.7;
+        forward(&m, &mut d);
+        assert!((d.sensor(&m, "range").unwrap()[0] - 0.7).abs() < 1e-12);
+        let p = d.sensor(&m, "top_in_body").unwrap();
+        assert!((p[2] - 0.1).abs() < 1e-12 && p[0].abs() < 1e-12);
+    }
 
     fn ball(model: &mut Model) -> usize {
         let b = model.add_body(

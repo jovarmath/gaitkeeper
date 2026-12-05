@@ -9,12 +9,13 @@
 //! ```
 //!
 //! What is read, and how it maps:
-//! - `<include>`, `<compiler angle meshdir eulerseq autolimits>`, `<option timestep gravity>`.
+//! - `<include>`, `<compiler angle meshdir eulerseq autolimits>`, `<option timestep gravity
+//!   integrator cone impratio magnetic>`.
 //! - `<default>` classes (nested, with `class` and `childclass`), for every element below.
 //! - `<body pos quat|euler|axisangle|xyaxes|zaxis>` → a body; `<inertial>` (diagonal or full
 //!   inertia) or, without one, mass and inertia computed from the body's geoms like MuJoCo.
 //! - `<joint>` hinge/slide/ball/free and `<freejoint>`: `axis`, `range` (→ soft limits),
-//!   `damping`, `armature`. A joint `pos` moves the body frame onto the joint, which is
+//!   `damping`, `armature`, `stiffness`, `springref`, `frictionloss`. A joint `pos` moves the body frame onto the joint, which is
 //!   exact as long as all joints of a body share one `pos`.
 //! - `<geom>` sphere/capsule/cylinder/box (`size` or `fromto`): if it collides
 //!   (`contype`/`conaffinity`) → contact spheres (see `Model::add_box_points`); if it is in a
@@ -24,13 +25,17 @@
 //! - `<tendon>`: `fixed` (joints) and `spatial` (sites, sphere/cylinder geoms with
 //!   `sidesite`, pulleys) with stiffness, springlength, damping, frictionloss, range and
 //!   their solref/solimp → `Model::tendons`.
-//! - `<actuator>`: `motor` (gear, ctrlrange/forcerange) → `Model::add_motor`, `position`
-//!   (kp, kv) → `Model::add_position_actuator`; on a `tendon` → the tendon versions.
+//! - `<actuator>`: `motor`, `position`, `velocity`, `intvelocity`, `damper`, `cylinder`,
+//!   `muscle` and `general` on a joint or tendon → `Model::add_actuator` (gear, ranges,
+//!   activation dynamics, `damping`/`armature` added to what they drive).
 //! - `<equality>`: `connect`, `weld`, `joint` and `tendon` → `Model::equalities`.
+//! - `<sensor>`: every MuJoCo sensor in `sensor::SensorKind`, with `cutoff` and frame
+//!   sensors' `reftype`/`refname` (a geom's frame becomes a site `geom:<name>`).
 //! - `<keyframe><key>` → `Mjcf::keyframes`.
 //!
 //! The physics is MuJoCo's: `tests/mujoco_match.rs` checks mass matrices, bias forces,
-//! contacts, limits, joint friction, tendons and equality constraints against MuJoCo
+//! contacts, limits, joint friction, tendons, equality constraints, actuators, integrators
+//! and sensors against MuJoCo
 //! itself (with the default constraint solver; `MjcfOptions::constraint_solver = false`
 //! uses this library's penalty contact instead, which ignores equality constraints and
 //! tendon friction and limits). What would change the physics but is not supported
@@ -160,6 +165,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         materials: HashMap::new(),
         named_geoms: HashMap::new(),
         dampratio: Vec::new(),
+        actuator_names: HashMap::new(),
         muscle_fallback: Default::default(),
         opts,
         warnings: BTreeSet::new(),
@@ -194,11 +200,15 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     let mut option_warnings = Vec::new();
     // MuJoCo's default (models built in code default to ImplicitFast).
     let mut integrator = crate::model::Integrator::Euler;
+    let mut magnetic = [0.0, -0.5, 0.0];
     for o in sections("option") {
         match o.attribute("cone") {
             Some("elliptic") => copts.cone = crate::constraint::Cone::Elliptic,
             Some("pyramidal") | None => {}
             Some(c) => return err(format!("option cone '{c}'")),
+        }
+        if let Some(m) = o.attribute("magnetic") {
+            magnetic = vec3(m)?;
         }
         if let Some(r) = o.attribute("impratio") {
             copts.impratio = parse_num(r)?;
@@ -239,6 +249,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     let mut model = Model::new(opts.timestep.unwrap_or(timestep));
     model.gravity = gravity;
     model.integrator = integrator;
+    model.magnetic = magnetic;
     if opts.constraint_solver {
         model.solver = crate::Solver::Constraint(copts);
         // MuJoCo's rule: a robot's own parts touch each other (except parent and child),
@@ -320,6 +331,13 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
             let mass = if w[i] > 1e-15 { 1.0 / w[i] } else { 0.0 };
             let kp = model.actuators.gain[i][0];
             model.actuators.bias[i][2] = -dr * 2.0 * (kp * mass).sqrt();
+        }
+    }
+
+    // ---- Sensors ----
+    for sec in sections("sensor") {
+        for el in sec.children().filter(|n| n.is_element()) {
+            b.sensor(&mut model, el)?;
         }
     }
 
@@ -416,6 +434,8 @@ struct Builder<'a, 'o> {
     materials: HashMap<String, [f32; 4]>,
     /// Position actuators given a damping ratio (filled in once the model is complete).
     dampratio: Vec<(usize, f64)>,
+    /// Actuator names, for sensors.
+    actuator_names: HashMap<String, usize>,
     /// Set when a muscle's length range came from its joint or tendon (warned once).
     muscle_fallback: std::cell::Cell<bool>,
     /// Named geoms (body, pose in the body frame, type, first size), for tendon wrapping.
@@ -728,18 +748,23 @@ impl<'a> Builder<'a, '_> {
         let jnt = model.add_joint(body, kind, axis);
         let name = j.attribute("name").unwrap_or(body_name);
         model.set_joint_name(jnt, name);
+        let unit = if kind == JointKind::Hinge {
+            self.angle
+        } else {
+            1.0
+        };
+        model.set_joint_spring(
+            jnt,
+            self.num(j, class, "stiffness", 0.0)?,
+            unit * self.num(j, class, "springref", 0.0)?,
+        );
         if kind == JointKind::Free {
             return Ok(());
         }
         model.set_joint_damping(jnt, self.num(j, class, "damping", 0.0)?);
         model.set_joint_armature(jnt, self.num(j, class, "armature", 0.0)?);
-        for (key, what) in [
-            ("stiffness", "joint springs (stiffness)"),
-            ("ref", "joint ref"),
-        ] {
-            if self.num(j, class, key, 0.0)? != 0.0 {
-                self.warn(format!("{what} is ignored"));
-            }
+        if self.num(j, class, "ref", 0.0)? != 0.0 {
+            self.warn("joint ref is ignored".into());
         }
         let jj = &mut model.joints;
         jj.frictionloss[jnt] = self.num(j, class, "frictionloss", 0.0)?;
@@ -1567,10 +1592,196 @@ impl<'a> Builder<'a, '_> {
             );
         }
         let i = model.add_actuator(target, desc);
+        if let Some(n) = a.attribute("name") {
+            self.actuator_names.insert(n.to_string(), i);
+        }
         if let Some(dr) = dampratio {
             self.dampratio.push((i, dr));
         }
         Ok(())
+    }
+
+    /// One `<sensor>` element (see `sensor::SensorKind`; unsupported kinds are skipped
+    /// with a warning, so `sensordata` then differs from MuJoCo's layout).
+    fn sensor(&mut self, model: &mut Model, el: Node<'a, 'a>) -> Result<()> {
+        use crate::sensor::SensorKind as S;
+        let tag = el.tag_name().name();
+        let name = el
+            .attribute("name")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{tag}{}", model.sensors.name.len()));
+        let attr = |k: &str| -> Result<&str> {
+            el.attribute(k)
+                .ok_or_else(|| MjcfError(format!("sensor '{name}': needs {k}")))
+        };
+        let site = |k: &str| -> Result<usize> {
+            let n = attr(k)?;
+            model
+                .site_id(n)
+                .ok_or_else(|| MjcfError(format!("sensor '{name}': unknown site '{n}'")))
+        };
+        let joint = || -> Result<usize> {
+            let n = attr("joint")?;
+            model
+                .joint_id(n)
+                .ok_or_else(|| MjcfError(format!("sensor '{name}': unknown joint '{n}'")))
+        };
+        let tendon = || -> Result<usize> {
+            let n = attr("tendon")?;
+            model
+                .tendon_id(n)
+                .ok_or_else(|| MjcfError(format!("sensor '{name}': unknown tendon '{n}'")))
+        };
+        let actuator = || -> Result<usize> {
+            let n = attr("actuator")?;
+            self.actuator_names
+                .get(n)
+                .copied()
+                .ok_or_else(|| MjcfError(format!("sensor '{name}': unknown actuator '{n}'")))
+        };
+        let body = || -> Result<usize> {
+            let n = attr("body")?;
+            model
+                .body_id(n)
+                .ok_or_else(|| MjcfError(format!("sensor '{name}': unknown body '{n}'")))
+        };
+        let kind = match tag {
+            "touch" => S::Touch(site("site")?),
+            "accelerometer" => S::Accelerometer(site("site")?),
+            "velocimeter" => S::Velocimeter(site("site")?),
+            "gyro" => S::Gyro(site("site")?),
+            "force" => S::Force(site("site")?),
+            "torque" => S::Torque(site("site")?),
+            "magnetometer" => S::Magnetometer(site("site")?),
+            "rangefinder" if el.attribute("data").is_none_or(|d| d == "dist") => {
+                S::Rangefinder(site("site")?)
+            }
+            "jointpos" => S::JointPos(joint()?),
+            "jointvel" => S::JointVel(joint()?),
+            "jointactuatorfrc" => S::JointActuatorForce(joint()?),
+            "jointlimitpos" => S::JointLimitPos(joint()?),
+            "jointlimitvel" => S::JointLimitVel(joint()?),
+            "jointlimitfrc" => S::JointLimitForce(joint()?),
+            "ballquat" => S::BallQuat(joint()?),
+            "ballangvel" => S::BallAngVel(joint()?),
+            "tendonpos" => S::TendonPos(tendon()?),
+            "tendonvel" => S::TendonVel(tendon()?),
+            "tendonactuatorfrc" => S::TendonActuatorForce(tendon()?),
+            "tendonlimitpos" => S::TendonLimitPos(tendon()?),
+            "tendonlimitvel" => S::TendonLimitVel(tendon()?),
+            "tendonlimitfrc" => S::TendonLimitForce(tendon()?),
+            "actuatorpos" => S::ActuatorPos(actuator()?),
+            "actuatorvel" => S::ActuatorVel(actuator()?),
+            "actuatorfrc" => S::ActuatorForce(actuator()?),
+            "subtreecom" => S::SubtreeCom(body()?),
+            "subtreelinvel" => S::SubtreeLinVel(body()?),
+            "subtreeangmom" => S::SubtreeAngMom(body()?),
+            "clock" => S::Clock,
+            "e_potential" => S::PotentialEnergy,
+            "e_kinetic" => S::KineticEnergy,
+            "framepos" | "framequat" | "framexaxis" | "frameyaxis" | "framezaxis"
+            | "framelinvel" | "frameangvel" | "framelinacc" | "frameangacc" => {
+                let Some(f) = self.sensor_frame(
+                    model,
+                    &name,
+                    el.attribute("objtype"),
+                    el.attribute("objname"),
+                )?
+                else {
+                    return Ok(());
+                };
+                match tag {
+                    "framepos" => S::FramePos(f),
+                    "framequat" => S::FrameQuat(f),
+                    "framexaxis" => S::FrameXAxis(f),
+                    "frameyaxis" => S::FrameYAxis(f),
+                    "framezaxis" => S::FrameZAxis(f),
+                    "framelinvel" => S::FrameLinVel(f),
+                    "frameangvel" => S::FrameAngVel(f),
+                    "framelinacc" => S::FrameLinAcc(f),
+                    _ => S::FrameAngAcc(f),
+                }
+            }
+            other => {
+                self.warn(format!(
+                    "<{other}> sensors are not supported; sensordata differs from MuJoCo's layout"
+                ));
+                return Ok(());
+            }
+        };
+        for key in ["delay", "interval", "nsample"] {
+            if el
+                .attribute(key)
+                .is_some_and(|v| nums(v).is_ok_and(|v| v.iter().any(|&x| x != 0.0)))
+            {
+                self.warn(format!(
+                    "sensor '{name}': {key} is ignored (readings are immediate)"
+                ));
+            }
+        }
+        let reference = match (el.attribute("reftype"), el.attribute("refname")) {
+            // MuJoCo reads accelerations in the world frame regardless.
+            _ if matches!(tag, "framelinacc" | "frameangacc") => None,
+            (t @ Some(_), n @ Some(_)) => match self.sensor_frame(model, &name, t, n)? {
+                Some(f) => Some(f),
+                None => return Ok(()),
+            },
+            _ => None,
+        };
+        let i = match reference {
+            Some(f) => model.add_sensor_in_frame(&name, kind, f),
+            None => model.add_sensor(&name, kind),
+        };
+        if let Some(c) = el.attribute("cutoff") {
+            model.sensors.cutoff[i] = parse_num(c)?;
+        }
+        Ok(())
+    }
+
+    /// The frame named by a sensor's `objtype`/`objname` (or `reftype`/`refname`). A geom
+    /// gets a site at its pose; cameras are not supported (`None`, warned).
+    fn sensor_frame(
+        &mut self,
+        model: &mut Model,
+        name: &str,
+        objtype: Option<&str>,
+        objname: Option<&str>,
+    ) -> Result<Option<crate::sensor::Frame>> {
+        use crate::sensor::Frame;
+        let (Some(ty), Some(n)) = (objtype, objname) else {
+            return err(format!("sensor '{name}': needs objtype and objname"));
+        };
+        let unknown = || MjcfError(format!("sensor '{name}': unknown {ty} '{n}'"));
+        Ok(Some(match ty {
+            "site" => Frame::Site(model.site_id(n).ok_or_else(unknown)?),
+            "body" => Frame::Inertial(model.body_id(n).ok_or_else(unknown)?),
+            "xbody" => Frame::Body(model.body_id(n).ok_or_else(unknown)?),
+            "geom" => {
+                let site_name = format!("geom:{n}");
+                match model.site_id(&site_name) {
+                    Some(s) => Frame::Site(s),
+                    None => {
+                        let (b, pos, quat, _, _) =
+                            self.named_geoms.get(n).cloned().ok_or_else(unknown)?;
+                        let s = model.add_site(
+                            &site_name,
+                            b,
+                            pos,
+                            quat,
+                            crate::sensor::SiteShape::Sphere,
+                            [0.005; 3],
+                        );
+                        Frame::Site(s)
+                    }
+                }
+            }
+            other => {
+                self.warn(format!(
+                    "sensor '{name}': {other} frames are not supported; skipped"
+                ));
+                return Ok(None);
+            }
+        }))
     }
 
     /// A muscle's length range: its `lengthrange`, else its joint's or tendon's range

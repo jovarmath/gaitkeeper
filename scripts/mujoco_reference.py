@@ -97,6 +97,8 @@ def contact_reference(m, rng, args):
                     ten_length=d.ten_length.tolist(),
                     ten_velocity=d.ten_velocity.tolist(),
                     ten_wrapnum=d.ten_wrapnum.tolist(),
+                    time=float(d.time),
+                    sensordata=d.sensordata.tolist(),
                 )
             )
         if k in check_at:

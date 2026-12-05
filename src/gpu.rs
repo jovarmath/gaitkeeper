@@ -53,6 +53,12 @@ impl GpuBatch {
         if !model.tendons.is_empty() {
             return Err("tendons are not supported on the GPU (use the CPU batch)".into());
         }
+        let jt = &model.joints;
+        if (0..model.njoints()).any(|i| {
+            jt.stiffness[i] != 0.0 && !matches!(jt.kind[i], JointKind::Hinge | JointKind::Slide)
+        }) {
+            return Err("springs in ball and free joints are CPU only".into());
+        }
         if model.integrator == crate::model::Integrator::RK4 {
             return Err("RK4 is not supported on the GPU (use Euler or ImplicitFast)".into());
         }
@@ -739,6 +745,19 @@ fn generate_wgsl(model: &Model) -> String {
             w2 = num(wl * wl),
             w1 = num(2.0 * wl),
         );
+    }
+
+    // -- Joint springs (hinge and slide; others are refused in `new_async`) --
+    for jnt in 0..model.njoints() {
+        let k = j.stiffness[jnt];
+        if k != 0.0 {
+            let (qa, d) = (j.qpos_adr[jnt], j.dof_adr[jnt]);
+            line!(
+                "x{d} -= {} * (q[{qa}] - {});",
+                num(k),
+                num(j.springref[jnt])
+            );
+        }
     }
 
     // -- Joint damping, implicit: force -c·v, and c·dt added to the matrix --

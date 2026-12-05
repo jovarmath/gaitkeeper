@@ -1250,6 +1250,27 @@ fn cholesky_solve(a: &mut [f64], n: usize, b: &mut [f64]) {
     }
 }
 
+/// After `solve`: contact `contact`'s force and torque in its own frame (normal, two
+/// tangents, twist, two rolls), as MuJoCo's `mj_contactForce`; zero if it has no rows.
+pub fn contact_wrench(rows: &Rows, contact: usize) -> [f64; 6] {
+    let mut out = [0.0; 6];
+    let con = &rows.contacts[contact];
+    let Some(g) = rows.groups.iter().find(|g| g.contact == Some(contact)) else {
+        return out;
+    };
+    let f = &rows.force[g.start..g.start + g.len];
+    match g.kind {
+        RowKind::Pyramidal => {
+            out[0] = f.iter().sum();
+            for i in 0..con.dim - 1 {
+                out[i + 1] = (f[2 * i] - f[2 * i + 1]) * con.friction[i];
+            }
+        }
+        _ => out[..g.len].copy_from_slice(f),
+    }
+    out
+}
+
 /// After `solve`: the force on each contact's second shape (`pair[1]`, world frame), for `data.contacts`
 /// (the viewer's arrows and touch sensors).
 pub fn contact_force(rows: &Rows, contact: usize) -> Vec3 {

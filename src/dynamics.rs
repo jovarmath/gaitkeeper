@@ -186,8 +186,13 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
 /// `D` is stored on the diagonal. Cost is O(nv · depth²) rather than O(nv³).
 /// Only the lower triangle (DOF and its ancestors) is read.
 pub fn factor_mass_matrix(model: &Model, data: &mut Data) {
+    factor_ld(model, &mut data.qld);
+}
+
+/// Factor a matrix with the mass matrix's sparsity (`nv × nv`, row-major) in place.
+pub(crate) fn factor_ld(model: &Model, h: &mut [f64]) {
     let nv = model.nv();
-    let (h, parent) = (&mut data.qld, &model.dof_parent);
+    let parent = &model.dof_parent;
 
     // Eliminate from the leaves upward: each DOF only touches its ancestors.
     for k in (0..nv).rev() {
@@ -246,6 +251,7 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
         data.qfrc_passive[d] = -model.dof_damping[d] * data.qvel[d];
         data.limit_damping[d] = 0.0;
     }
+    joint_springs(model, data);
     crate::tendon::passive(model, data);
     if matches!(model.solver, crate::model::Solver::Constraint(_)) {
         return; // limits are constraints there
@@ -276,6 +282,57 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
             data.limit_damping[d] = m * 2.0 * w;
         }
     }
+}
+
+/// Joint springs (MuJoCo's `mj_springdamper`): hinges and slides towards `springref`,
+/// ball and free joints towards their `qpos0` pose.
+fn joint_springs(model: &Model, data: &mut Data) {
+    let j = &model.joints;
+    for jnt in 0..model.njoints() {
+        let k = j.stiffness[jnt];
+        if k == 0.0 {
+            continue;
+        }
+        let (mut qa, mut da) = (j.qpos_adr[jnt], j.dof_adr[jnt]);
+        match j.kind[jnt] {
+            JointKind::Hinge | JointKind::Slide => {
+                data.qfrc_passive[da] -= k * (data.qpos[qa] - j.springref[jnt]);
+                continue;
+            }
+            JointKind::Free => {
+                for i in 0..3 {
+                    data.qfrc_passive[da + i] -= k * (data.qpos[qa + i] - model.qpos0[qa + i]);
+                }
+                qa += 3;
+                da += 3;
+            }
+            JointKind::Ball => {}
+        }
+        let dif = sub_quat(quat_at(&data.qpos, qa), quat_at(&model.qpos0, qa));
+        for i in 0..3 {
+            data.qfrc_passive[da + i] -= k * dif[i];
+        }
+    }
+}
+
+fn quat_at(q: &[f64], a: usize) -> Quat {
+    quat_normalize([q[a], q[a + 1], q[a + 2], q[a + 3]])
+}
+
+/// The rotation (as a rotation vector) taking `qb` to `qa` (MuJoCo's `mju_subQuat`).
+pub(crate) fn sub_quat(qa: Quat, qb: Quat) -> Vec3 {
+    let q = quat_mul([qb[0], -qb[1], -qb[2], -qb[3]], qa);
+    let mut axis = [q[1], q[2], q[3]];
+    let s = dot(axis, axis).sqrt();
+    if s < 1e-15 {
+        return [0.0; 3];
+    }
+    axis = scale(axis, 1.0 / s);
+    let mut angle = 2.0 * s.atan2(q[0]);
+    if angle > std::f64::consts::PI {
+        angle -= 2.0 * std::f64::consts::PI;
+    }
+    scale(axis, angle)
 }
 
 /// Joint-limit spring rate ω (1/s): `1 / limit_timeconst`, kept slow enough for the timestep.

@@ -1,0 +1,114 @@
+<mujoco model="sensors">
+  <!-- Every supported sensor against MuJoCo: on a leg in contact with the floor, a dumbbell
+       of two free bodies (a connect; the planar leg touches without friction, which it
+       could not resist sideways), a lid welded on with a ball joint, a pendulum on a
+       limited tendon; joint springs in hinge, ball and free joints. -->
+  <option timestep="0.002" cone="elliptic" magnetic="0.1 -0.4 0.3"/>
+  <worldbody>
+    <geom type="plane" size="5 5 0.1"/>
+    <site name="w_anchor" pos="0 0.85 1.0"/>
+    <site name="w_eye" pos="0.6 -0.8 0.3" euler="-90 0 0"/>
+    <body name="leg" pos="0 0 0.76">
+      <joint name="hip" axis="0 1 0" stiffness="3" springref="20" range="-10 10" damping="0.1"/>
+      <geom name="thigh" type="capsule" fromto="0 0 0 0 0 -0.35" size="0.04"/>
+      <site name="hip_ft" pos="0 0 -0.05" quat="0.9 0.1 0.2 0.1"/>
+      <site name="imu" pos="0.02 0 -0.1" euler="10 20 30"/>
+      <body name="shin" pos="0 0 -0.35">
+        <joint name="knee" axis="0 1 0" range="-15 5" stiffness="1"/>
+        <geom name="calf" type="capsule" fromto="0 0 0 0.05 0 -0.4" size="0.03" condim="1" priority="1"/>
+        <site name="foot" pos="0.05 0 -0.4" size="0.05"/>
+        <site name="ranger" pos="0.05 0 -0.3" euler="180 0 0"/>
+      </body>
+    </body>
+    <body name="ball" pos="0.6 0 0.3">
+      <joint name="ball_free" type="free" stiffness="2"/>
+      <geom name="ballgeom" type="sphere" size="0.08"/>
+      <site name="ball_site" pos="0.02 0 0" size="0.12"/>
+    </body>
+    <body name="box" pos="-0.6 0 0.4">
+      <joint type="free"/>
+      <geom name="boxgeom" type="box" size="0.1 0.08 0.06"/>
+      <site name="box_top" pos="0 0 0.06"/>
+      <body name="lid" pos="0 0 0.1">
+        <joint name="lid_ball" type="ball" stiffness="0.5" damping="0.01"/>
+        <geom type="ellipsoid" size="0.05 0.04 0.03"/>
+        <site name="lid_site" pos="0.01 0 0"/>
+      </body>
+    </body>
+    <body name="pend" pos="0 0.6 1.2">
+      <joint name="swing" axis="1 0 0"/>
+      <geom type="cylinder" fromto="0 0 0 0 0 -0.3" size="0.02"/>
+      <site name="pend_tip" pos="0 0 -0.3"/>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="rope" limited="true" range="0.2 0.29" stiffness="20" damping="0.5" springlength="0.25">
+      <site site="w_anchor"/>
+      <site site="pend_tip"/>
+    </spatial>
+    <fixed name="legsum">
+      <joint joint="hip" coef="1"/>
+      <joint joint="knee" coef="0.5"/>
+    </fixed>
+  </tendon>
+  <equality>
+    <connect body1="box" body2="ball" anchor="0.6 0 0"/>
+    <weld body1="lid" body2="box" solref="0.05 1"/>
+  </equality>
+  <actuator>
+    <motor name="m_hip" joint="hip" gear="10" ctrlrange="-1 1"/>
+    <position name="p_knee" joint="knee" kp="20" ctrlrange="-1 0.1"/>
+    <motor name="m_rope" tendon="rope" ctrlrange="-5 5"/>
+  </actuator>
+  <sensor>
+    <jointpos joint="knee"/>
+    <jointvel joint="knee"/>
+    <ballquat joint="lid_ball"/>
+    <ballangvel joint="lid_ball"/>
+    <tendonpos tendon="rope"/>
+    <tendonvel tendon="legsum"/>
+    <actuatorpos actuator="p_knee"/>
+    <actuatorvel actuator="m_hip"/>
+    <actuatorfrc actuator="p_knee"/>
+    <jointactuatorfrc joint="hip"/>
+    <tendonactuatorfrc tendon="rope"/>
+    <jointlimitpos joint="knee"/>
+    <jointlimitvel joint="knee"/>
+    <jointlimitfrc joint="knee"/>
+    <jointlimitfrc joint="hip"/>
+    <tendonlimitpos tendon="rope"/>
+    <tendonlimitvel tendon="rope"/>
+    <tendonlimitfrc tendon="rope"/>
+    <framepos objtype="geom" objname="calf" reftype="xbody" refname="leg"/>
+    <framepos objtype="site" objname="foot"/>
+    <framequat objtype="body" objname="box" reftype="site" refname="imu"/>
+    <framexaxis objtype="xbody" objname="shin"/>
+    <framezaxis objtype="site" objname="ball_site" reftype="geom" refname="boxgeom"/>
+    <framelinvel objtype="site" objname="foot" reftype="body" refname="leg"/>
+    <frameangvel objtype="xbody" objname="lid" reftype="xbody" refname="box"/>
+    <framelinvel objtype="body" objname="ball"/>
+    <framelinacc objtype="geom" objname="ballgeom"/>
+    <frameangacc objtype="body" objname="shin"/>
+    <accelerometer site="imu" cutoff="50"/>
+    <gyro site="imu"/>
+    <velocimeter site="imu"/>
+    <magnetometer site="imu"/>
+    <rangefinder site="ranger"/>
+    <rangefinder site="w_eye"/>
+    <force site="hip_ft"/>
+    <torque site="hip_ft"/>
+    <force site="lid_site"/>
+    <torque site="lid_site"/>
+    <force site="box_top"/>
+    <torque site="ball_site"/>
+    <touch site="foot"/>
+    <touch site="ball_site" cutoff="5"/>
+    <subtreecom body="leg"/>
+    <subtreelinvel body="box"/>
+    <subtreeangmom body="box"/>
+    <subtreeangmom body="leg"/>
+    <e_potential/>
+    <e_kinetic/>
+    <clock/>
+  </sensor>
+</mujoco>

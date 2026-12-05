@@ -16,6 +16,7 @@ pub mod models;
 pub mod narrowphase;
 #[cfg(feature = "gui")]
 pub mod panel;
+pub mod ray;
 #[cfg(feature = "rl")]
 pub mod rl;
 pub mod sandbox;

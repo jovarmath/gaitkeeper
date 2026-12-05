@@ -12,6 +12,10 @@ pub struct ContactForce {
     pub damping: [f64; 2],
 }
 
+/// A straight piece of a spatial tendon between two bodies: (bodies, end points, pulley
+/// divisor).
+pub type TendonSegment = ([usize; 2], [Vec3; 2], f64);
+
 /// Everything that changes while a simulation runs.
 /// Create one with `Data::new(&model)`; all memory is allocated here, once,
 /// so stepping the simulation never allocates.
@@ -114,6 +118,9 @@ pub struct Data {
     pub ten_j: Vec<Vec<f64>>,
     /// Each spatial tendon's path, as polylines (one per pulley branch), for drawing.
     pub ten_path: Vec<Vec<Vec<Vec3>>>,
+    /// Each spatial tendon's straight pieces between different bodies: (bodies, end
+    /// points, pulley divisor). Its tension pulls along them (force/torque sensors).
+    pub ten_segments: Vec<Vec<TendonSegment>>,
     /// Cached length and `J M⁻¹ Jᵀ` of each tendon at `qpos0` (`tendon::tendon0`).
     pub ten_length0: Vec<f64>,
     pub ten_invweight0: Vec<f64>,
@@ -169,6 +176,7 @@ impl Data {
             ten_velocity: vec![0.0; model.tendons.len()],
             ten_j: vec![vec![0.0; nv]; model.tendons.len()],
             ten_path: vec![Vec::new(); model.tendons.len()],
+            ten_segments: vec![Vec::new(); model.tendons.len()],
             ten_length0: Vec::new(),
             ten_invweight0: Vec::new(),
         }

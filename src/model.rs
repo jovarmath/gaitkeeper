@@ -69,6 +69,12 @@ pub struct Joints {
     pub frictionloss: Vec<f64>,
     pub friction_solref: Vec<[f64; 2]>,
     pub friction_solimp: Vec<[f64; 5]>,
+    /// A spring in the joint (MuJoCo's `stiffness`): N·m/rad for hinges, N/m for slides.
+    /// It pulls a hinge or slide towards `springref`, a ball or free joint towards its
+    /// `qpos0` pose (set with `set_joint_spring`).
+    pub stiffness: Vec<f64>,
+    /// Where a hinge's or slide's spring is relaxed (MuJoCo's `springref`).
+    pub springref: Vec<f64>,
 }
 
 /// MuJoCo's defaults for `solref` and `solimp`.
@@ -527,6 +533,8 @@ pub struct Model {
     pub tendons: crate::tendon::Tendons,
     /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
     pub limit_timeconst: f64,
+    /// The magnetic field magnetometers measure (world frame; MuJoCo's default).
+    pub magnetic: [f64; 3],
     /// How `step` moves time forward (see `Integrator`).
     pub integrator: Integrator,
     /// How contacts and joint limits are resolved (see `Solver`).
@@ -571,6 +579,7 @@ impl Model {
             equalities: Equalities::default(),
             tendons: Default::default(),
             limit_timeconst: 0.02,
+            magnetic: [0.0, -0.5, 0.0],
             integrator: Integrator::ImplicitFast,
             self_collision: false,
             solver: Solver::Penalty,
@@ -780,6 +789,8 @@ impl Model {
         self.joints.frictionloss.push(0.0);
         self.joints.friction_solref.push(SOLREF);
         self.joints.friction_solimp.push(SOLIMP);
+        self.joints.stiffness.push(0.0);
+        self.joints.springref.push(0.0);
         self.joints.kind.push(kind);
         self.joints.body.push(body);
         // This joints value starts where the previous joint ended.
@@ -901,6 +912,14 @@ impl Model {
     /// How `step` integrates (see `Integrator`).
     pub fn set_integrator(&mut self, integrator: Integrator) {
         self.integrator = integrator;
+    }
+
+    /// A spring in joint `jnt`: torque (force) `−stiffness · (q − springref)` for a hinge
+    /// (slide); a ball or free joint is pulled back to its `qpos0` pose (`springref` unused).
+    pub fn set_joint_spring(&mut self, jnt: usize, stiffness: f64, springref: f64) {
+        assert!(stiffness >= 0.0, "stiffness must not be negative");
+        self.joints.stiffness[jnt] = stiffness;
+        self.joints.springref[jnt] = springref;
     }
 
     /// Set the damping of all DOFs of joint `jnt` (N·m·s/rad for hinges).

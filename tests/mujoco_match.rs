@@ -58,6 +58,9 @@ fn set_state(data: &mut Data, s: &Value) {
     if let Some(a) = s.get("act") {
         data.act.copy_from_slice(&vec(a));
     }
+    if let Some(t) = s.get("time") {
+        data.time = t.as_f64().unwrap();
+    }
 }
 
 fn check(name: &str) {
@@ -198,6 +201,15 @@ fn actuators_match_mujoco_rk4() {
     check_contact("actuators_rk4", 1e-8);
 }
 
+/// Every supported sensor (joint, tendon, actuator, limit, frame with reference frames,
+/// IMU, magnetometer, rangefinder, force/torque, touch, subtree, energy, clock), joint
+/// springs in hinge, ball and free joints. The trajectory may drift to 1e-8 when the
+/// dumbbell lands (an impact on elliptic cones amplifies rounding), then settles back.
+#[test]
+fn sensors_match_mujoco() {
+    check_contact("sensors", 1e-7);
+}
+
 /// The Menagerie Go2 dropped on the floor with random motor torques: elliptic cones
 /// (impratio 100), condim 6 feet with priority and their own solimp, joint friction, box
 /// and cylinder links.
@@ -253,6 +265,7 @@ fn check_contact_until(name: &str, traj_tol: f64, until: usize) {
             ("ten_velocity", &data.ten_velocity),
             ("qfrc_passive", &data.qfrc_passive),
             ("qfrc_actuator", &data.qfrc_actuator),
+            ("sensordata", &data.sensordata),
         ] {
             if let Some(v) = s.get(key) {
                 let e = rel_err(ours, &vec(v));

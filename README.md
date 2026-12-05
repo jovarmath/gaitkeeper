@@ -18,7 +18,8 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs and ellipsoids. |
 | `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
 | `src/scene.rs` | The same as text, one item per line (`ball pos=1,0,0.5 radius=0.1`): scene files and `--add`. |
-| `src/sensor.rs` | Sites and sensors (IMU gyro/accelerometer, joint, actuator, frame, touch) into `data.sensordata`. |
+| `src/sensor.rs` | Sites and MuJoCo's sensors (IMU, force/torque, touch, rangefinder, joint, tendon, actuator, frame, energy) into `data.sensordata`. |
+| `src/ray.rs` | Ray casting against the model's shapes (MuJoCo's `mj_ray`). |
 | `src/sandbox.rs` | A running world you change while it runs: add, remove, throw, pause, reset, save. |
 | `src/panel.rs` | A control window for the sandbox, beside the Rerun viewer (`--features gui`). |
 | `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
@@ -255,7 +256,7 @@ The **world** they can touch:
 - **`Solver::Penalty`** (the default for models built in code, and what the GPU runs): the
   springs described next.
 
-`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on eleven scenes
+`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on twelve scenes
 with contacts: falling and stacked balls; sliding and spinning balls and a leg with joint
 friction and limits (pyramidal and elliptic cones); boxes, capsules and cylinders on the
 floor, on a table and on each other, and a chain folding onto itself; cylinders on boxes
@@ -263,7 +264,7 @@ and on each other, a capsule across a cylinder, ellipsoids on the floor, a box a
 a four-bar linkage, welds and coupled joints (equality constraints); an arm and a
 pendulum with tendons (fixed and spatial, wrapping, a pulley, springs, friction, limits,
 a tendon coupling and tendon actuators); every actuator type under Euler, implicitfast
-and RK4; and the Menagerie Go2
+and RK4; every sensor type with joint springs; and the Menagerie Go2
 dropped on the floor. Constraint forces and every row's force agree
 to 1e-11–1e-15, 400-step trajectories to 1e-13–1e-15 (stiff elliptic contact to
 1e-8–1e-7, as stick/slip switches amplify rounding). The convex scene's trajectory is
@@ -331,12 +332,25 @@ after 1.5 s, puts it back on its feet where it lies (`upright`, or 🙃 Stand up
 
 `model.add_site(name, body, pos, quat, shape, size)` puts a named frame on a body;
 `model.add_sensor(name, SensorKind::...)` measures something into `data.sensordata` every
-`forward`/`step`; read it with `data.sensor(&model, name)`. Kinds follow MuJoCo: joint
-position/velocity, ball joints, actuator forces, frame position/orientation/axes/velocity/
-acceleration (sites, body frames, centres of mass), `Gyro`, `Velocimeter`, `Accelerometer`
-(feels +9.81 up at rest, 0 in free fall), `Touch` (normal contact force through a site's volume),
-subtree centre of mass, clock. The robot example adds an IMU on the base (`imu_quat`,
-`imu_gyro`, `imu_vel`). CPU only; readings are exact (add your own noise for sim-to-real).
+`forward`/`step`; read it with `data.sensor(&model, name)`. The kinds are MuJoCo's, and
+`tests/mujoco_match.rs` checks every one against MuJoCo 4.1 (to 1e-13):
+
+- joints, tendons and actuators: positions, velocities, actuator forces, and how hard a
+  joint or tendon presses against its limit;
+- frames (sites, body frames, centres of mass): position, orientation, axes, velocities
+  and accelerations, in the world or in another frame
+  (`add_sensor_in_frame(name, kind, Frame::Body(torso))`: a foot relative to the torso);
+- an IMU: `Gyro`, `Velocimeter`, `Accelerometer` (+9.81 up at rest, 0 in free fall),
+  `Magnetometer` (`model.magnetic`);
+- `Force` and `Torque`: what a body gets from its parent, as a force/torque sensor at a
+  site would measure (contacts, welds, tendons and the body's own motion accounted for);
+- `Touch` (normal contact force through a site's volume), `Rangefinder` (distance along a
+  site's z axis; also `ray::cast` for your own rays);
+- subtree centre of mass, its velocity and angular momentum; potential and kinetic
+  energy; clock.
+
+Readings are exact (add your own noise for sim-to-real) and CPU only. The robot example adds
+an IMU on the base (`imu_quat`, `imu_gyro`, `imu_vel`).
 
 ## Scenes: describing an environment in text
 
@@ -361,13 +375,14 @@ All kinds and their keys (with defaults): `--items` on the robot example, or
 ## MJCF and matching MuJoCo
 
 `mjcf::load_mjcf_file` reads MuJoCo models: default classes, bodies with any orientation
-form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping and
-armature, collision geoms (sphere, box, capsule, cylinder, ellipsoid, with stand-in spheres for
+form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping,
+armature and springs (`stiffness`, `springref`), collision geoms (sphere, box, capsule, cylinder, ellipsoid, with stand-in spheres for
 the penalty solver), visual meshes and materials, actuators on joints and tendons
 (`motor`, `position`, `velocity`, `intvelocity`, `damper`, `cylinder`, `muscle`, `general`,
 with their `damping` and `armature`), `<option integrator>`, sites, tendons (fixed and spatial, see
 "Tendons"), equality constraints (`connect`, `weld`, `joint`, `tendon`, between bodies,
-joints and tendons), and keyframes. What is ignored but would change the physics (tendon
+joints and tendons), sensors (all of the above; cameras, `contact`, `tactile`, `geomdist`
+and friends are skipped with a warning), `<option magnetic>`, and keyframes. What is ignored but would change the physics (tendon
 armature, several wrapping geoms in a row, ...) is listed in `Mjcf::warnings`. Contact attributes
 (`friction`, `condim`, `priority`, `solref`, `solimp`, `margin`), joint `frictionloss`,
 `solreflimit`/`solimplimit`/`margin` and `<option cone impratio>` are used by the
