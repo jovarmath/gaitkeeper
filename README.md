@@ -145,6 +145,29 @@ The **world** they can touch:
 - **other spheres**: balls hit each other and robots, robots hit other robots. A robot's own
   spheres touch each other only with `model.self_collision = true` (never parent and child).
 
+### Two contact solvers
+
+`model.solver` picks how contacts and joint limits push back:
+
+- **`Solver::Constraint(ConstraintOptions)`: MuJoCo's soft constraints** (`src/constraint.rs`).
+  Every contact, joint limit and joint friction becomes a constraint row, and one convex
+  problem gives all the forces each step, solved exactly (Newton with an exact line search).
+  Pyramidal or elliptic friction cones (`cone`, `impratio`), condim 1/3/4/6 (sliding,
+  twisting, rolling friction), per-surface `solref`/`solimp`/`margin`/`priority`
+  (`model::Surface`, mixed as MuJoCo mixes them), per-joint limit parameters and
+  `frictionloss`. Contacts are firm at MuJoCo's usual 2 ms timestep. CPU only. MJCF models
+  use it by default (`MjcfOptions::constraint_solver`), as does the robot example.
+- **`Solver::Penalty`** (the default for models built in code, and what the GPU runs): the
+  springs described next.
+
+`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on three models
+with contacts (falling and stacked balls, sliding and spinning balls, a leg with joint
+friction and limits; pyramidal and elliptic cones): constraint forces, every row's force
+and 400-step trajectories agree to 1e-13–1e-15 (elliptic trajectories to 1e-8, as
+stick/slip switches amplify rounding).
+
+### Penalty contact
+
 Each contact is a spring along the surface normal, plus smoothed Coulomb friction across it
 (stiffness, damping, friction from `model.contact_params()`). All dampers (joint damping,
 servos, contact, joint limits) are integrated *implicitly* — the solve uses `M + dt·C`
@@ -236,14 +259,17 @@ All kinds and their keys (with defaults): `--items` on the robot example, or
 form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping and
 armature, collision geoms (turned into spheres), visual meshes and materials, `motor` and
 `position` actuators, and keyframes. What is ignored but would change the physics (tendons,
-equality constraints, `frictionloss`, ...) is listed in `Mjcf::warnings`.
+equality constraints, ...) is listed in `Mjcf::warnings`. Contact attributes
+(`friction`, `condim`, `priority`, `solref`, `solimp`, `margin`), joint `frictionloss`,
+`solreflimit`/`solimplimit`/`margin` and `<option cone impratio>` are used by the
+constraint solver.
 
 `tests/mujoco_match.rs` loads two models (Menagerie's Go2, and `tests/fixtures/features.xml`,
 which uses every supported feature) and compares with numbers from MuJoCo 4.1 itself, with
 contact and limits off: mass matrix, bias forces, damping and actuator forces at random
-states, and a 200-step trajectory. They agree to 1e-14 (rounding error). Contact is where we
-deliberately differ: soft penalty contact instead of MuJoCo's constraint solver. To make new
-reference numbers (needs `uv`, nothing is installed in the project):
+states, and a 200-step trajectory. They agree to 1e-14 (rounding error). The contact
+fixtures (`contact*.xml`) compare the constraint solver with contacts, limits and joint
+friction on (see "Two contact solvers"). To make new reference numbers (needs `uv`, nothing is installed in the project):
 
 ```bash
 uv run --no-project --with mujoco python scripts/mujoco_reference.py MODEL.xml OUT.json

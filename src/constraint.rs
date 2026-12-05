@@ -22,11 +22,14 @@
 //! convex, so it has one answer: we find it exactly with Newton steps and an exact line
 //! search (MuJoCo's default solver does the same).
 
+// Row/DOF index loops read like the math they implement.
+#![allow(clippy::needless_range_loop)]
+
 use crate::data::Data;
 use crate::dynamics::{factor_mass_matrix, mass_matrix, solve_mass_matrix};
 use crate::kinematics::fwd_position;
 use crate::math::*;
-use crate::model::{JointKind, Model};
+use crate::model::{JointKind, Model, Surface};
 
 /// Smallest value MuJoCo allows in divisions (`mjMINVAL`).
 const MINVAL: f64 = 1e-15;
@@ -36,24 +39,33 @@ const MAXIMP: f64 = 0.9999;
 /// Smallest friction coefficient (`mjMINMU`).
 const MINMU: f64 = 1e-5;
 
-/// Settings of the constraint solver, with MuJoCo's defaults.
+/// Friction cone shape (MuJoCo's `cone` option).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cone {
+    /// Each friction direction becomes a pair of rows `normal ± μ·tangent` (MuJoCo's default).
+    Pyramidal,
+    /// The true circular cone `|f_t| ≤ μ f_n`.
+    Elliptic,
+}
+
+/// Settings of the constraint solver (MuJoCo's `<option>`), with MuJoCo's defaults. How
+/// hard each contact and limit is comes from its own `solref`/`solimp` (`model::Surface`,
+/// the joint's `limit_solref`...).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConstraintOptions {
-    /// `[timeconst, dampratio]`: how fast a violated constraint is pulled back (s), and how
-    /// damped (1 = critical). Below `2·timestep` the time constant is raised to it.
-    pub solref: [f64; 2],
-    /// `[dmin, dmax, width, midpoint, power]`: how strongly a constraint is enforced (0..1),
-    /// from `dmin` at the surface to `dmax` at `width` deep.
-    pub solimp: [f64; 5],
-    /// Newton iterations at most (usually 2–5 are needed).
+    pub cone: Cone,
+    /// Friction is this many times harder to violate than the normal direction (elliptic
+    /// cones; 1 = equal). Large values stop feet from creeping.
+    pub impratio: f64,
+    /// Newton iterations at most (usually 2–10 are needed).
     pub iterations: usize,
 }
 
 impl Default for ConstraintOptions {
     fn default() -> Self {
         Self {
-            solref: [0.02, 1.0],
-            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+            cone: Cone::Pyramidal,
+            impratio: 1.0,
             iterations: 100,
         }
     }
@@ -62,12 +74,16 @@ impl Default for ConstraintOptions {
 /// What a constraint row is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
+    /// Dry friction in a joint DOF (`id` = DOF).
+    Friction,
     /// A joint at its lower or upper limit (`id` = joint).
     Limit,
     /// A contact without friction (`id` = contact).
     Frictionless,
     /// One edge of a contact's friction pyramid (`id` = contact).
     Pyramidal,
+    /// One row (normal, tangents, then twist/roll) of an elliptic contact (`id` = contact).
+    Elliptic,
 }
 
 /// A contact in MuJoCo's form: body 2 (the sphere's) is pushed along `frame[0]` away from
@@ -79,9 +95,30 @@ pub struct ConContact {
     /// Rows: normal, first and second tangent.
     pub frame: [Vec3; 3],
     pub dist: f64,
-    pub friction: f64,
-    /// 1 = frictionless, 3 = sliding friction.
+    /// Contact margin: the constraint acts from `dist < margin`.
+    pub margin: f64,
+    /// `[slide, slide, twist, roll, roll]`.
+    pub friction: [f64; 5],
+    /// 1, 3, 4 or 6 rows of force: normal, 2 sliding, twisting, 2 rolling.
     pub dim: usize,
+    pub solref: [f64; 2],
+    pub solimp: [f64; 5],
+    /// Friction coefficient of the regularized cone (MuJoCo's `contact.mu`).
+    pub mu: f64,
+    /// Sphere–sphere contacts are ordered as MuJoCo orders geoms (normal from the lower
+    /// sphere index to the higher); `true` when that put the collision's sphere first.
+    pub flipped: bool,
+}
+
+/// A group of rows enforced together: one row, a contact's pyramid or elliptic cone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Group {
+    start: usize,
+    len: usize,
+    kind: RowKind,
+    solref: [f64; 2],
+    solimp: [f64; 5],
+    contact: Option<usize>,
 }
 
 /// The constraint rows of the current step (MuJoCo's `efc_*`), for inspection.
@@ -92,12 +129,16 @@ pub struct Rows {
     /// Dense Jacobian, one row of `nv` per constraint.
     pub jac: Vec<f64>,
     pub pos: Vec<f64>,
+    pub margin: Vec<f64>,
     pub diag_a: Vec<f64>,
     pub r: Vec<f64>,
     pub d: Vec<f64>,
     pub aref: Vec<f64>,
+    /// Dry friction force bound of `Friction` rows.
+    pub floss: Vec<f64>,
     pub force: Vec<f64>,
     pub contacts: Vec<ConContact>,
+    groups: Vec<Group>,
 }
 
 impl Rows {
@@ -107,6 +148,16 @@ impl Rows {
 
     pub fn is_empty(&self) -> bool {
         self.kind.is_empty()
+    }
+
+    fn push(&mut self, kind: RowKind, id: usize, jac: Vec<f64>, pos: f64, margin: f64, da: f64) {
+        self.kind.push(kind);
+        self.id.push(id);
+        self.jac.extend(jac);
+        self.pos.push(pos);
+        self.margin.push(margin);
+        self.diag_a.push(da);
+        self.floss.push(0.0);
     }
 }
 
@@ -256,34 +307,71 @@ fn impedance(si: &[f64; 5], dif: f64) -> f64 {
     si[0] + y * (si[1] - si[0])
 }
 
+/// Mix two surfaces as MuJoCo's `mj_contactParam` does (default `solmix`/`fricmix`).
+fn mix(a: &Surface, b: &Surface) -> Surface {
+    if a.priority != b.priority {
+        return if a.priority > b.priority { *a } else { *b };
+    }
+    let mut m = *a;
+    m.condim = a.condim.max(b.condim);
+    m.solref = if a.solref[0] > 0.0 && b.solref[0] > 0.0 {
+        [
+            0.5 * (a.solref[0] + b.solref[0]),
+            0.5 * (a.solref[1] + b.solref[1]),
+        ]
+    } else {
+        [a.solref[0].min(b.solref[0]), a.solref[1].min(b.solref[1])]
+    };
+    for k in 0..5 {
+        m.solimp[k] = 0.5 * (a.solimp[k] + b.solimp[k]);
+    }
+    for k in 0..3 {
+        m.friction[k] = a.friction[k].max(b.friction[k]);
+    }
+    m
+}
+
 /// Contacts found by the collision pass (`data.contacts`), in MuJoCo's form.
 fn mujoco_contacts(model: &Model, data: &Data) -> Vec<ConContact> {
     let sp = &model.spheres;
-    let ground_mu = model.ground.map_or(0.0, |g| g.friction);
+    let ground = model.ground.map(|g| g.surface).unwrap_or_default();
     data.contacts
         .iter()
         .map(|cf| {
             let c = &cf.contact;
-            // The sphere's own friction, mixed (max) with what it touches.
-            let other = match c.other_sphere {
-                Some(j) => sp.friction[j],
-                None => ground_mu,
+            let other = match (c.other_sphere, c.geom) {
+                (Some(j), _) => sp.surface[j],
+                (None, Some(g)) => model.geoms.surface[g],
+                _ => ground,
             };
-            let mu = sp.friction[c.sphere].max(other).max(MINMU);
+            let m = mix(&other, &sp.surface[c.sphere]);
+            let f = m.friction.map(|x| x.max(MINMU));
+            let dist = c.margin - c.depth;
+            let flipped = c.other_sphere.is_some_and(|j| c.sphere < j);
+            let (body, normal) = if flipped {
+                ([sp.body[c.sphere], c.body], scale(c.normal, -1.0))
+            } else {
+                ([c.body, sp.body[c.sphere]], c.normal)
+            };
             ConContact {
-                body: [c.body, sp.body[c.sphere]],
-                pos: sub(c.pos, scale(c.normal, 0.5 * c.depth)),
-                frame: make_frame(c.normal),
-                dist: -c.depth,
-                friction: mu,
-                dim: sp.condim[c.sphere].max(c.other_sphere.map_or(1, |j| sp.condim[j])),
+                body,
+                pos: add(c.pos, scale(c.normal, 0.5 * dist)),
+                frame: make_frame(normal),
+                dist,
+                margin: c.margin,
+                friction: [f[0], f[0], f[1], f[2], f[2]],
+                dim: m.condim,
+                solref: m.solref,
+                solimp: m.solimp,
+                mu: f[0],
+                flipped,
             }
         })
         .collect()
 }
 
 /// Build every constraint row for the current state (needs `fwd_position`,
-/// `fwd_velocity`, `mass_matrix` and the collision pass).
+/// `fwd_velocity`, `mass_matrix` and the collision pass): joint friction, limits, contacts.
 pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Rows {
     if data.invweight.0.len() != model.nbody() {
         data.invweight = invweight0(model);
@@ -291,34 +379,69 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     let nv = model.nv();
     let (body_w, dof_w) = &data.invweight;
     let mut rows = Rows::default();
-    let push = |rows: &mut Rows, kind, id, jac: Vec<f64>, pos: f64, diag_a: f64| {
-        rows.kind.push(kind);
-        rows.id.push(id);
-        rows.jac.extend(jac);
-        rows.pos.push(pos);
-        rows.diag_a.push(diag_a);
+    let unit = |d: usize| {
+        let mut jac = vec![0.0; nv];
+        jac[d] = 1.0;
+        jac
+    };
+    let group = |rows: &mut Rows, start: usize, kind, solref, solimp, contact| {
+        let len = rows.len() - start;
+        rows.groups.push(Group {
+            start,
+            len,
+            kind,
+            solref,
+            solimp,
+            contact,
+        });
     };
 
-    // ---- Joint limits ----
+    // ---- Dry friction in joints ----
     let j = &model.joints;
+    for jnt in 0..model.njoints() {
+        if j.frictionloss[jnt] <= 0.0 {
+            continue;
+        }
+        for d in j.dof_adr[jnt]..j.dof_adr[jnt] + j.kind[jnt].nv() {
+            let start = rows.len();
+            rows.push(RowKind::Friction, d, unit(d), 0.0, 0.0, dof_w[d]);
+            rows.floss[start] = j.frictionloss[jnt];
+            group(
+                &mut rows,
+                start,
+                RowKind::Friction,
+                j.friction_solref[jnt],
+                j.friction_solimp[jnt],
+                None,
+            );
+        }
+    }
+
+    // ---- Joint limits ----
     for jnt in 0..model.njoints() {
         let Some(range) = j.range[jnt] else { continue };
         if !matches!(j.kind[jnt], JointKind::Hinge | JointKind::Slide) {
             continue;
         }
-        let q = data.qpos[j.qpos_adr[jnt]];
+        let (q, d, margin) = (
+            data.qpos[j.qpos_adr[jnt]],
+            j.dof_adr[jnt],
+            j.limit_margin[jnt],
+        );
         for side in [-1.0f64, 1.0] {
             let dist = side * (range[if side < 0.0 { 0 } else { 1 }] - q);
-            if dist < 0.0 {
+            if dist < margin {
+                let start = rows.len();
                 let mut jac = vec![0.0; nv];
-                jac[j.dof_adr[jnt]] = -side;
-                push(
+                jac[d] = -side;
+                rows.push(RowKind::Limit, jnt, jac, dist, margin, dof_w[d]);
+                group(
                     &mut rows,
+                    start,
                     RowKind::Limit,
-                    jnt,
-                    jac,
-                    dist,
-                    dof_w[j.dof_adr[jnt]],
+                    j.limit_solref[jnt],
+                    j.limit_solimp[jnt],
+                    None,
                 );
             }
         }
@@ -327,9 +450,10 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     // ---- Contacts ----
     let contacts = mujoco_contacts(model, data);
     for (id, con) in contacts.iter().enumerate() {
-        // Velocity of the contact point on body 2 relative to body 1, in the contact frame.
-        // Walk both bodies' DOF chains down to their common ancestor, like MuJoCo.
-        let mut jn = vec![[0.0; 3]; nv];
+        // Relative velocity (and spin) of body 2 against body 1 at the contact, in the
+        // contact frame. Walk both DOF chains down to their common ancestor, like MuJoCo.
+        let mut jt = vec![[0.0; 3]; nv];
+        let mut jr = vec![[0.0; 3]; nv];
         let mut da = [
             model.body_last_dof(con.body[0]),
             model.body_last_dof(con.body[1]),
@@ -345,70 +469,242 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             };
             da[side] = model.dof_parent[dof];
             let c = &data.cdof[dof];
-            let jp = add([c[3], c[4], c[5]], cross([c[0], c[1], c[2]], con.pos));
-            let jp = if side == 1 { jp } else { scale(jp, -1.0) };
-            jn[dof] = [
-                dot(con.frame[0], jp),
-                dot(con.frame[1], jp),
-                dot(con.frame[2], jp),
-            ];
+            let sgn = if side == 1 { 1.0 } else { -1.0 };
+            let jp = scale(
+                add([c[3], c[4], c[5]], cross([c[0], c[1], c[2]], con.pos)),
+                sgn,
+            );
+            let w = scale([c[0], c[1], c[2]], sgn);
+            let f = &con.frame;
+            jt[dof] = [dot(f[0], jp), dot(f[1], jp), dot(f[2], jp)];
+            jr[dof] = [dot(f[0], w), dot(f[1], w), dot(f[2], w)];
         }
+        // Row k of the contact: 0 normal, 1-2 sliding, 3 twisting, 4-5 rolling.
+        let dir = |k: usize, dof: usize| if k < 3 { jt[dof][k] } else { jr[dof][k - 3] };
         let tran = body_w[con.body[0]][0] + body_w[con.body[1]][0];
-        if con.dim == 1 {
-            let jac = jn.iter().map(|v| v[0]).collect();
-            push(&mut rows, RowKind::Frictionless, id, jac, con.dist, tran);
-        } else {
-            let mu = con.friction;
-            let da = tran + mu * mu * tran;
-            for k in 1..3 {
+        let rot = body_w[con.body[0]][1] + body_w[con.body[1]][1];
+        let start = rows.len();
+        let (dim, f) = (con.dim, con.friction);
+        let kind = if dim == 1 {
+            let jac = (0..nv).map(|d| dir(0, d)).collect();
+            rows.push(RowKind::Frictionless, id, jac, con.dist, con.margin, tran);
+            RowKind::Frictionless
+        } else if opts.cone == Cone::Pyramidal {
+            for k in 1..dim {
+                let da = tran + f[k - 1] * f[k - 1] * if k - 1 < 2 { tran } else { rot };
                 for sign in [1.0, -1.0] {
-                    let jac = jn.iter().map(|v| v[0] + v[k] * (sign * mu)).collect();
-                    push(&mut rows, RowKind::Pyramidal, id, jac, con.dist, da);
+                    let mu = sign * f[k - 1];
+                    let jac = (0..nv).map(|d| dir(0, d) + dir(k, d) * mu).collect();
+                    rows.push(RowKind::Pyramidal, id, jac, con.dist, con.margin, da);
                 }
             }
-        }
+            RowKind::Pyramidal
+        } else {
+            for k in 0..dim {
+                let jac = (0..nv).map(|d| dir(k, d)).collect();
+                let (pos, margin) = if k == 0 {
+                    (con.dist, con.margin)
+                } else {
+                    (0.0, 0.0)
+                };
+                rows.push(
+                    RowKind::Elliptic,
+                    id,
+                    jac,
+                    pos,
+                    margin,
+                    if k < 3 { tran } else { rot },
+                );
+            }
+            RowKind::Elliptic
+        };
+        group(&mut rows, start, kind, con.solref, con.solimp, Some(id));
     }
     rows.contacts = contacts;
 
     // ---- Softness of each row (MuJoCo's mj_makeImpedance, classic integrators) ----
     let n = rows.len();
     let h = model.timestep;
-    let sr = [opts.solref[0].max(2.0 * h), opts.solref[1]];
-    let si = [
-        opts.solimp[0].clamp(MINIMP, MAXIMP),
-        opts.solimp[1].clamp(MINIMP, MAXIMP),
-        opts.solimp[2].max(0.0),
-        opts.solimp[3].clamp(MINIMP, MAXIMP),
-        opts.solimp[4].max(1.0),
-    ];
-    let k_spring = 1.0 / (si[1] * si[1] * sr[0] * sr[0] * sr[1] * sr[1]).max(MINVAL);
-    let b_damp = 2.0 / (si[1] * sr[0]).max(MINVAL);
     rows.r = vec![0.0; n];
     rows.d = vec![0.0; n];
     rows.aref = vec![0.0; n];
-    let mut i = 0;
-    while i < n {
-        let imp = impedance(&si, rows.pos[i]);
-        let r0 = ((1.0 - imp) * rows.diag_a[i] / imp).max(MINVAL);
-        let (span, r) = match rows.kind[i] {
-            RowKind::Pyramidal => {
-                // Four rows share one R that matches the elliptic cone's friction.
-                let mu = rows.contacts[rows.id[i]].friction;
-                (4, 2.0 * mu * mu * r0)
-            }
-            _ => (1, r0),
-        };
-        for k in i..i + span {
-            rows.r[k] = r;
-            rows.d[k] = 1.0 / r;
-            rows.diag_a[k] = r * imp / (1.0 - imp);
-            // Reference acceleration: a spring-damper back to the surface.
-            let vel = dot_n(&rows.jac[k * nv..(k + 1) * nv], &data.qvel);
-            rows.aref[k] = -b_damp * vel - k_spring * imp * rows.pos[k];
+    for gi in 0..rows.groups.len() {
+        let g = rows.groups[gi];
+        let mut sr = g.solref;
+        if sr[0] > 0.0 && sr[1] > 0.0 {
+            sr[0] = sr[0].max(2.0 * h); // refsafe
         }
-        i += span;
+        let si = [
+            g.solimp[0].clamp(MINIMP, MAXIMP),
+            g.solimp[1].clamp(MINIMP, MAXIMP),
+            g.solimp[2].max(0.0),
+            g.solimp[3].clamp(MINIMP, MAXIMP),
+            g.solimp[4].max(1.0),
+        ];
+        let k_spring = if sr[0] > 0.0 {
+            1.0 / (si[1] * si[1] * sr[0] * sr[0] * sr[1] * sr[1]).max(MINVAL)
+        } else {
+            -sr[0] / (si[1] * si[1]).max(MINVAL)
+        };
+        let b_damp = if sr[1] > 0.0 {
+            2.0 / (si[1] * sr[0]).max(MINVAL)
+        } else {
+            -sr[1] / si[1].max(MINVAL)
+        };
+        let i = g.start;
+        let imp = impedance(&si, rows.pos[i] - rows.margin[i]);
+        let r_base = ((1.0 - imp) * rows.diag_a[i] / imp).max(MINVAL);
+        // Per-row R and spring stiffness (friction directions have no spring).
+        let mut rk = vec![
+            (
+                r_base,
+                if g.kind == RowKind::Friction {
+                    0.0
+                } else {
+                    k_spring
+                }
+            );
+            g.len
+        ];
+        let ratio = opts.impratio;
+        match g.kind {
+            RowKind::Pyramidal => {
+                let con = &mut rows.contacts[g.contact.unwrap()];
+                let mu = if ratio == 1.0 {
+                    con.friction[0]
+                } else {
+                    con.friction[0] * ((r_base / ratio.max(MINVAL)) / r_base).sqrt()
+                };
+                con.mu = mu;
+                rk.fill((2.0 * mu * mu * r_base, k_spring));
+            }
+            RowKind::Elliptic => {
+                let con = &mut rows.contacts[g.contact.unwrap()];
+                let f = con.friction;
+                let r1 = if ratio == 1.0 {
+                    r_base
+                } else {
+                    r_base / ratio.max(MINVAL)
+                };
+                con.mu = if r1 == r_base {
+                    f[0]
+                } else {
+                    f[0] * (r1 / r_base).sqrt()
+                };
+                if g.len > 1 {
+                    rk[1] = (r1, 0.0);
+                    let num = (r1 * f[0]) * f[0];
+                    for jj in 1..g.len - 1 {
+                        let fj = f[jj];
+                        rk[jj + 1] = if f[0] == 1.0 && fj == 1.0 {
+                            (r1, 0.0)
+                        } else if jj > 1 && fj == f[jj - 1] {
+                            rk[jj]
+                        } else {
+                            (num / (fj * fj), 0.0)
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (k, &(r, kk)) in rk.iter().enumerate() {
+            let row = i + k;
+            rows.r[row] = r;
+            rows.d[row] = 1.0 / r;
+            rows.diag_a[row] = r * imp / (1.0 - imp);
+            // Reference acceleration: a spring-damper back to the surface.
+            let vel = dot_n(&rows.jac[row * nv..(row + 1) * nv], &data.qvel);
+            rows.aref[row] = -b_damp * vel - kk * imp * (rows.pos[row] - rows.margin[row]);
+        }
     }
     rows
+}
+
+/// Hessian blocks of the constraint cost: `(first row, rows, dense rows×rows)`.
+type Blocks = Vec<(usize, usize, Vec<f64>)>;
+
+/// Cost of the constraints at residuals `jar = J qacc − aref`: the cost, each row's force
+/// (`−∂cost/∂jar`), and the Hessian blocks `(start, len, dense len×len)` (MuJoCo's
+/// `mj_constraintUpdate`).
+fn evaluate(rows: &Rows, jar: &[f64]) -> (f64, Vec<f64>, Blocks) {
+    let mut cost = 0.0;
+    let mut force = vec![0.0; jar.len()];
+    let mut hess = Vec::new();
+    let quad = |i: usize, cost: &mut f64, force: &mut [f64], hess: &mut Blocks| {
+        force[i] = -rows.d[i] * jar[i];
+        *cost += 0.5 * rows.d[i] * jar[i] * jar[i];
+        hess.push((i, 1, vec![rows.d[i]]));
+    };
+    for g in &rows.groups {
+        match g.kind {
+            RowKind::Friction => {
+                let i = g.start;
+                let (r, fl) = (rows.r[i], rows.floss[i]);
+                if jar[i] <= -r * fl {
+                    force[i] = fl;
+                    cost += -0.5 * r * fl * fl - fl * jar[i];
+                } else if jar[i] >= r * fl {
+                    force[i] = -fl;
+                    cost += -0.5 * r * fl * fl + fl * jar[i];
+                } else {
+                    quad(i, &mut cost, &mut force, &mut hess);
+                }
+            }
+            RowKind::Elliptic if g.len > 1 => {
+                let con = &rows.contacts[g.contact.unwrap()];
+                let (i, dim, mu, f) = (g.start, g.len, con.mu, con.friction);
+                let n = jar[i] * mu;
+                let u: Vec<f64> = (1..dim).map(|k| jar[i + k] * f[k - 1]).collect();
+                let t = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if n >= mu * t || (t <= 0.0 && n >= 0.0) {
+                    // Inside the cone, moving apart: no force.
+                } else if mu * n + t <= 0.0 || (t <= 0.0 && n < 0.0) {
+                    for k in i..i + dim {
+                        quad(k, &mut cost, &mut force, &mut hess);
+                    }
+                } else {
+                    // On the cone's surface: cost ½ Dm (N − μT)².
+                    let dm = rows.d[i] / (mu * mu * (1.0 + mu * mu));
+                    let w = n - mu * t;
+                    cost += 0.5 * dm * w * w;
+                    let fnorm = -dm * w * mu;
+                    force[i] = fnorm;
+                    // ∂w/∂jar and ∂²w/∂jar² (tangential block).
+                    let mut gw = vec![mu; dim];
+                    for k in 1..dim {
+                        force[i + k] = -fnorm * (u[k - 1] / t) * f[k - 1];
+                        gw[k] = -mu * f[k - 1] * u[k - 1] / t;
+                    }
+                    let mut hb = vec![0.0; dim * dim];
+                    for a in 0..dim {
+                        for b in 0..dim {
+                            let mut v = gw[a] * gw[b];
+                            if a > 0 && b > 0 {
+                                let delta = if a == b { 1.0 / t } else { 0.0 };
+                                let h2 = -mu
+                                    * f[a - 1]
+                                    * f[b - 1]
+                                    * (delta - u[a - 1] * u[b - 1] / (t * t * t));
+                                v += w * h2;
+                            }
+                            hb[a * dim + b] = dm * v;
+                        }
+                    }
+                    hess.push((i, dim, hb));
+                }
+            }
+            _ => {
+                // One-sided rows: push only while violated.
+                for k in g.start..g.start + g.len {
+                    if jar[k] < 0.0 {
+                        quad(k, &mut cost, &mut force, &mut hess);
+                    }
+                }
+            }
+        }
+    }
+    (cost, force, hess)
 }
 
 /// Solve for the constraint forces: fills `rows.force` and returns the joint forces
@@ -422,62 +718,80 @@ pub fn solve(
 ) -> Vec<f64> {
     let nv = model.nv();
     let n = rows.len();
-    let jac = &rows.jac;
-    let jrow = |i: usize| &jac[i * nv..(i + 1) * nv];
     let m = &data.qm;
     let mul_m = |x: &[f64]| -> Vec<f64> {
         (0..nv)
             .map(|i| (0..nv).map(|k| m[i * nv + k] * x[k]).sum())
             .collect()
     };
+    let jmul = |x: &[f64]| -> Vec<f64> {
+        (0..n)
+            .map(|i| dot_n(&rows.jac[i * nv..(i + 1) * nv], x))
+            .collect()
+    };
     let mut a = a0.to_vec();
     if n > 0 {
         for _ in 0..iterations.max(1) {
-            // Residuals, active rows, gradient and Hessian of the cost.
-            let jar: Vec<f64> = (0..n).map(|i| dot_n(jrow(i), &a) - rows.aref[i]).collect();
+            let ja = jmul(&a);
+            let jar: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
+            let (_, force, blocks) = evaluate(rows, &jar);
+            // Gradient M(a − a0) − Jᵀf and Hessian M + Jᵀ H J.
             let diff: Vec<f64> = (0..nv).map(|k| a[k] - a0[k]).collect();
             let mut g = mul_m(&diff);
-            let mut hess = m.clone();
-            for i in (0..n).filter(|&i| jar[i] < 0.0) {
-                let (ji, di) = (jrow(i), rows.d[i]);
-                for r in 0..nv {
-                    if ji[r] == 0.0 {
-                        continue;
-                    }
-                    g[r] += di * jar[i] * ji[r];
-                    for c in 0..nv {
-                        hess[r * nv + c] += di * ji[r] * ji[c];
+            for (i, &f) in force.iter().enumerate() {
+                if f != 0.0 {
+                    for (gk, jk) in g.iter_mut().zip(&rows.jac[i * nv..(i + 1) * nv]) {
+                        *gk -= jk * f;
                     }
                 }
             }
-            // Newton direction.
+            let mut hess = m.clone();
+            for (s, len, hb) in &blocks {
+                for x in 0..*len {
+                    let jx = &rows.jac[(s + x) * nv..(s + x + 1) * nv];
+                    for y in 0..*len {
+                        let hxy = hb[x * len + y];
+                        if hxy == 0.0 {
+                            continue;
+                        }
+                        let jy = &rows.jac[(s + y) * nv..(s + y + 1) * nv];
+                        for r in 0..nv {
+                            if jx[r] == 0.0 {
+                                continue;
+                            }
+                            for c in 0..nv {
+                                hess[r * nv + c] += jx[r] * hxy * jy[c];
+                            }
+                        }
+                    }
+                }
+            }
+            // Newton direction, then the best step along it.
             let mut p: Vec<f64> = g.iter().map(|x| -x).collect();
             cholesky_solve(&mut hess, nv, &mut p);
             let pn = p.iter().fold(0.0f64, |s, x| s.max(x.abs()));
             let an = a.iter().fold(1.0f64, |s, x| s.max(x.abs()));
-            if pn <= 1e-15 * an {
+            if pn.is_nan() || pn <= 1e-15 * an {
                 break;
             }
-            // Exact line search on the piecewise quadratic cost along p.
-            let jp: Vec<f64> = (0..n).map(|i| dot_n(jrow(i), &p)).collect();
+            let jp = jmul(&p);
             let mp = mul_m(&p);
-            let alpha = line_search(dot_n(&p, &mp), dot_n(&mp, &diff), &jar, &jp, &rows.d);
+            let alpha = line_search(rows, dot_n(&p, &mp), dot_n(&mp, &diff), &jar, &jp);
             for k in 0..nv {
                 a[k] += alpha * p[k];
             }
+            if alpha * pn <= 1e-16 * an {
+                break;
+            }
         }
     }
-    // Forces of the active rows, and their joint-space sum.
-    rows.force = (0..n)
-        .map(|i| {
-            let jar = dot_n(jrow(i), &a) - rows.aref[i];
-            if jar < 0.0 { -rows.d[i] * jar } else { 0.0 }
-        })
-        .collect();
+    let ja = jmul(&a);
+    let jar: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
+    rows.force = evaluate(rows, &jar).1;
     let mut qfrc = vec![0.0; nv];
     for (i, &f) in rows.force.iter().enumerate() {
         if f != 0.0 {
-            for (q, j) in qfrc.iter_mut().zip(jrow(i)) {
+            for (q, j) in qfrc.iter_mut().zip(&rows.jac[i * nv..(i + 1) * nv]) {
                 *q += j * f;
             }
         }
@@ -485,38 +799,61 @@ pub fn solve(
     qfrc
 }
 
-/// Minimize `φ(α) = ½α²·pMp + α·pMd + Σ ½Dᵢ min(0, jarᵢ + α·jpᵢ)²` for α ≥ 0. φ' is
-/// piecewise linear and increasing: walk its pieces until it crosses zero.
-fn line_search(pmp: f64, pmd: f64, jar: &[f64], jp: &[f64], d: &[f64]) -> f64 {
-    let mut breaks: Vec<f64> = (0..jar.len())
-        .filter(|&i| jp[i] != 0.0)
-        .map(|i| -jar[i] / jp[i])
-        .filter(|&t| t > 0.0)
-        .collect();
-    breaks.sort_by(f64::total_cmp);
-    breaks.push(f64::INFINITY);
-    let mut lo = 0.0;
-    for &hi in &breaks {
-        let mid = if hi.is_finite() {
-            0.5 * (lo + hi)
-        } else {
-            lo + 1.0
-        };
-        // φ'(α) = c1·α + c0 on this piece.
-        let (mut c1, mut c0) = (pmp, pmd);
-        for i in 0..jar.len() {
-            if jar[i] + mid * jp[i] < 0.0 {
-                c1 += d[i] * jp[i] * jp[i];
-                c0 += d[i] * jar[i] * jp[i];
+/// The step α ≥ 0 minimizing the cost along `p`: φ'(α) = α·pMp + pMd − f(α)·Jp is
+/// increasing; safeguarded Newton on it (exact in a few steps for quadratic pieces).
+fn line_search(rows: &Rows, pmp: f64, pmd: f64, jar: &[f64], jp: &[f64]) -> f64 {
+    let slope = |alpha: f64| -> (f64, f64) {
+        let ja: Vec<f64> = jar.iter().zip(jp).map(|(r, p)| r + alpha * p).collect();
+        let (_, force, blocks) = evaluate(rows, &ja);
+        let mut d1 = alpha * pmp + pmd;
+        for (f, p) in force.iter().zip(jp) {
+            d1 -= f * p;
+        }
+        let mut d2 = pmp;
+        for (s, len, hb) in &blocks {
+            for x in 0..*len {
+                for y in 0..*len {
+                    d2 += jp[s + x] * hb[x * len + y] * jp[s + y];
+                }
             }
         }
-        let root = -c0 / c1;
-        if root <= hi {
-            return root.max(lo);
-        }
-        lo = hi;
+        (d1, d2)
+    };
+    let (d0, _) = slope(0.0);
+    if d0 >= 0.0 {
+        return 0.0;
     }
-    lo
+    // Bracket the root.
+    let (mut lo, mut hi) = (0.0, 1.0);
+    while slope(hi).0 < 0.0 {
+        lo = hi;
+        hi *= 2.0;
+        if hi > 1e12 {
+            return hi;
+        }
+    }
+    let mut alpha = hi;
+    for _ in 0..100 {
+        let (d1, d2) = slope(alpha);
+        if d1 == 0.0 || d1.abs() <= 1e-15 * d0.abs() {
+            return alpha;
+        }
+        if d1 < 0.0 {
+            lo = alpha;
+        } else {
+            hi = alpha;
+        }
+        let newton = alpha - d1 / d2;
+        alpha = if newton > lo && newton < hi {
+            newton
+        } else {
+            0.5 * (lo + hi)
+        };
+        if hi - lo <= 1e-16 * hi {
+            break;
+        }
+    }
+    alpha
 }
 
 /// Solve `A x = b` for symmetric positive definite `A` (overwritten by its factor).
@@ -552,32 +889,28 @@ fn cholesky_solve(a: &mut [f64], n: usize, b: &mut [f64]) {
     }
 }
 
-/// After `solve`: the force on each contact's sphere (world frame), for `data.contacts`
+/// After `solve`: the force on each contact's (collision) sphere (world frame), for `data.contacts`
 /// (the viewer's arrows and touch sensors).
 pub fn contact_force(rows: &Rows, contact: usize) -> Vec3 {
     let con = &rows.contacts[contact];
-    let (mut fnorm, mut ft) = (0.0, [0.0; 2]);
-    let first = first_row(rows, contact);
-    for i in (0..rows.len()).filter(|&i| rows.id[i] == contact && rows.kind[i] != RowKind::Limit) {
-        fnorm += rows.force[i];
-        if rows.kind[i] == RowKind::Pyramidal {
-            // Rows come as (+t1, −t1, +t2, −t2).
-            let sign = if (i - first).is_multiple_of(2) {
-                1.0
-            } else {
-                -1.0
-            };
-            ft[(i - first) / 2] += sign * con.friction * rows.force[i];
+    let Some(g) = rows.groups.iter().find(|g| g.contact == Some(contact)) else {
+        return [0.0; 3];
+    };
+    let f = &rows.force[g.start..g.start + g.len];
+    let (fnorm, ft) = match g.kind {
+        RowKind::Pyramidal => {
+            // Pairs (+dir, −dir) for each friction direction; only sliding gives a force.
+            let fnorm: f64 = f.iter().sum();
+            let t = |k: usize| con.friction[k] * (f[2 * k] - f[2 * k + 1]);
+            (fnorm, [t(0), t(1)])
         }
-    }
-    add(
+        RowKind::Elliptic if g.len >= 3 => (f[0], [f[1], f[2]]),
+        _ => (f[0], [0.0; 2]),
+    };
+    let f = add(
         add(scale(con.frame[0], fnorm), scale(con.frame[1], ft[0])),
         scale(con.frame[2], ft[1]),
-    )
-}
-
-fn first_row(rows: &Rows, contact: usize) -> usize {
-    (0..rows.len())
-        .find(|&i| rows.id[i] == contact && rows.kind[i] != RowKind::Limit)
-        .unwrap()
+    );
+    // The force on body 2; the collision's sphere is body 1 when flipped.
+    if con.flipped { scale(f, -1.0) } else { f }
 }

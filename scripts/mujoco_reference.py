@@ -56,8 +56,8 @@ def random_state(m: mujoco.MjModel, rng: np.random.Generator):
 
 def contact_reference(m, rng, args):
     """Simulate from the model's own pose with random velocities and held controls, and
-    record MuJoCo's constraint forces at states along the way."""
-    m.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_FRICTIONLOSS
+    record MuJoCo's constraint forces at states along the way. Everything is on: contacts,
+    joint limits, joint friction (frictionloss)."""
     # Solve the constraint problem to machine precision (it has one exact answer).
     m.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
     m.opt.iterations = 1000

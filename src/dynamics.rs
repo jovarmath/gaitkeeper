@@ -284,8 +284,9 @@ pub fn find_contacts(model: &Model, data: &mut Data) {
     // Sphere against sphere (balls, robots against each other).
     for (i, j) in crate::collision::sphere_pairs(model) {
         let (ci, cj) = (data.sphere_xpos[i], data.sphere_xpos[j]);
+        let margin = sp.surface[i].margin + sp.surface[j].margin;
         if let Some((pos, normal, depth)) =
-            crate::collision::sphere_sphere(ci, sp.radius[i], cj, sp.radius[j])
+            crate::collision::sphere_sphere(ci, sp.radius[i] + margin, cj, sp.radius[j])
         {
             data.contacts.push(ContactForce {
                 contact: crate::collision::Contact {
@@ -296,6 +297,7 @@ pub fn find_contacts(model: &Model, data: &mut Data) {
                     pos,
                     normal,
                     depth,
+                    margin,
                 },
                 force: [0.0; 3],
                 damping: [0.0; 2],

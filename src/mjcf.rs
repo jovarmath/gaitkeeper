@@ -35,7 +35,7 @@ use crate::math::{
     Quat, Vec3, add, cross, dot, quat_from_axis_angle, quat_from_matrix, quat_mul, quat_normalize,
     quat_rotate, scale, sub, sym_eigen,
 };
-use crate::model::{GroundContact, VisualShape};
+use crate::model::{GroundContact, Surface, VisualShape};
 use crate::{BodyDesc, Data, JointKind, Model, WORLD};
 use roxmltree::Node;
 use std::collections::{BTreeSet, HashMap};
@@ -44,9 +44,13 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct MjcfOptions {
     /// Use this timestep instead of the file's `<option timestep>` (MuJoCo's default is
-    /// 0.002 s; this library's soft contact usually wants 0.0005–0.001 s for small robots).
+    /// 0.002 s).
     pub timestep: Option<f64>,
-    /// Stiffness, damping and slip speed for contact. The friction comes from the file's
+    /// Resolve contacts and limits as MuJoCo does (`Solver::Constraint`, with the file's
+    /// `<option cone impratio>`; CPU only). `false`: the penalty springs below.
+    pub constraint_solver: bool,
+    /// Penalty solver only: stiffness, damping and slip speed for contact (it usually wants
+    /// a 0.0005–0.001 s timestep for small robots). The friction comes from the file's
     /// ground plane if it has one.
     pub contact: GroundContact,
     /// Turn box, capsule and cylinder collision geoms into contact spheres. `false`: only
@@ -58,6 +62,7 @@ impl Default for MjcfOptions {
     fn default() -> Self {
         Self {
             timestep: None,
+            constraint_solver: true,
             contact: GroundContact::default(),
             collision_shapes: true,
         }
@@ -177,7 +182,34 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     // ---- Options ----
     let mut timestep = 0.002;
     let mut gravity = [0.0, 0.0, -9.81];
+    let mut copts = crate::constraint::ConstraintOptions::default();
+    let mut option_warnings = Vec::new();
     for o in sections("option") {
+        match o.attribute("cone") {
+            Some("elliptic") => copts.cone = crate::constraint::Cone::Elliptic,
+            Some("pyramidal") | None => {}
+            Some(c) => return err(format!("option cone '{c}'")),
+        }
+        if let Some(r) = o.attribute("impratio") {
+            copts.impratio = parse_num(r)?;
+        }
+        for (key, what) in [
+            ("noslip_iterations", "noslip"),
+            ("density", "fluid forces (density)"),
+            ("viscosity", "fluid forces (viscosity)"),
+            ("wind", "wind"),
+        ] {
+            if o.attribute(key)
+                .is_some_and(|v| nums(v).is_ok_and(|v| v.iter().any(|&x| x != 0.0)))
+            {
+                option_warnings.push(format!("option {what} is ignored"));
+            }
+        }
+        if let Some(i) = o.attribute("integrator")
+            && i != "Euler"
+        {
+            option_warnings.push(format!("integrator {i} is not supported: using Euler"));
+        }
         if let Some(t) = o.attribute("timestep") {
             timestep = parse_num(t)?;
         }
@@ -187,6 +219,12 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     }
     let mut model = Model::new(opts.timestep.unwrap_or(timestep));
     model.gravity = gravity;
+    if opts.constraint_solver {
+        model.solver = crate::Solver::Constraint(copts);
+    }
+    for w in option_warnings {
+        b.warn(w);
+    }
 
     // ---- Defaults, materials, meshes ----
     for d in sections("default") {
@@ -563,6 +601,53 @@ impl<'a> Builder<'a, '_> {
         Ok(())
     }
 
+    /// A geom's contact attributes (friction, condim, priority, solref, solimp, margin).
+    fn surface(&mut self, g: Node<'a, 'a>, class: &str) -> Result<Surface> {
+        let mut s = Surface::default();
+        if let Some(f) = self.get(g, class, "friction") {
+            for (k, v) in nums(f)?.into_iter().take(3).enumerate() {
+                s.friction[k] = v;
+            }
+        }
+        s.condim = self.num(g, class, "condim", 3.0)? as usize;
+        if ![1, 3, 4, 6].contains(&s.condim) {
+            return err(format!("geom condim {} (must be 1, 3, 4 or 6)", s.condim));
+        }
+        s.priority = self.num(g, class, "priority", 0.0)? as i32;
+        if let Some(v) = self.get(g, class, "solref") {
+            s.solref = <[f64; 2]>::try_from(nums(v)?)
+                .map_err(|_| MjcfError("geom solref needs 2 numbers".into()))?;
+        }
+        if let Some(v) = self.get(g, class, "solimp") {
+            let v = nums(v)?;
+            for (k, x) in v.into_iter().take(5).enumerate() {
+                s.solimp[k] = x;
+            }
+        }
+        s.margin = self.num(g, class, "margin", 0.0)?;
+        if self.num(g, class, "gap", 0.0)? != 0.0 {
+            self.warn("geom gap is ignored".into());
+        }
+        Ok(s)
+    }
+
+    /// `solref`/`solimp`-style attribute `key`, or `default`.
+    fn params<const N: usize>(
+        &self,
+        el: Node<'a, 'a>,
+        class: &str,
+        key: &str,
+        default: [f64; N],
+    ) -> Result<[f64; N]> {
+        let mut out = default;
+        if let Some(v) = self.get(el, class, key) {
+            for (k, x) in nums(v)?.into_iter().take(N).enumerate() {
+                out[k] = x;
+            }
+        }
+        Ok(out)
+    }
+
     fn joint_kind(&self, j: Node<'a, 'a>, class: &str) -> Result<JointKind> {
         if j.has_tag_name("freejoint") {
             return Ok(JointKind::Free);
@@ -596,13 +681,19 @@ impl<'a> Builder<'a, '_> {
         model.set_joint_armature(jnt, self.num(j, class, "armature", 0.0)?);
         for (key, what) in [
             ("stiffness", "joint springs (stiffness)"),
-            ("frictionloss", "frictionloss"),
             ("ref", "joint ref"),
         ] {
             if self.num(j, class, key, 0.0)? != 0.0 {
                 self.warn(format!("{what} is ignored"));
             }
         }
+        let jj = &mut model.joints;
+        jj.frictionloss[jnt] = self.num(j, class, "frictionloss", 0.0)?;
+        jj.limit_margin[jnt] = self.num(j, class, "margin", 0.0)?;
+        jj.limit_solref[jnt] = self.params(j, class, "solreflimit", crate::model::SOLREF)?;
+        jj.limit_solimp[jnt] = self.params(j, class, "solimplimit", crate::model::SOLIMP)?;
+        jj.friction_solref[jnt] = self.params(j, class, "solreffriction", crate::model::SOLREF)?;
+        jj.friction_solimp[jnt] = self.params(j, class, "solimpfriction", crate::model::SOLIMP)?;
         if let Some(r) = self.get(j, class, "range") {
             let limited = match self.get(j, class, "limited") {
                 Some("true") => true,
@@ -758,6 +849,8 @@ impl<'a> Builder<'a, '_> {
         let visible = self.num(g, class, "group", 0.0)? <= 2.0;
 
         if collides {
+            let surface = self.surface(g, class)?;
+            let (s0, g0) = (model.spheres.body.len(), model.geoms.body.len());
             let shapes = self.opts.collision_shapes;
             match ty {
                 "box" if !moves => {
@@ -798,6 +891,8 @@ impl<'a> Builder<'a, '_> {
                 )),
                 _ => {}
             }
+            model.spheres.surface[s0..].fill(surface);
+            model.geoms.surface[g0..].fill(surface);
         }
 
         // Fixed boxes are drawn as terrain already.
@@ -862,8 +957,9 @@ impl<'a> Builder<'a, '_> {
             }
             let mut ground = self.opts.contact;
             ground.height = pos[2];
-            if let Some(f) = self.get(g, "main", "friction") {
-                ground.friction = nums(f)?.first().copied().unwrap_or(ground.friction);
+            ground.surface = self.surface(g, "main")?;
+            if self.get(g, "main", "friction").is_some() {
+                ground.friction = ground.surface.friction[0];
             }
             model.ground = Some(ground);
             return Ok(());

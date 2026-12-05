@@ -1,0 +1,48 @@
+<!-- Contact features (condim 1/4/6, priority, solref/solimp, margins, joint friction,
+     limit parameters), checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="contact_elliptic">
+  <option timestep="0.002" cone="elliptic" impratio="10"/>
+  <default>
+    <geom margin="0.002"/>
+    <default class="grippy">
+      <geom condim="6" friction="0.9 0.03 0.002" priority="1" solimp="0.015 1 0.022"/>
+    </default>
+  </default>
+  <worldbody>
+    <geom type="plane" size="5 5 0.1" friction="0.7"/>
+    <!-- Twisting and rolling friction: a spinning, rolling ball. -->
+    <body name="spinner" pos="0 0 0.0995">
+      <freejoint/>
+      <geom type="sphere" size="0.1" mass="1" class="grippy"/>
+    </body>
+    <!-- Twisting only, soft. -->
+    <body name="twister" pos="0.5 0 0.0995">
+      <freejoint/>
+      <geom type="sphere" size="0.1" mass="1.5" condim="4" solref="0.03 0.8"/>
+    </body>
+    <!-- Frictionless, landing on another ball. -->
+    <body name="slick" pos="0.52 0.03 0.33">
+      <freejoint/>
+      <geom type="sphere" size="0.08" mass="0.5" condim="1"/>
+    </body>
+    <!-- A leg with dry joint friction, soft limits with a margin, and a foot. -->
+    <body name="hip" pos="-1 0 0.5">
+      <joint name="slide_z" type="slide" axis="0 0 1" frictionloss="0.5" damping="1"/>
+      <inertial pos="0 0 0" mass="4" diaginertia="0.05 0.05 0.05"/>
+      <body name="thigh">
+        <joint name="hip_y" axis="0 1 0" range="-30 30" margin="0.01" solreflimit="0.01 0.5"
+               solimplimit="0.8 0.99 0.002 0.4 3" frictionloss="0.3" armature="0.02"/>
+        <inertial pos="0 0 -0.2" mass="1" diaginertia="0.01 0.01 0.002"/>
+        <body name="shin" pos="0 0 -0.4">
+          <joint name="knee" axis="0 1 0" range="-90 0" frictionloss="0.2"/>
+          <inertial pos="0 0 -0.15" mass="0.5" diaginertia="0.004 0.004 0.001"/>
+          <geom type="sphere" size="0.03" pos="0 0 -0.32" mass="0" class="grippy"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="hip_y" gear="20" ctrlrange="-1 1"/>
+    <motor joint="knee" gear="10" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

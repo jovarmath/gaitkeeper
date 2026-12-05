@@ -28,5 +28,6 @@ pub use batch::{BatchSim, CpuBatch};
 pub use data::Data;
 pub use dynamics::{energy, forward, step};
 pub use model::{
-    ActuatorKind, BodyDesc, GeomShape, GroundContact, JointKind, Model, Solver, VisualShape, WORLD,
+    ActuatorKind, BodyDesc, GeomShape, GroundContact, JointKind, Model, Solver, Surface,
+    VisualShape, WORLD,
 };

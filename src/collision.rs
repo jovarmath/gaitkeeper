@@ -26,8 +26,11 @@ pub struct Contact {
     pub pos: Vec3,
     /// Unit surface normal at `pos`, pointing towards the sphere.
     pub normal: Vec3,
-    /// How far the sphere has sunk in (> 0).
+    /// How far the sphere has sunk in (> 0), counting the pair's `margin`: with a margin
+    /// the contact starts before the surfaces touch (`depth − margin` is the real overlap).
     pub depth: f64,
+    /// The pair's contact margin (constraint solver; 0 by default).
+    pub margin: f64,
 }
 
 /// A raw sphere–shape hit: (point on the surface, normal, depth).
@@ -212,7 +215,9 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
     let body = sp.body[s];
     let center = add(data.xpos[body], quat_rotate(data.xquat[body], sp.pos[s]));
     let r = sp.radius[s];
-    let mut emit = |b: usize, geom: Option<usize>, hit: Option<Hit>| {
+    let own_margin = sp.surface[s].margin;
+    // With a margin m the contact starts m before touching: test a sphere m bigger.
+    let mut emit = |b: usize, geom: Option<usize>, margin: f64, hit: Option<Hit>| {
         if let Some((pos, normal, depth)) = hit {
             f(Contact {
                 sphere: s,
@@ -222,11 +227,13 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
                 pos,
                 normal,
                 depth,
+                margin,
             });
         }
     };
     if let Some(g) = model.ground {
-        emit(WORLD, None, sphere_plane(center, r, g.height));
+        let m = own_margin + g.surface.margin;
+        emit(WORLD, None, m, sphere_plane(center, r + m, g.height));
     }
     let gm = &model.geoms;
     for g in 0..gm.body.len() {
@@ -234,6 +241,8 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
             continue;
         }
         let (pos, quat) = geom_pose(model, data, g);
+        let m = own_margin + gm.surface[g].margin;
+        let r = r + m;
         let hit = match &gm.shape[g] {
             GeomShape::Box { half } => sphere_box(center, r, pos, quat, *half),
             GeomShape::Heightfield {
@@ -243,7 +252,7 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
                 heights,
             } => sphere_heightfield(center, r, pos, *nx, *ny, *cell, heights),
         };
-        emit(gm.body[g], Some(g), hit);
+        emit(gm.body[g], Some(g), m, hit);
     }
 }
 

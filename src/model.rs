@@ -59,6 +59,50 @@ pub struct Joints {
     /// Allowed position range `[lower, upper]`, if known (e.g. from a URDF). Not enforced by
     /// the physics; tasks use it, e.g. to keep servo targets in range.
     pub range: Vec<Option<[f64; 2]>>,
+    /// Constraint solver: how hard the limits are (MuJoCo's `solreflimit`, `solimplimit`)
+    /// and how far before the limit they start (`margin`).
+    pub limit_solref: Vec<[f64; 2]>,
+    pub limit_solimp: Vec<[f64; 5]>,
+    pub limit_margin: Vec<f64>,
+    /// Constraint solver: dry friction in the joint (N·m), MuJoCo's `frictionloss`, and
+    /// how it is enforced (`solreffriction`, `solimpfriction`).
+    pub frictionloss: Vec<f64>,
+    pub friction_solref: Vec<[f64; 2]>,
+    pub friction_solimp: Vec<[f64; 5]>,
+}
+
+/// MuJoCo's defaults for `solref` and `solimp`.
+pub const SOLREF: [f64; 2] = [0.02, 1.0];
+pub const SOLIMP: [f64; 5] = [0.9, 0.95, 0.001, 0.5, 2.0];
+
+/// How a surface touches things, with the constraint solver (MuJoCo's geom contact
+/// attributes). Two touching surfaces are mixed as MuJoCo does: the higher `priority` wins;
+/// at equal priority friction takes the larger, condim the larger, solref/solimp the average,
+/// and margins add.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Surface {
+    /// Sliding, twisting (torsional) and rolling friction coefficients.
+    pub friction: [f64; 3],
+    /// 1 = frictionless, 3 = sliding friction, 4 = + twisting, 6 = + rolling.
+    pub condim: usize,
+    pub priority: i32,
+    pub solref: [f64; 2],
+    pub solimp: [f64; 5],
+    /// Contacts start this far before the surfaces touch (m).
+    pub margin: f64,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Self {
+            friction: [1.0, 0.005, 0.0001],
+            condim: 3,
+            priority: 0,
+            solref: SOLREF,
+            solimp: SOLIMP,
+            margin: 0.0,
+        }
+    }
 }
 
 /// Spheres attached to bodies: what touches the ground (e.g. feet).
@@ -68,10 +112,8 @@ pub struct Spheres {
     /// Centre in the body's frame.
     pub pos: Vec<[f64; 3]>,
     pub radius: Vec<f64>,
-    /// Sliding friction coefficient (constraint solver; mixed with the other side by max).
-    pub friction: Vec<f64>,
-    /// Contact dimension (constraint solver): 1 = frictionless, 3 = sliding friction.
-    pub condim: Vec<usize>,
+    /// How the sphere touches things with the constraint solver (see `Surface`).
+    pub surface: Vec<Surface>,
 }
 
 /// How contacts and joint limits push back.
@@ -124,6 +166,9 @@ pub struct GroundContact {
     pub friction: f64,
     /// Below this sliding speed (m/s) friction fades smoothly to zero, which keeps it stable.
     pub slip_velocity: f64,
+    /// For the constraint solver (stiffness, damping, friction and slip_velocity above are
+    /// the penalty solver's).
+    pub surface: Surface,
 }
 
 impl Default for GroundContact {
@@ -134,6 +179,7 @@ impl Default for GroundContact {
             damping: 300.0,
             friction: 1.0,
             slip_velocity: 0.01,
+            surface: Surface::default(),
         }
     }
 }
@@ -164,6 +210,8 @@ pub struct Geoms {
     pub shape: Vec<GeomShape>,
     /// RGBA colour for the viewer.
     pub rgba: Vec<[f32; 4]>,
+    /// How spheres touch it with the constraint solver.
+    pub surface: Vec<Surface>,
 }
 
 /// What a visual looks like. Visuals are only drawn, never simulated.
@@ -390,6 +438,12 @@ impl Model {
         };
         self.joints.name.push(name);
         self.joints.range.push(None);
+        self.joints.limit_solref.push(SOLREF);
+        self.joints.limit_solimp.push(SOLIMP);
+        self.joints.limit_margin.push(0.0);
+        self.joints.frictionloss.push(0.0);
+        self.joints.friction_solref.push(SOLREF);
+        self.joints.friction_solimp.push(SOLIMP);
         self.joints.kind.push(kind);
         self.joints.body.push(body);
         // This joints value starts where the previous joint ended.
@@ -553,6 +607,7 @@ impl Model {
         g.quat.push(normalize(quat));
         g.shape.push(shape);
         g.rgba.push(rgba);
+        g.surface.push(Surface::default());
         g.body.len() - 1
     }
 
@@ -613,8 +668,7 @@ impl Model {
         self.spheres.body.push(body);
         self.spheres.pos.push(pos);
         self.spheres.radius.push(radius);
-        self.spheres.friction.push(1.0);
-        self.spheres.condim.push(3);
+        self.spheres.surface.push(Surface::default());
         self.spheres.body.len() - 1
     }
 

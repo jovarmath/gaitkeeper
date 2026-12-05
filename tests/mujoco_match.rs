@@ -14,8 +14,9 @@ fn fixture(name: &str) -> (Model, Value) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
     let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
     let mut model = mjcf.model;
-    // MuJoCo ran without limits and contact.
+    // MuJoCo ran without limits, contact and joint friction.
     model.joints.range.fill(None);
+    model.joints.frictionloss.fill(0.0);
     model.ground = None;
     let json = std::fs::read_to_string(format!("{dir}{name}.json")).unwrap();
     (model, serde_json::from_str(&json).unwrap())
@@ -114,12 +115,28 @@ fn menagerie_go2_matches_mujoco() {
 /// Contacts and joint limits on: the constraint solver against MuJoCo's own.
 #[test]
 fn contacts_and_limits_match_mujoco() {
+    check_contact("contact");
+}
+
+/// condim 4 and 6, priority, solref/solimp, margins, joint friction, limit parameters.
+#[test]
+fn contact_features_match_mujoco_pyramidal() {
+    check_contact("contact_pyramid");
+}
+
+/// The same with elliptic friction cones and impratio.
+#[test]
+fn contact_features_match_mujoco_elliptic() {
+    check_contact("contact_elliptic");
+}
+
+fn check_contact(name: &str) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
-    let mjcf = load_mjcf_file(format!("{dir}contact.xml"), &MjcfOptions::default()).unwrap();
-    let mut model = mjcf.model;
-    model.solver = gaitkeeper::Solver::Constraint(Default::default());
+    let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
+    assert!(mjcf.warnings.is_empty(), "{:?}", mjcf.warnings);
+    let model = mjcf.model;
     let refs: Value =
-        serde_json::from_str(&std::fs::read_to_string(format!("{dir}contact.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}{name}.json")).unwrap())
             .unwrap();
     assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
     let mut data = Data::new(&model);
@@ -159,11 +176,11 @@ fn contacts_and_limits_match_mujoco() {
             done += 1;
         }
         let e = rel_err(&data.qpos, &vec(&cp["qpos"])).max(rel_err(&data.qvel, &vec(&cp["qvel"])));
-        eprintln!("step {target}: state error {e:.1e}");
+        eprintln!("{name} step {target}: state error {e:.1e}");
         worst_t = worst_t.max(e);
     }
     eprintln!(
-        "contacts vs MuJoCo: constraint forces {worst_f:.0e}, rows {worst_rows:.0e}, trajectory {worst_t:.0e}"
+        "{name} vs MuJoCo: constraint forces {worst_f:.0e}, rows {worst_rows:.0e}, trajectory {worst_t:.0e}"
     );
     assert!(
         worst_f < 1e-9 && worst_rows < 1e-9,

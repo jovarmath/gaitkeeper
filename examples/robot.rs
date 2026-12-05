@@ -17,6 +17,9 @@
 //!   ./scripts/fetch_menagerie.sh unitree_go2
 //!   cargo run --release --example robot --features viz -- --mjcf assets/menagerie/unitree_go2/scene.xml
 //!
+//! Contacts are MuJoCo-style constraints at a 2 ms timestep; `--solver penalty` uses the
+//! older penalty springs (0.5 ms), as the GPU backend does.
+//!
 //! While it runs, type `help` in the terminal: add things (`ball pos=0,0,2`), `throw`,
 //! `remove ball1`, `pause`, `reset`, `save my.scene`... The `--gui` panel sends the same
 //! commands from buttons. The world is a `gaitkeeper::sandbox::Sandbox`.
@@ -31,7 +34,7 @@ use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
 use gaitkeeper::sandbox::{COMMANDS, Drive, Sandbox, SharedStatus, Status, is_object_joint};
 use gaitkeeper::urdf::{Actuation, UrdfOptions, load_urdf_file};
 use gaitkeeper::viz::Viewer;
-use gaitkeeper::{ActuatorKind, GroundContact, Model, forward, scene};
+use gaitkeeper::{ActuatorKind, GroundContact, Model, Solver, forward, scene};
 use std::f64::consts::PI;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -73,11 +76,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(20.0);
     let gui = args.iter().any(|a| a == "--gui");
+    // Contacts: MuJoCo-style constraints (default) or penalty springs.
+    let constraint = match get("--solver").as_deref() {
+        None | Some("constraint") => true,
+        Some("penalty") => false,
+        Some(o) => return Err(format!("--solver {o}: use constraint or penalty").into()),
+    };
 
     // ---- The robot ----
     let (model, path) = match &mjcf_path {
-        Some(p) => (load_mjcf_robot(p)?, p.clone()),
-        None => (load_urdf_robot(&urdf_path)?, urdf_path.clone()),
+        Some(p) => (load_mjcf_robot(p, constraint)?, p.clone()),
+        None => (load_urdf_robot(&urdf_path, constraint)?, urdf_path.clone()),
     };
     println!(
         "{}: {} bodies, {} actuators, {} contact spheres, {} meshes/shapes",
@@ -91,6 +100,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // ---- The world: a scene file (default: the playground), then any --add items ----
     let mut model = model;
     add_imu(&mut model);
+    model.solver = if constraint {
+        match model.solver {
+            Solver::Constraint(o) => Solver::Constraint(o), // the MJCF file's options
+            Solver::Penalty => Solver::Constraint(Default::default()),
+        }
+    } else {
+        Solver::Penalty
+    };
     let mut sb = Sandbox::new(model);
     if args.iter().any(|a| a == "--walk") {
         sb.drive.walking = true;
@@ -441,11 +458,13 @@ fn update_status(status: &Option<SharedStatus>, sb: &Sandbox) {
     }
 }
 
-fn load_urdf_robot(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
+/// `constraint`: MuJoCo-style contacts, which are firm at MuJoCo's usual 2 ms timestep;
+/// penalty springs need 0.5 ms.
+fn load_urdf_robot(path: &str, constraint: bool) -> Result<Model, Box<dyn std::error::Error>> {
     let robot = load_urdf_file(
         path,
         &UrdfOptions {
-            timestep: 5e-4,
+            timestep: if constraint { 2e-3 } else { 5e-4 },
             floating_base: true,
             base_pos: [0.0, 0.0, 0.45],
             actuation: Actuation::Position { kp: 60.0, kd: 2.0 },
@@ -484,11 +503,13 @@ fn load_urdf_robot(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
     Ok(model)
 }
 
-fn load_mjcf_robot(path: &str) -> Result<Model, Box<dyn std::error::Error>> {
+fn load_mjcf_robot(path: &str, constraint: bool) -> Result<Model, Box<dyn std::error::Error>> {
     let robot = load_mjcf_file(
         path,
         &MjcfOptions {
-            timestep: Some(5e-4),
+            // The file's timestep with MuJoCo-style contacts; penalty springs need 0.5 ms.
+            timestep: if constraint { None } else { Some(5e-4) },
+            constraint_solver: constraint,
             ..Default::default()
         },
     )?;
