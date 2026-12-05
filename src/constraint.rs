@@ -81,6 +81,10 @@ pub enum RowKind {
     Friction,
     /// A joint at its lower or upper limit (`id` = joint).
     Limit,
+    /// Dry friction along a tendon (`id` = tendon).
+    TendonFriction,
+    /// A tendon at its shortest or longest (`id` = tendon).
+    TendonLimit,
     /// A contact without friction (`id` = contact).
     Frictionless,
     /// One edge of a contact's friction pyramid (`id` = contact).
@@ -285,7 +289,7 @@ fn point_jac(model: &Model, data: &Data, body: usize, p: Vec3) -> (Vec<Vec3>, Ve
     (jp, jr)
 }
 
-fn mat_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
+pub(crate) fn mat_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
     [
         m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
         m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
@@ -293,7 +297,7 @@ fn mat_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
     ]
 }
 
-fn mat_t_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
+pub(crate) fn mat_t_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
     [
         m[0] * v[0] + m[3] * v[1] + m[6] * v[2],
         m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
@@ -302,7 +306,7 @@ fn mat_t_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
 }
 
 /// MuJoCo's `mju_mulQuat`.
-fn mul_quat(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+pub(crate) fn mul_quat(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [
         a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
         a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
@@ -536,32 +540,43 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                         .sqrt(),
                 )
             }
-            EqualityKind::Joint => {
-                let (j1, j2) = (eqs.obj1[e], eqs.obj2[e]);
-                let (qa1, d1) = (j.qpos_adr[j1], j.dof_adr[j1]);
-                let mut jac = vec![0.0; nv];
-                jac[d1] = 1.0;
-                let mut da = dof_w[d1];
-                let cpos = match j2 {
-                    Some(j2) => {
-                        let (qa2, d2) = (j.qpos_adr[j2], j.dof_adr[j2]);
-                        let dif = data.qpos[qa2] - model.qpos0[qa2];
+            EqualityKind::Joint | EqualityKind::Tendon => {
+                // Value, its value at qpos0, Jacobian and invweight of a joint or tendon.
+                let obj = |o: usize| -> (f64, f64, Vec<f64>, f64) {
+                    if eqs.kind[e] == EqualityKind::Tendon {
+                        (
+                            data.ten_length[o],
+                            data.ten_length0[o],
+                            data.ten_j[o].clone(),
+                            data.ten_invweight0[o],
+                        )
+                    } else {
+                        let (qa, d) = (j.qpos_adr[o], j.dof_adr[o]);
+                        (data.qpos[qa], model.qpos0[qa], unit(d), dof_w[d])
+                    }
+                };
+                let (v1, r1, mut jac, mut da) = obj(eqs.obj1[e]);
+                let cpos = match eqs.obj2[e] {
+                    Some(o2) => {
+                        let (v2, r2, jac2, w2) = obj(o2);
+                        let dif = v2 - r2;
                         let c = &dat;
                         let deriv = c[1]
                             + 2.0 * c[2] * dif
                             + 3.0 * c[3] * dif * dif
                             + 4.0 * c[4] * dif * dif * dif;
-                        jac[d2] += -deriv;
-                        da += dof_w[d2];
-                        data.qpos[qa1]
-                            - model.qpos0[qa1]
+                        for (a, b) in jac.iter_mut().zip(&jac2) {
+                            *a += b * -deriv;
+                        }
+                        da += w2;
+                        v1 - r1
                             - c[0]
                             - (c[1] * dif
                                 + c[2] * dif * dif
                                 + c[3] * dif * dif * dif
                                 + c[4] * dif * dif * dif * dif)
                     }
-                    None => data.qpos[qa1] - model.qpos0[qa1] - dat[0],
+                    None => v1 - r1 - dat[0],
                 };
                 rows.push(RowKind::Equality, e, jac, cpos, 0.0, da);
                 None
@@ -598,6 +613,33 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
         }
     }
 
+    // ---- Dry friction along tendons ----
+    let tn = &model.tendons;
+    for t in 0..tn.len() {
+        if tn.frictionloss[t] <= 0.0 {
+            continue;
+        }
+        let start = rows.len();
+        let jac = data.ten_j[t].clone();
+        rows.push(
+            RowKind::TendonFriction,
+            t,
+            jac,
+            0.0,
+            0.0,
+            data.ten_invweight0[t],
+        );
+        rows.floss[start] = tn.frictionloss[t];
+        group(
+            &mut rows,
+            start,
+            RowKind::TendonFriction,
+            tn.friction_solref[t],
+            tn.friction_solimp[t],
+            None,
+        );
+    }
+
     // ---- Joint limits ----
     for jnt in 0..model.njoints() {
         let Some(range) = j.range[jnt] else { continue };
@@ -622,6 +664,35 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                     RowKind::Limit,
                     j.limit_solref[jnt],
                     j.limit_solimp[jnt],
+                    None,
+                );
+            }
+        }
+    }
+
+    // ---- Tendon limits ----
+    for t in 0..tn.len() {
+        let Some(range) = tn.range[t] else { continue };
+        let (len, margin) = (data.ten_length[t], tn.margin[t]);
+        for side in [-1.0f64, 1.0] {
+            let dist = side * (range[if side < 0.0 { 0 } else { 1 }] - len);
+            if dist < margin {
+                let start = rows.len();
+                let jac = data.ten_j[t].iter().map(|x| x * -side).collect();
+                rows.push(
+                    RowKind::TendonLimit,
+                    t,
+                    jac,
+                    dist,
+                    margin,
+                    data.ten_invweight0[t],
+                );
+                group(
+                    &mut rows,
+                    start,
+                    RowKind::TendonLimit,
+                    tn.limit_solref[t],
+                    tn.limit_solimp[t],
                     None,
                 );
             }
@@ -739,7 +810,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
         let mut rk = vec![
             (
                 r_base,
-                if g.kind == RowKind::Friction {
+                if matches!(g.kind, RowKind::Friction | RowKind::TendonFriction) {
                     0.0
                 } else {
                     k_spring
@@ -819,7 +890,7 @@ fn jdot_v(model: &Model, data: &Data, rows: &mut Rows) {
         let weld = match eqs.kind[e] {
             EqualityKind::Connect => false,
             EqualityKind::Weld => true,
-            EqualityKind::Joint => continue,
+            EqualityKind::Joint | EqualityKind::Tendon => continue,
         };
         let dat = data.eq_data[e];
         let (b1, b2) = (eqs.obj1[e], eqs.obj2[e].unwrap_or(0));
@@ -923,7 +994,7 @@ fn evaluate(rows: &Rows, jar: &[f64]) -> (f64, Vec<f64>, Blocks) {
     };
     for g in &rows.groups {
         match g.kind {
-            RowKind::Friction => {
+            RowKind::Friction | RowKind::TendonFriction => {
                 let i = g.start;
                 let (r, fl) = (rows.r[i], rows.floss[i]);
                 if jar[i] <= -r * fl {

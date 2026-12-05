@@ -50,6 +50,9 @@ impl GpuBatch {
     }
 
     async fn new_async(model: Model, n_envs: usize) -> Result<Self, String> {
+        if !model.tendons.is_empty() {
+            return Err("tendons are not supported on the GPU (use the CPU batch)".into());
+        }
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance

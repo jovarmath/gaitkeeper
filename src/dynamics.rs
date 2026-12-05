@@ -101,7 +101,8 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
     // Servo damping, only while the motor isn't at its force limit (then it's a constant force).
     let a = &model.actuators;
     for i in 0..model.nu() {
-        if data.actuator_force[i].abs() < a.force_limit[i] {
+        // (Tendon servos' damping stays explicit: it couples the joints along the tendon.)
+        if a.tendon[i].is_none() && data.actuator_force[i].abs() < a.force_limit[i] {
             let d = model.joints.dof_adr[a.joint[i]];
             data.qld[d * nv + d] += dt * a.kd[i];
         }
@@ -206,6 +207,7 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
         data.qfrc_passive[d] = -model.dof_damping[d] * data.qvel[d];
         data.limit_damping[d] = 0.0;
     }
+    crate::tendon::passive(model, data);
     if matches!(model.solver, crate::model::Solver::Constraint(_)) {
         return; // limits are constraints there
     }
@@ -248,6 +250,16 @@ pub fn actuator_forces(model: &Model, data: &mut Data) {
     data.qfrc_actuator.fill(0.0);
     let a = &model.actuators;
     for i in 0..model.nu() {
+        if let Some(t) = a.tendon[i] {
+            let (q, v) = (data.ten_length[t], data.ten_velocity[t]);
+            let force = (a.gain[i] * data.ctrl[i] - a.kp[i] * q - a.kd[i] * v)
+                .clamp(-a.force_limit[i], a.force_limit[i]);
+            data.actuator_force[i] = force;
+            for (d, j) in data.ten_j[t].iter().enumerate() {
+                data.qfrc_actuator[d] += j * force;
+            }
+            continue;
+        }
         let jnt = a.joint[i];
         let (q, v) = (
             data.qpos[model.joints.qpos_adr[jnt]],
@@ -368,6 +380,7 @@ fn point_velocity(v: &Spatial, p: Vec3) -> Vec3 {
 pub fn forward(model: &Model, data: &mut Data) {
     fwd_position(model, data);
     fwd_velocity(model, data);
+    crate::tendon::tendon_kinematics(model, data);
     mass_matrix(model, data);
     bias_forces(model, data);
     passive_forces(model, data);

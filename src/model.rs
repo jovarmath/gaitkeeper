@@ -177,6 +177,9 @@ pub struct Actuators {
     /// Transmission ratio, for reporting the force in the actuator's own units (MuJoCo's
     /// `gear`; `gain` already includes it). 1 unless set.
     pub gear: Vec<f64>,
+    /// `Some(t)`: the actuator pulls on tendon `t` instead (`q`, `q̇` are its length and
+    /// rate of change, and the force acts along it), and `joint` is `usize::MAX`.
+    pub tendon: Vec<Option<usize>>,
 }
 
 /// A flat ground at `z = height`, with soft "penalty" contact.
@@ -307,6 +310,8 @@ pub enum EqualityKind {
     Weld,
     /// Joint 1 follows a polynomial of joint 2 (or stays at its `qpos0` offset alone).
     Joint,
+    /// The same for tendon lengths (offsets from their length at `qpos0`).
+    Tendon,
 }
 
 /// Equality constraints, one entry per constraint. `data` has MuJoCo's `eq_data` layout:
@@ -315,14 +320,14 @@ pub enum EqualityKind {
 ///   to body 1, torque scale; with `relpose_from_qpos0` the relative pose is taken from the
 ///   starting pose;
 /// - joint: polynomial coefficients `c0..c4`: `q1 − q1₀ = c0 + c1·d + … + c4·d⁴`,
-///   `d = q2 − q2₀`.
+///   `d = q2 − q2₀`; tendon: the same with tendon lengths.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Equalities {
     pub name: Vec<String>,
     pub kind: Vec<EqualityKind>,
-    /// Bodies (connect, weld; world = 0) or joints (joint).
+    /// Bodies (connect, weld; world = 0), joints (joint) or tendons (tendon).
     pub obj1: Vec<usize>,
-    /// Second body or joint; `None` for a joint held on its own.
+    /// Second body, joint or tendon; `None` for a joint or tendon held on its own.
     pub obj2: Vec<Option<usize>>,
     pub data: Vec<[f64; 11]>,
     pub relpose_from_qpos0: Vec<bool>,
@@ -363,6 +368,8 @@ pub struct Model {
     /// Constraints that hold bodies or joints together: closed loops, welded parts, coupled
     /// joints (see `Equalities`). Enforced by the constraint solver only.
     pub equalities: Equalities,
+    /// Tendons (see `tendon`).
+    pub tendons: crate::tendon::Tendons,
     /// How fast joints are pushed back inside their `range` (s). Smaller = stiffer stops.
     pub limit_timeconst: f64,
     /// How contacts and joint limits are resolved (see `Solver`).
@@ -405,6 +412,7 @@ impl Model {
             sites: Default::default(),
             sensors: Default::default(),
             equalities: Equalities::default(),
+            tendons: Default::default(),
             limit_timeconst: 0.02,
             self_collision: false,
             solver: Solver::Penalty,
@@ -457,7 +465,7 @@ impl Model {
         self.bodies.name.iter().position(|n| n == name)
     }
 
-    fn push_equality(
+    pub(crate) fn push_equality(
         &mut self,
         kind: EqualityKind,
         obj1: usize,
@@ -687,6 +695,30 @@ impl Model {
         a.kd.push(kd);
         a.force_limit.push(limit);
         a.gear.push(1.0);
+        a.tendon.push(None);
+        a.joint.len() - 1
+    }
+
+    pub(crate) fn push_tendon_actuator(
+        &mut self,
+        kind: ActuatorKind,
+        t: usize,
+        gain: f64,
+        kp: f64,
+        kd: f64,
+        limit: f64,
+    ) -> usize {
+        assert!(t < self.tendons.len(), "no tendon {t}");
+        assert!(limit > 0.0, "force limit must be positive");
+        let a = &mut self.actuators;
+        a.kind.push(kind);
+        a.joint.push(usize::MAX);
+        a.gain.push(gain);
+        a.kp.push(kp);
+        a.kd.push(kd);
+        a.force_limit.push(limit);
+        a.gear.push(1.0);
+        a.tendon.push(Some(t));
         a.joint.len() - 1
     }
 

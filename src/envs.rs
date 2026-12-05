@@ -84,9 +84,16 @@ impl Ctx<'_> {
     pub fn actuator_force(&self, i: usize) -> f64 {
         let (m, d) = (self.model, self.data);
         let a = &m.actuators;
-        let jnt = a.joint[i];
-        let q = d.qpos[m.joints.qpos_adr[jnt]];
-        let v = d.qvel[m.joints.dof_adr[jnt]];
+        let (q, v) = match a.tendon[i] {
+            Some(t) => (d.ten_length[t], d.ten_velocity[t]),
+            None => {
+                let jnt = a.joint[i];
+                (
+                    d.qpos[m.joints.qpos_adr[jnt]],
+                    d.qvel[m.joints.dof_adr[jnt]],
+                )
+            }
+        };
         (a.gain[i] * d.ctrl[i] - a.kp[i] * q - a.kd[i] * v)
             .clamp(-a.force_limit[i], a.force_limit[i])
     }

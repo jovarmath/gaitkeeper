@@ -95,6 +95,19 @@ pub struct Data {
     pub invweight: (Vec<[f64; 2]>, Vec<f64>),
     /// Cached `constraint::equality_data0`: equality data completed at `qpos0`.
     pub eq_data: Vec<[f64; 11]>,
+
+    // ---- Tendons (see `tendon`) ----
+    /// Length of each tendon.
+    pub ten_length: Vec<f64>,
+    /// Rate of change of each tendon's length.
+    pub ten_velocity: Vec<f64>,
+    /// `∂L/∂q` of each tendon, `nv` numbers each.
+    pub ten_j: Vec<Vec<f64>>,
+    /// Each spatial tendon's path, as polylines (one per pulley branch), for drawing.
+    pub ten_path: Vec<Vec<Vec<Vec3>>>,
+    /// Cached length and `J M⁻¹ Jᵀ` of each tendon at `qpos0` (`tendon::tendon0`).
+    pub ten_length0: Vec<f64>,
+    pub ten_invweight0: Vec<f64>,
 }
 
 impl Data {
@@ -107,13 +120,13 @@ impl Data {
             qpos: model.qpos0.clone(),
             qvel: vec![0.0; nv],
             qfrc_applied: vec![0.0; nv],
-            // Servos start holding the initial pose.
+            // Servos start holding the initial pose (tendon servos: set below).
             ctrl: (0..model.nu())
                 .map(|i| match model.actuators.kind[i] {
-                    ActuatorKind::Position => {
+                    ActuatorKind::Position if model.actuators.tendon[i].is_none() => {
                         model.qpos0[model.joints.qpos_adr[model.actuators.joint[i]]]
                     }
-                    ActuatorKind::Motor => 0.0,
+                    _ => 0.0,
                 })
                 .collect(),
             qacc: vec![0.0; nv],
@@ -146,6 +159,30 @@ impl Data {
             qacc_smooth: vec![0.0; nv],
             invweight: (Vec::new(), Vec::new()),
             eq_data: Vec::new(),
+            ten_length: vec![0.0; model.tendons.len()],
+            ten_velocity: vec![0.0; model.tendons.len()],
+            ten_j: vec![vec![0.0; nv]; model.tendons.len()],
+            ten_path: vec![Vec::new(); model.tendons.len()],
+            ten_length0: Vec::new(),
+            ten_invweight0: Vec::new(),
         }
+        .with_tendon_servos(model)
+    }
+
+    /// Tendon servos start holding the tendon's starting length.
+    fn with_tendon_servos(mut self, model: &Model) -> Self {
+        let a = &model.actuators;
+        let servos: Vec<(usize, usize)> = (0..model.nu())
+            .filter(|&i| a.kind[i] == ActuatorKind::Position)
+            .filter_map(|i| a.tendon[i].map(|t| (i, t)))
+            .collect();
+        if !servos.is_empty() {
+            crate::kinematics::fwd_position(model, &mut self);
+            crate::tendon::lengths(model, &mut self);
+            for (i, t) in servos {
+                self.ctrl[i] = self.ten_length[t];
+            }
+        }
+        self
     }
 }

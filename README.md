@@ -132,6 +132,35 @@ forward, stay level and straight, smooth low-torque actions, −2 for a fall; pl
 shaping: diagonal feet follow a 2 Hz clock, long swings are rewarded at touchdown, and
 planted feet must not slide.
 
+## Tendons
+
+A tendon is a length computed from the pose, with a spring, damping, dry friction and
+limits along it; actuators can pull on it and equality constraints can couple tendons. A
+**fixed** tendon is a weighted sum of joint positions (a differential, joints sharing a
+load); a **spatial** tendon is a string through sites on bodies, which wraps around spheres
+and cylinders on the way and can run over pulleys (a cable driving a finger, a muscle over
+an elbow):
+
+```rust
+use gaitkeeper::tendon::{PathElem, WrapShape};
+let t = model.add_spatial_tendon("flexor", vec![
+    PathElem::Site(on_upper_arm),
+    PathElem::Geom { body: forearm, pos: [0.0; 3], quat: [1.0, 0.0, 0.0, 0.0],
+                     radius: 0.05, shape: WrapShape::Cylinder, side: Some(above_elbow) },
+    PathElem::Site(on_forearm),
+]);
+model.tendons.stiffness[t] = 5.0;
+model.tendons.range[t] = Some([0.3, 0.8]);
+model.add_tendon_position_actuator(t, 40.0, 1.0, 100.0); // ctrl: target length
+```
+
+`data.ten_length`, `ten_velocity` and `ten_j` (`∂L/∂q`) hold the result, and `ten_path` the
+string's path (drawn in the Rerun viewer). Lengths, Jacobians and wrapping are MuJoCo's
+(`mj_tendon`, `mju_wrap`) and match it to rounding error. Friction and limits need the
+constraint solver; springs, damping and actuators work with either. Not yet: tendon
+armature, several wrapping geoms in a row (MuJoCo's wrap chains) and spools. Tendons run on
+the CPU only.
+
 ## Closed loops, welds and coupled joints
 
 Bodies form a tree, so a linkage that closes on itself, a part fixed to another without a
@@ -189,12 +218,14 @@ The **world** they can touch:
 - **`Solver::Penalty`** (the default for models built in code, and what the GPU runs): the
   springs described next.
 
-`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on seven models
+`tests/mujoco_match.rs` checks the constraint solver against MuJoCo 4.1 on eight models
 with contacts: falling and stacked balls; sliding and spinning balls and a leg with joint
 friction and limits (pyramidal and elliptic cones); boxes, capsules and cylinders on the
 floor, on a table and on each other, and a chain folding onto itself; cylinders on boxes
 and on each other, a capsule across a cylinder, ellipsoids on the floor, a box and a ball;
-a four-bar linkage, welds and coupled joints (equality constraints); and the Menagerie Go2
+a four-bar linkage, welds and coupled joints (equality constraints); an arm and a
+pendulum with tendons (fixed and spatial, wrapping, a pulley, springs, friction, limits,
+a tendon coupling and tendon actuators); and the Menagerie Go2
 dropped on the floor. Constraint forces and every row's force agree
 to 1e-11–1e-15, 400-step trajectories to 1e-13–1e-15 (stiff elliptic contact to
 1e-8–1e-7, as stick/slip switches amplify rounding). The convex scene's trajectory is
@@ -295,9 +326,10 @@ All kinds and their keys (with defaults): `--items` on the robot example, or
 form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping and
 armature, collision geoms (sphere, box, capsule, cylinder, ellipsoid, with stand-in spheres for
 the penalty solver), visual meshes and materials, `motor` and
-`position` actuators, equality constraints (`connect`, `weld`, `joint`, between bodies and
-joints), and keyframes. What is ignored but would change the physics (tendons, ...) is
-listed in `Mjcf::warnings`. Contact attributes
+`position` actuators on joints and tendons, sites, tendons (fixed and spatial, see
+"Tendons"), equality constraints (`connect`, `weld`, `joint`, `tendon`, between bodies,
+joints and tendons), and keyframes. What is ignored but would change the physics (tendon
+armature, several wrapping geoms in a row, ...) is listed in `Mjcf::warnings`. Contact attributes
 (`friction`, `condim`, `priority`, `solref`, `solimp`, `margin`), joint `frictionloss`,
 `solreflimit`/`solimplimit`/`margin` and `<option cone impratio>` are used by the
 constraint solver.

@@ -1,0 +1,77 @@
+<mujoco model="tendons">
+  <!-- Tendons against MuJoCo: fixed and spatial, wrapping around a cylinder and a
+       sphere (side sites outside and inside), a pulley, springs with a dead band,
+       damping, friction, limits, a tendon coupling and tendon actuators. -->
+  <option timestep="0.002"/>
+  <default>
+    <tendon damping="0.05"/>
+    <geom density="500"/>
+  </default>
+  <worldbody>
+    <geom type="plane" size="3 3 0.1"/>
+    <geom name="knob" type="sphere" pos="1 0 1.6" size="0.08" contype="0" conaffinity="0"/>
+    <site name="knob_side" pos="1 0 1.75"/>
+    <site name="knob_in" pos="1.02 0 1.6"/>
+    <site name="w_rope" pos="0.7 0 1.62"/>
+    <site name="w_inner" pos="0.75 0 1.5"/>
+    <site name="w_block1" pos="0 0.3 2.2"/>
+    <site name="w_block2" pos="1.3 0.3 2.2"/>
+    <body name="upper" pos="0 0 1.5">
+      <joint name="shoulder" axis="0 1 0" damping="0.1"/>
+      <geom type="capsule" fromto="0 0 0 0.4 0 0" size="0.04"/>
+      <site name="s_up" pos="0.1 0 0.06"/>
+      <body name="fore" pos="0.4 0 0">
+        <joint name="elbow" axis="0 1 0" range="-100 100"/>
+        <geom name="elbow_cyl" type="cylinder" size="0.05 0.03" euler="90 0 0"
+              contype="0" conaffinity="0"/>
+        <geom type="capsule" fromto="0 0 0 0.35 0 0" size="0.035"/>
+        <site name="s_fore" pos="0.2 0 0.04"/>
+        <site name="elbow_side" pos="0 0 0.2"/>
+      </body>
+    </body>
+    <body name="pend" pos="1.3 0 1.6">
+      <joint name="swing" axis="0 1 0" damping="0.05"/>
+      <joint name="slide" type="slide" axis="0 0 1" range="-0.2 0.2"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.5" size="0.03"/>
+      <site name="s_bob" pos="0 0 -0.5"/>
+      <site name="s_bob2" pos="0 0 -0.3"/>
+    </body>
+  </worldbody>
+  <tendon>
+    <fixed name="diff" stiffness="2" springlength="0.1" frictionloss="0.3"
+           range="-0.8 0.8" solreflimit="0.03 1">
+      <joint joint="shoulder" coef="1"/>
+      <joint joint="elbow" coef="-0.5"/>
+    </fixed>
+    <spatial name="flexor" stiffness="5" springlength="0.4 0.5">
+      <site site="s_up"/>
+      <geom geom="elbow_cyl" sidesite="elbow_side"/>
+      <site site="s_fore"/>
+    </spatial>
+    <spatial name="rope" range="0.6 0.75" damping="0.2">
+      <site site="w_rope"/>
+      <geom geom="knob" sidesite="knob_side"/>
+      <site site="s_bob"/>
+    </spatial>
+    <spatial name="inner" stiffness="3">
+      <site site="w_inner"/>
+      <geom geom="knob" sidesite="knob_in"/>
+      <site site="s_bob2"/>
+    </spatial>
+    <spatial name="block" frictionloss="0.2">
+      <site site="w_block1"/>
+      <site site="s_fore"/>
+      <pulley divisor="2"/>
+      <site site="w_block2"/>
+      <site site="s_bob"/>
+    </spatial>
+  </tendon>
+  <equality>
+    <tendon tendon1="inner" tendon2="flexor" polycoef="0 0.3 0 0 0" solref="0.05 1"/>
+  </equality>
+  <actuator>
+    <motor tendon="block" gear="3" ctrlrange="-1 1"/>
+    <position tendon="flexor" kp="40" kv="1" ctrlrange="0.3 0.8"/>
+    <motor joint="shoulder" ctrlrange="-2 2"/>
+  </actuator>
+</mujoco>

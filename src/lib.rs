@@ -21,6 +21,7 @@ pub mod sandbox;
 pub mod scene;
 pub mod sensor;
 pub mod tasks;
+pub mod tendon;
 pub mod urdf;
 #[cfg(feature = "viz")]
 pub mod viz;

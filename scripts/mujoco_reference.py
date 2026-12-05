@@ -89,6 +89,11 @@ def contact_reference(m, rng, args):
                     efc_aref=d.efc_aref.tolist(),
                     efc_force=d.efc_force.tolist(),
                     qfrc_constraint=d.qfrc_constraint.tolist(),
+                    qfrc_passive=d.qfrc_passive.tolist(),
+                    qfrc_actuator=d.qfrc_actuator.tolist(),
+                    ten_length=d.ten_length.tolist(),
+                    ten_velocity=d.ten_velocity.tolist(),
+                    ten_wrapnum=d.ten_wrapnum.tolist(),
                 )
             )
         if k in check_at:

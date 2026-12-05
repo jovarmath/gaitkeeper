@@ -20,18 +20,21 @@
 //!   (`contype`/`conaffinity`) → contact spheres (see `Model::add_box_points`); if it is in a
 //!   visible group (0–2) → a visual, with meshes from `<asset><mesh>` and colours from
 //!   `<material>` or `rgba`. A world `plane` → the ground; world boxes → terrain.
+//! - `<site>` → `Model::sites`.
+//! - `<tendon>`: `fixed` (joints) and `spatial` (sites, sphere/cylinder geoms with
+//!   `sidesite`, pulleys) with stiffness, springlength, damping, frictionloss, range and
+//!   their solref/solimp → `Model::tendons`.
 //! - `<actuator>`: `motor` (gear, ctrlrange/forcerange) → `Model::add_motor`, `position`
-//!   (kp, kv) → `Model::add_position_actuator`.
+//!   (kp, kv) → `Model::add_position_actuator`; on a `tendon` → the tendon versions.
+//! - `<equality>`: `connect`, `weld`, `joint` and `tendon` → `Model::equalities`.
 //! - `<keyframe><key>` → `Mjcf::keyframes`.
 //!
-//! - `<equality>`: `connect`, `weld` and `joint` between bodies and joints → `Model::equalities`.
-//!
 //! The physics is MuJoCo's: `tests/mujoco_match.rs` checks mass matrices, bias forces,
-//! contacts, limits, joint friction and equality constraints against MuJoCo itself (with
-//! the default constraint solver; `MjcfOptions::constraint_solver = false` uses this
-//! library's penalty contact instead, which ignores equality constraints). What would
-//! change the physics but is not supported (tendons, meshes as collision shapes, ...) is
-//! listed in `Mjcf::warnings`.
+//! contacts, limits, joint friction, tendons and equality constraints against MuJoCo
+//! itself (with the default constraint solver; `MjcfOptions::constraint_solver = false`
+//! uses this library's penalty contact instead, which ignores equality constraints and
+//! tendon friction and limits). What would change the physics but is not supported
+//! (meshes as collision shapes, tendon armature, ...) is listed in `Mjcf::warnings`.
 
 use crate::math::{
     Quat, Vec3, add, cross, dot, quat_from_axis_angle, quat_from_matrix, quat_mul, quat_normalize,
@@ -155,6 +158,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         classes: HashMap::new(),
         meshes: HashMap::new(),
         materials: HashMap::new(),
+        named_geoms: HashMap::new(),
         opts,
         warnings: BTreeSet::new(),
     };
@@ -265,11 +269,19 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
             match node.tag_name().name() {
                 "body" => b.body(&mut model, node, WORLD, [0.0; 3], "main", false)?,
                 "geom" => b.world_geom(&mut model, node)?,
+                "site" => b.site(&mut model, WORLD, node, "main", [0.0; 3])?,
                 "frame" | "replicate" => {
                     b.warn(format!("<{}> is not supported", node.tag_name().name()))
                 }
                 _ => {}
             }
+        }
+    }
+
+    // ---- Tendons ----
+    for sec in sections("tendon") {
+        for el in sec.children().filter(|n| n.is_element()) {
+            b.tendon(&mut model, el)?;
         }
     }
 
@@ -285,11 +297,6 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         for el in sec.children().filter(|n| n.is_element()) {
             b.equality(&mut model, el)?;
         }
-    }
-
-    // ---- What is ignored but would change the physics ----
-    if sections("tendon").any(|s| s.children().any(|n| n.is_element())) {
-        b.warn("<tendon> is ignored".into());
     }
 
     // ---- Keyframes ----
@@ -383,6 +390,8 @@ struct Builder<'a, 'o> {
     classes: HashMap<String, Class<'a>>,
     meshes: HashMap<String, (PathBuf, Vec3)>,
     materials: HashMap<String, [f32; 4]>,
+    /// Named geoms (body, pose in the body frame, type, first size), for tendon wrapping.
+    named_geoms: HashMap<String, (usize, Vec3, Quat, String, f64)>,
     opts: &'o MjcfOptions,
     /// Sorted and without repeats (one line per kind of problem).
     warnings: BTreeSet<String>,
@@ -425,7 +434,8 @@ impl<'a> Builder<'a, '_> {
                 let tag_ok = d.has_tag_name(tag)
                     || (d.has_tag_name("general") && is_actuator(tag))
                     || (d.has_tag_name("equality")
-                        && matches!(tag, "connect" | "weld" | "joint" | "tendon" | "flex"));
+                        && matches!(tag, "connect" | "weld" | "joint" | "tendon" | "flex"))
+                    || (d.has_tag_name("tendon") && matches!(tag, "fixed" | "spatial"));
                 if tag_ok && let Some(v) = d.attribute(key) {
                     return Some(v);
                 }
@@ -605,6 +615,7 @@ impl<'a> Builder<'a, '_> {
         for c in node.children().filter(|n| n.is_element()) {
             match c.tag_name().name() {
                 "body" => self.body(model, c, body, shift, class, moves)?,
+                "site" => self.site(model, body, c, class, shift)?,
                 "frame" | "replicate" | "attach" => {
                     self.warn(format!("<{}> is not supported", c.tag_name().name()))
                 }
@@ -859,6 +870,10 @@ impl<'a> Builder<'a, '_> {
         let ty = self.get(g, class, "type").unwrap_or("sphere");
         let (size, pos, quat) = self.geom_frame(g, class, shift)?;
         let s = |k: usize| size.get(k).copied().unwrap_or(0.0);
+        if let Some(n) = g.attribute("name") {
+            let v = (body, pos, quat, ty.to_string(), s(0));
+            self.named_geoms.insert(n.to_string(), v);
+        }
         let collides = self.num(g, class, "contype", 1.0)? != 0.0
             || self.num(g, class, "conaffinity", 1.0)? != 0.0;
         let visible = self.num(g, class, "group", 0.0)? <= 2.0;
@@ -994,7 +1009,193 @@ impl<'a> Builder<'a, '_> {
         self.geom(model, WORLD, g, "main", [0.0; 3], false, false, "world")
     }
 
-    /// One element of `<equality>`: connect, weld or joint (bodies, not sites).
+    /// A `<site>` on `body` (pose relative to the body frame moved by `shift`).
+    fn site(
+        &mut self,
+        model: &mut Model,
+        body: usize,
+        el: Node<'a, 'a>,
+        class: &str,
+        shift: Vec3,
+    ) -> Result<()> {
+        use crate::sensor::SiteShape;
+        let name = el
+            .attribute("name")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("site{}", model.sites.name.len()));
+        let pos = sub(self.vec(el, class, "pos", [0.0; 3])?, shift);
+        let quat = self.orientation(el, class)?;
+        let shape = match self.get(el, class, "type").unwrap_or("sphere") {
+            "capsule" => SiteShape::Capsule,
+            "cylinder" => SiteShape::Cylinder,
+            "box" => SiteShape::Box,
+            "ellipsoid" => SiteShape::Ellipsoid,
+            _ => SiteShape::Sphere,
+        };
+        let size = self.params(el, class, "size", [0.005, 0.005, 0.005])?;
+        model.add_site(&name, body, pos, quat, shape, size);
+        Ok(())
+    }
+
+    /// One `<tendon>` element: `fixed` (joints) or `spatial` (sites, wrapping geoms,
+    /// pulleys).
+    fn tendon(&mut self, model: &mut Model, el: Node<'a, 'a>) -> Result<()> {
+        use crate::tendon::{PathElem, WrapShape};
+        let tag = el.tag_name().name();
+        let class = "main";
+        let name = el.attribute("name").unwrap_or_default().to_string();
+        let site = |n: Option<&str>| -> Result<usize> {
+            let n = n.unwrap_or_default();
+            model
+                .site_id(n)
+                .ok_or_else(|| MjcfError(format!("tendon '{name}': unknown site '{n}'")))
+        };
+        let t = match tag {
+            "fixed" => {
+                let mut joints = Vec::new();
+                for c in el.children().filter(|n| n.has_tag_name("joint")) {
+                    let jn = c.attribute("joint").unwrap_or_default();
+                    let Some(j) = model.joint_id(jn) else {
+                        return err(format!("tendon '{name}': unknown joint '{jn}'"));
+                    };
+                    if !matches!(model.joints.kind[j], JointKind::Hinge | JointKind::Slide) {
+                        return err(format!(
+                            "tendon '{name}': joint '{jn}' must be hinge or slide"
+                        ));
+                    }
+                    let coef = c.attribute("coef").map_or(Ok(0.0), parse_num)?;
+                    joints.push((j, coef));
+                }
+                if joints.is_empty() {
+                    return err(format!("tendon '{name}' has no joints"));
+                }
+                model.add_fixed_tendon(&name, &joints)
+            }
+            "spatial" => {
+                let mut path = Vec::new();
+                for c in el.children().filter(|n| n.is_element()) {
+                    match c.tag_name().name() {
+                        "site" => path.push(PathElem::Site(site(c.attribute("site"))?)),
+                        "geom" => {
+                            let gn = c.attribute("geom").unwrap_or_default();
+                            let Some((body, pos, quat, ty, radius)) =
+                                self.named_geoms.get(gn).cloned()
+                            else {
+                                return err(format!("tendon '{name}': unknown geom '{gn}'"));
+                            };
+                            let shape = match ty.as_str() {
+                                "sphere" => WrapShape::Sphere,
+                                "cylinder" => WrapShape::Cylinder,
+                                _ => {
+                                    return err(format!(
+                                        "tendon '{name}': geom '{gn}' must be a sphere or cylinder"
+                                    ));
+                                }
+                            };
+                            let side =
+                                c.attribute("sidesite").map(|s| site(Some(s))).transpose()?;
+                            path.push(PathElem::Geom {
+                                body,
+                                pos,
+                                quat,
+                                radius,
+                                shape,
+                                side,
+                            });
+                        }
+                        "pulley" => {
+                            let divisor = c.attribute("divisor").map_or(Ok(0.0), parse_num)?;
+                            path.push(PathElem::Pulley { divisor });
+                        }
+                        _ => {}
+                    }
+                }
+                let is_site = |k: usize| matches!(path.get(k), Some(PathElem::Site(_)));
+                if path
+                    .windows(2)
+                    .any(|w| matches!(w, [PathElem::Geom { .. }, PathElem::Geom { .. }]))
+                {
+                    self.warn(format!(
+                        "tendon '{name}': several wrapping geoms in a row are not supported, tendon skipped"
+                    ));
+                    return Ok(());
+                }
+                let valid = path.len() >= 2
+                    && is_site(0)
+                    && is_site(path.len() - 1)
+                    && path.iter().enumerate().all(|(k, e)| match e {
+                        PathElem::Geom { radius, .. } => *radius > 0.0 && is_site(k + 1),
+                        PathElem::Pulley { divisor } => {
+                            *divisor > 0.0 && is_site(k - 1) && is_site(k + 1)
+                        }
+                        _ => true,
+                    });
+                if !valid {
+                    return err(format!(
+                        "tendon '{name}': a path is sites, with geoms and pulleys between sites"
+                    ));
+                }
+                model.add_spatial_tendon(&name, path)
+            }
+            other => {
+                self.warn(format!("<tendon><{other}> is not supported"));
+                return Ok(());
+            }
+        };
+        let num = |k: &str| self.num(el, class, k, 0.0);
+        let (stiffness, damping, frictionloss, margin) = (
+            num("stiffness")?,
+            num("damping")?,
+            num("frictionloss")?,
+            num("margin")?,
+        );
+        if num("armature")? != 0.0 {
+            self.warn(format!("tendon '{name}': armature is ignored"));
+        }
+        let spring = match self.get(el, class, "springlength") {
+            None => None,
+            Some(v) => match nums(v)?.as_slice() {
+                [a] | [a, -1.0] if *a != -1.0 => Some([*a, *a]),
+                [a, b] if !(*a == -1.0 && *b == -1.0) => Some([*a, *b]),
+                _ => None,
+            },
+        };
+        let range = match self.get(el, class, "range") {
+            None => None,
+            Some(r) => {
+                let on = match self.get(el, class, "limited") {
+                    Some("true") => true,
+                    Some("false") => false,
+                    _ => self.autolimits,
+                };
+                let [lo, hi] = <[f64; 2]>::try_from(nums(r)?)
+                    .map_err(|_| MjcfError(format!("tendon '{name}': range needs 2 numbers")))?;
+                (on && lo < hi).then_some([lo, hi])
+            }
+        };
+        let solref = |k: &str| self.params(el, class, k, crate::model::SOLREF);
+        let solimp = |k: &str| self.params(el, class, k, crate::model::SOLIMP);
+        let (lr, li, fr, fi) = (
+            solref("solreflimit")?,
+            solimp("solimplimit")?,
+            solref("solreffriction")?,
+            solimp("solimpfriction")?,
+        );
+        let tn = &mut model.tendons;
+        tn.stiffness[t] = stiffness;
+        tn.damping[t] = damping;
+        tn.frictionloss[t] = frictionloss;
+        tn.margin[t] = margin;
+        tn.spring_length[t] = spring;
+        tn.range[t] = range;
+        tn.limit_solref[t] = lr;
+        tn.limit_solimp[t] = li;
+        tn.friction_solref[t] = fr;
+        tn.friction_solimp[t] = fi;
+        Ok(())
+    }
+
+    /// One element of `<equality>`: connect, weld, joint or tendon (bodies, not sites).
     fn equality(&mut self, model: &mut Model, el: Node<'a, 'a>) -> Result<()> {
         let tag = el.tag_name().name();
         let class = "main";
@@ -1052,6 +1253,23 @@ impl<'a> Builder<'a, '_> {
                 let ts = self.num(el, class, "torquescale", 1.0)?;
                 model.add_weld(b1, b2, relpose, anchor, ts)
             }
+            "tendon" => {
+                let tendon = |key: &str| -> Result<Option<usize>> {
+                    match el.attribute(key) {
+                        None => Ok(None),
+                        Some(n) => match model.tendon_id(n) {
+                            Some(t) => Ok(Some(t)),
+                            None => err(format!("equality '{name}': unknown tendon '{n}'")),
+                        },
+                    }
+                };
+                let Some(t1) = tendon("tendon1")? else {
+                    return err(format!("tendon equality '{name}' needs tendon1"));
+                };
+                let t2 = tendon("tendon2")?;
+                let poly = self.params(el, class, "polycoef", [0.0, 1.0, 0.0, 0.0, 0.0])?;
+                model.add_tendon_coupling(t1, t2, poly)
+            }
             "joint" => {
                 let Some(j1) = joint("joint1")? else {
                     return err(format!("joint equality '{name}' needs joint1"));
@@ -1077,27 +1295,36 @@ impl<'a> Builder<'a, '_> {
         let tag = a.tag_name().name();
         let name = a.attribute("name").unwrap_or(tag).to_string();
         let class = "main";
-        let Some(joint) = a.attribute("joint") else {
-            self.warn(format!(
-                "actuator '{name}': only joint actuators are supported"
-            ));
-            return Ok(());
+        // What it drives: a joint (Ok) or a tendon (Err).
+        let target: std::result::Result<usize, usize> = if let Some(tn) = a.attribute("tendon") {
+            match model.tendon_id(tn) {
+                Some(t) => Err(t),
+                None => return err(format!("actuator '{name}': unknown tendon '{tn}'")),
+            }
+        } else {
+            let Some(joint) = a.attribute("joint") else {
+                self.warn(format!(
+                    "actuator '{name}': only joint and tendon actuators are supported"
+                ));
+                return Ok(());
+            };
+            let Some(jnt) = model.joint_id(joint) else {
+                return err(format!("actuator '{name}': unknown joint '{joint}'"));
+            };
+            if !matches!(model.joints.kind[jnt], JointKind::Hinge | JointKind::Slide) {
+                self.warn(format!(
+                    "actuator '{name}': only hinge and slide joints can be driven"
+                ));
+                return Ok(());
+            }
+            if model.joint_actuator(jnt).is_some() {
+                self.warn(format!(
+                    "actuator '{name}': joint '{joint}' already has one, skipped"
+                ));
+                return Ok(());
+            }
+            Ok(jnt)
         };
-        let Some(jnt) = model.joint_id(joint) else {
-            return err(format!("actuator '{name}': unknown joint '{joint}'"));
-        };
-        if !matches!(model.joints.kind[jnt], JointKind::Hinge | JointKind::Slide) {
-            self.warn(format!(
-                "actuator '{name}': only hinge and slide joints can be driven"
-            ));
-            return Ok(());
-        }
-        if model.joint_actuator(jnt).is_some() {
-            self.warn(format!(
-                "actuator '{name}': joint '{joint}' already has one, skipped"
-            ));
-            return Ok(());
-        }
         let gear = match self.get(a, class, "gear") {
             Some(g) => nums(g)?.first().copied().unwrap_or(1.0),
             None => 1.0,
@@ -1126,7 +1353,10 @@ impl<'a> Builder<'a, '_> {
                     (None, Some(c)) => gear.abs() * biggest(c),
                     _ => UNLIMITED,
                 };
-                model.add_motor(jnt, gear, limit);
+                match target {
+                    Ok(jnt) => model.add_motor(jnt, gear, limit),
+                    Err(t) => model.add_tendon_motor(t, gear, limit),
+                };
             }
             "position" => {
                 if gear != 1.0 {
@@ -1134,7 +1364,11 @@ impl<'a> Builder<'a, '_> {
                 }
                 let kp = self.num(a, class, "kp", 1.0)?;
                 let kv = self.num(a, class, "kv", 0.0)?;
-                model.add_position_actuator(jnt, kp, kv, force.map_or(UNLIMITED, biggest));
+                let limit = force.map_or(UNLIMITED, biggest);
+                match target {
+                    Ok(jnt) => model.add_position_actuator(jnt, kp, kv, limit),
+                    Err(t) => model.add_tendon_position_actuator(t, kp, kv, limit),
+                };
             }
             other => self.warn(format!("<{other}> actuators are not supported")),
         }

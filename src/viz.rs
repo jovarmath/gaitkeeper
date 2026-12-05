@@ -167,6 +167,29 @@ impl Viewer {
             )?;
         }
 
+        // Spatial tendons as strings (each pulley branch its own strip), lengths as plots.
+        let strands: Vec<Vec<[f32; 3]>> = data
+            .ten_path
+            .iter()
+            .flatten()
+            .map(|s| s.iter().map(|&p| f3(p)).collect())
+            .collect();
+        if !strands.is_empty() {
+            rec.log(
+                "world/tendons",
+                &LineStrips3D::new(strands)
+                    .with_radii([0.004])
+                    .with_colors([Color::from_u32(0x9C6ADEFF)]),
+            )?;
+        }
+        for (t, l) in data.ten_length.iter().enumerate() {
+            let name = &model.tendons.name[t];
+            rec.log(
+                format!("plots/tendon_length/{t}_{name}"),
+                &Scalars::new([*l]),
+            )?;
+        }
+
         // Contact forces as arrows from the contact point (1 cm per 5 N).
         let (origins, vectors): (Vec<_>, Vec<_>) = data
             .contacts

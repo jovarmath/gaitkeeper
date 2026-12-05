@@ -166,6 +166,14 @@ fn equality_constraints_match_mujoco() {
     check_contact("equality", 1e-8);
 }
 
+/// Tendons: fixed and spatial, wrapping around a cylinder and a sphere (side sites outside
+/// and inside), a pulley, springs, damping, friction, limits, a tendon coupling and tendon
+/// actuators.
+#[test]
+fn tendons_match_mujoco() {
+    check_contact("tendon", 1e-8);
+}
+
 /// The Menagerie Go2 dropped on the floor with random motor torques: elliptic cones
 /// (impratio 100), condim 6 feet with priority and their own solimp, joint friction, box
 /// and cylinder links.
@@ -215,6 +223,18 @@ fn check_contact_until(name: &str, traj_tol: f64, until: usize) {
             &sorted(vec(&s["efc_force"])),
         );
         worst_rows = worst_rows.max(er);
+        // Newer fixtures also hold tendon lengths and the forces before constraints.
+        for (key, ours) in [
+            ("ten_length", &data.ten_length),
+            ("ten_velocity", &data.ten_velocity),
+            ("qfrc_passive", &data.qfrc_passive),
+            ("qfrc_actuator", &data.qfrc_actuator),
+        ] {
+            if let Some(v) = s.get(key) {
+                let e = rel_err(ours, &vec(v));
+                assert!(e < 1e-12, "step {step}: {key} differs by {e:e}");
+            }
+        }
         eprintln!("step {step}: {nefc} rows, constraint force error {e:.1e}, row forces {er:.1e}");
     }
     let t = &refs["trajectory"];
