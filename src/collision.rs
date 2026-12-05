@@ -295,10 +295,10 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
 }
 
 /// A shape for `shape_contacts`.
-struct Shape {
+struct Shape<'a> {
     what: Collider,
     body: usize,
-    prim: Option<narrowphase::Prim>,
+    prim: Option<narrowphase::Prim<'a>>,
     surface: crate::Surface,
 }
 
@@ -341,6 +341,8 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
                 pos: [0.0, 0.0, g.height],
                 mat: quat_to_mat([1.0, 0.0, 0.0, 0.0]),
                 size: [0.0; 3],
+                mesh: None,
+                hfield: None,
             }),
             surface: g.surface,
         });
@@ -356,6 +358,8 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
                 pos: add(data.xpos[b], quat_rotate(data.xquat[b], sp.pos[s])),
                 mat: quat_to_mat(data.xquat[b]),
                 size: [sp.radius[s], 0.0, 0.0],
+                mesh: None,
+                hfield: None,
             }),
             surface: sp.surface[s],
         });
@@ -376,16 +380,28 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
             } => (Kind::Cylinder, [radius, half_length, 0.0]),
             GeomShape::Ellipsoid { radii } => (Kind::Ellipsoid, radii),
             GeomShape::Heightfield { .. } => (Kind::Plane, [0.0; 3]), // marker, see below
+            GeomShape::Mesh(_) => (Kind::Mesh, [0.0; 3]),
+            GeomShape::HField(_) => (Kind::HField, [0.0; 3]),
         };
-        let hfield = matches!(gm.shape[g], GeomShape::Heightfield { .. });
+        let mesh = match &gm.shape[g] {
+            GeomShape::Mesh(m) => Some(&**m),
+            _ => None,
+        };
+        let hfield = match &gm.shape[g] {
+            GeomShape::HField(h) => Some(&**h),
+            _ => None,
+        };
+        let smooth = matches!(gm.shape[g], GeomShape::Heightfield { .. });
         shapes.push(Shape {
             what: Collider::Geom(g),
             body: gm.body[g],
-            prim: (!hfield).then_some(Prim {
+            prim: (!smooth).then_some(Prim {
                 kind,
                 pos,
                 mat: quat_to_mat(quat),
                 size,
+                mesh,
+                hfield,
             }),
             surface: gm.surface[g],
         });
@@ -518,7 +534,27 @@ fn heightfield_points(
         }
         // The lowest point.
         Kind::Ellipsoid => (0.0, vec![crate::ccd::support_point(p, [0.0, 0.0, -1.0])]),
-        Kind::Plane => return,
+        Kind::Mesh => {
+            let Some(mesh) = p.mesh else { return };
+            let m = &p.mat;
+            let pts = mesh
+                .hull
+                .iter()
+                .map(|&i| {
+                    let l = mesh.vert[i].map(|x| x as f64);
+                    add(
+                        p.pos,
+                        [
+                            m[0] * l[0] + m[1] * l[1] + m[2] * l[2],
+                            m[3] * l[0] + m[4] * l[1] + m[5] * l[2],
+                            m[6] * l[0] + m[7] * l[1] + m[8] * l[2],
+                        ],
+                    )
+                })
+                .collect();
+            (0.0, pts)
+        }
+        Kind::Plane | Kind::HField => return,
     };
     for c in points {
         if let Some((pos, normal, depth)) =

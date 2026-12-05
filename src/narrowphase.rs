@@ -29,24 +29,31 @@ const MAXVAL: f64 = 1e10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Plane,
+    /// A MuJoCo heightfield, in `Prim::hfield`.
+    HField,
     Sphere,
     Capsule,
     Ellipsoid,
     Cylinder,
     Box,
+    /// A convex mesh (its hull), in `Prim::mesh`.
+    Mesh,
 }
 
 /// A shape placed in the world. `size` as MuJoCo's `geom_size`: sphere `[r]`, capsule and
 /// cylinder `[r, half length]`, box half sizes; a plane is infinite with normal = local z.
+/// A mesh's vertices are in `mesh`, in this frame; its `size` is unused.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Prim {
+pub struct Prim<'a> {
     pub kind: Kind,
     pub pos: Vec3,
     pub mat: Mat3,
     pub size: [f64; 3],
+    pub mesh: Option<&'a crate::mesh::ConvexMesh>,
+    pub hfield: Option<&'a crate::hfield::HField>,
 }
 
-impl Prim {
+impl Prim<'_> {
     /// Radius of a sphere around `pos` that holds the shape (∞ for a plane).
     pub fn rbound(&self) -> f64 {
         let s = self.size;
@@ -57,6 +64,8 @@ impl Prim {
             Kind::Ellipsoid => s[0].max(s[1]).max(s[2]),
             Kind::Cylinder => (s[0] * s[0] + s[1] * s[1]).sqrt(),
             Kind::Box => dot(s, s).sqrt(),
+            Kind::Mesh => self.mesh.map_or(0.0, |m| m.rbound()),
+            Kind::HField => self.hfield.map_or(0.0, |h| h.rbound()),
         }
     }
 }
@@ -98,6 +107,9 @@ pub fn collide(a: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContact>) -> bo
             capsule_box(out, margin, p1, m1, s1, p2, m2, s2);
         }
         (Box, Box) => box_box(out, margin, p1, m1, s1, p2, m2, s2),
+        // MuJoCo collides neither planes nor heightfields with each other.
+        (Plane | HField, Plane | HField) => return false,
+        (HField, _) => crate::ccd::hfield_convex(a, b, margin, out),
         // No special function in MuJoCo either: general convex collision (GJK/EPA).
         (Plane, _) => crate::ccd::plane_convex(a, b, margin, out),
         _ => crate::ccd::convex(a, b, margin, out),
@@ -1111,8 +1123,10 @@ mod tests {
 
     const ID: Mat3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-    fn prim(kind: Kind, pos: Vec3, quat: [f64; 4], size: [f64; 3]) -> Prim {
+    fn prim(kind: Kind, pos: Vec3, quat: [f64; 4], size: [f64; 3]) -> Prim<'static> {
         Prim {
+            mesh: None,
+            hfield: None,
             kind,
             pos,
             mat: quat_to_mat(crate::math::quat_normalize(quat)),

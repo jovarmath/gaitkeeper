@@ -17,8 +17,9 @@
 //!   body is welded to its parent. `<origin>` places the child, `<axis>` is the joint axis,
 //!   `<limit lower upper effort>` → joint range and actuator force limit,
 //!   `<dynamics damping>` → joint damping.
-//! - `<collision>` with `<sphere>` → a contact sphere. Other shapes are skipped with a
-//!   warning (contact is sphere-vs-ground only for now: put small spheres on the feet).
+//! - `<collision>`: `<sphere>` → a contact sphere; with `collision_shapes`, `<box>`,
+//!   `<cylinder>` and `<mesh>` (STL or OBJ, as its convex hull) → exact shapes for the
+//!   constraint solver, with stand-in spheres for the penalty solver.
 //! - The root link is welded to the world, or gets a `Free` joint with `floating_base`.
 //!
 //! Visual meshes are ignored; the viewer draws bodies, joints and spheres.
@@ -384,8 +385,39 @@ fn add_link(
                 };
                 model.add_shape(body, o.pos, o.quat, shape, r);
             }
+            Some(s) if shapes && s.has_tag_name("mesh") => {
+                let file = attr(s, "filename")?;
+                let scale = match s.attribute("scale") {
+                    Some(v) => vec3(v)?,
+                    None => [1.0; 3],
+                };
+                let Some(path) = resolve_mesh(file, env.opts) else {
+                    warnings.push(format!(
+                        "link '{name}': collision mesh '{file}' not found (see UrdfOptions::package_paths)"
+                    ));
+                    continue;
+                };
+                let opts = crate::mesh::MeshOptions {
+                    scale,
+                    ..Default::default()
+                };
+                let mesh = crate::mesh::load_file(&path).and_then(|(v, f)| {
+                    crate::mesh::ConvexMesh::compile(file, &v, &f, &opts)
+                });
+                match mesh {
+                    Ok(m) => {
+                        // Placed in the mesh's own frame (centre of mass, principal axes).
+                        let (pos, quat) = crate::mesh::frame_accum(o.pos, o.quat, m.pos, m.quat);
+                        let half = [0, 1, 2].map(|k| 0.5 * (m.aamm[3 + k] - m.aamm[k]));
+                        let r = (0.2 * half.iter().copied().fold(f64::MAX, f64::min)).min(0.01);
+                        let shape = GeomShape::Mesh(std::sync::Arc::new(m));
+                        model.add_shape(body, pos, quat, shape, r);
+                    }
+                    Err(e) => warnings.push(format!("link '{name}': {e}")),
+                }
+            }
             Some(s) if shapes => warnings.push(format!(
-                "link '{name}': <{}> collision skipped (spheres, boxes and cylinders collide)",
+                "link '{name}': <{}> collision skipped (spheres, boxes, cylinders and meshes collide)",
                 s.tag_name().name()
             )),
             _ => {}
@@ -741,6 +773,54 @@ mod tests {
             "foot should touch the ground: z = {}",
             foot[2]
         );
+    }
+
+    #[test]
+    fn mesh_collision_is_its_convex_hull_in_its_own_frame() {
+        let dir = std::env::temp_dir().join(format!("gk_urdf_mesh_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A tetrahedron in millimetres, scaled to metres below.
+        let p = [
+            [0.0, 0.0, 0.0],
+            [100.0, 0.0, 0.0],
+            [0.0, 100.0, 0.0],
+            [0.0, 0.0, 100.0],
+        ];
+        let mut stl = String::from("solid t\n");
+        for f in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+            stl += " facet normal 0 0 0\n  outer loop\n";
+            for i in f {
+                stl += &format!("   vertex {} {} {}\n", p[i][0], p[i][1], p[i][2]);
+            }
+            stl += "  endloop\n endfacet\n";
+        }
+        std::fs::write(dir.join("tet.stl"), stl + "endsolid t\n").unwrap();
+        let xml = r#"
+<robot name="r">
+  <link name="body">
+    <inertial><mass value="1"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+    <collision><origin xyz="0 0 0.5"/>
+      <geometry><mesh filename="tet.stl" scale="0.001 0.001 0.001"/></geometry></collision>
+  </link>
+</robot>"#;
+        let path = dir.join("robot.urdf");
+        std::fs::write(&path, xml).unwrap();
+        let urdf = load_urdf_file(&path, &UrdfOptions::default()).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(urdf.warnings.is_empty(), "{:?}", urdf.warnings);
+        let m = &urdf.model;
+        let g = (0..m.geoms.body.len())
+            .find(|&g| matches!(m.geoms.shape[g], GeomShape::Mesh(_)))
+            .expect("a mesh geom");
+        let GeomShape::Mesh(mesh) = &m.geoms.shape[g] else {
+            unreachable!()
+        };
+        assert!((mesh.volume - 0.1f64.powi(3) / 6.0).abs() < 1e-9);
+        // Its frame sits at the tetrahedron's centre of mass.
+        let c = m.geoms.pos[g];
+        for (k, want) in [0.025, 0.025, 0.525].into_iter().enumerate() {
+            assert!((c[k] - want).abs() < 1e-7, "{c:?}");
+        }
     }
 
     #[test]

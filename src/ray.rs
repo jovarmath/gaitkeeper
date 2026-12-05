@@ -45,7 +45,8 @@ pub struct RayHit {
 }
 
 /// The first thing the ray from `pnt` along `vec` hits, ignoring body `exclude`: the
-/// ground, collision spheres and geoms (heightfields are not hit yet).
+/// ground, collision spheres and geoms, meshes and MuJoCo heightfields (the penalty
+/// solver's `Heightfield` is not hit yet).
 pub fn cast(
     model: &Model,
     data: &Data,
@@ -99,6 +100,16 @@ pub fn cast(
                 half_length,
             } => RayShape::Cylinder(radius, half_length),
             GeomShape::Ellipsoid { radii } => RayShape::Ellipsoid(radii),
+            GeomShape::Mesh(ref m) => {
+                let (pos, quat) = geom_pose(model, data, g);
+                consider(ray_mesh(pos, &quat_to_mat(quat), m, pnt, vec), b);
+                continue;
+            }
+            GeomShape::HField(ref h) => {
+                let (pos, quat) = geom_pose(model, data, g);
+                consider(ray_hfield(pos, &quat_to_mat(quat), h, pnt, vec), b);
+                continue;
+            }
             _ => continue,
         };
         let (pos, quat) = geom_pose(model, data, g);
@@ -118,6 +129,78 @@ pub fn ray_shape(pos: Vec3, mat: &[f64; 9], shape: RayShape, pnt: Vec3, vec: Vec
         RayShape::Cylinder(r, h) => ray_cylinder(pos, mat, [r, h], pnt, vec),
         RayShape::Box(s) => ray_box(pos, mat, s, pnt, vec),
     }
+}
+
+/// Where the ray first meets a mesh's triangles (MuJoCo's `mj_rayMesh`), −1 if it misses.
+pub fn ray_mesh(
+    pos: Vec3,
+    mat: &[f64; 9],
+    mesh: &crate::mesh::ConvexMesh,
+    pnt: Vec3,
+    vec: Vec3,
+) -> f64 {
+    let a = mesh.aamm;
+    let size = [0, 1, 2].map(|k| a[k].abs().max(a[3 + k].abs()));
+    if ray_box(pos, mat, size, pnt, vec) < 0.0 {
+        return -1.0;
+    }
+    let (lpnt, lvec) = ray_map(pos, mat, pnt, vec);
+    // Two axes across the ray.
+    let mut b0 = [1.0; 3];
+    if lvec[0].abs() >= lvec[1].abs() && lvec[0].abs() >= lvec[2].abs() {
+        b0[0] = 0.0;
+    } else if lvec[1].abs() >= lvec[2].abs() {
+        b0[1] = 0.0;
+    } else {
+        b0[2] = 0.0;
+    }
+    let mut b1 = add(b0, scale(lvec, -dot(lvec, b0) / dot(lvec, lvec)));
+    crate::ccd::normalize3(&mut b1);
+    b0 = cross(b1, lvec);
+    crate::ccd::normalize3(&mut b0);
+    let mut x = -1.0;
+    for f in &mesh.face {
+        let v = f.map(|i| mesh.vert[i].map(|c| c as f64));
+        let sol = ray_triangle(v, lpnt, lvec, b0, b1);
+        if sol >= 0.0 && (x < 0.0 || sol < x) {
+            x = sol;
+        }
+    }
+    x
+}
+
+/// MuJoCo's `mju_rayTriangle`: `b0`, `b1` span the plane across the ray.
+fn ray_triangle(v: [Vec3; 3], lpnt: Vec3, lvec: Vec3, b0: Vec3, b1: Vec3) -> f64 {
+    let dif = v.map(|p| sub(p, lpnt));
+    let planar = dif.map(|d| [dot(b0, d), dot(b1, d)]);
+    for k in 0..2 {
+        if planar.iter().all(|p| p[k] > 0.0) || planar.iter().all(|p| p[k] < 0.0) {
+            return -1.0;
+        }
+    }
+    let a = [
+        planar[0][0] - planar[2][0],
+        planar[1][0] - planar[2][0],
+        planar[0][1] - planar[2][1],
+        planar[1][1] - planar[2][1],
+    ];
+    let b = [-planar[2][0], -planar[2][1]];
+    let det = a[0] * a[3] - a[1] * a[2];
+    if det.abs() < MINVAL {
+        return -1.0;
+    }
+    let t0 = (a[3] * b[0] - a[1] * b[1]) / det;
+    let t1 = (-a[2] * b[0] + a[0] * b[1]) / det;
+    if t0 < 0.0 || t1 < 0.0 || t0 + t1 > 1.0 {
+        return -1.0;
+    }
+    let nrm = cross(sub(v[0], v[2]), sub(v[1], v[2]));
+    let denom = dot(lvec, nrm);
+    if denom.abs() < MINVAL {
+        return -1.0;
+    }
+    let x = -dot(sub(lpnt, v[2]), nrm) / denom;
+    if x < 0.0 { -1.0 } else { x }
 }
 
 /// The ray in the shape's frame.
@@ -256,9 +339,16 @@ fn ray_cylinder(pos: Vec3, mat: &[f64; 9], size: [f64; 2], pnt: Vec3, vec: Vec3)
 }
 
 fn ray_box(pos: Vec3, mat: &[f64; 9], size: Vec3, pnt: Vec3, vec: Vec3) -> f64 {
+    ray_box_all(pos, mat, size, pnt, vec).0
+}
+
+/// `ray_box`, also returning where the ray crosses each face (−x, +x, −y, +y, −z, +z;
+/// −1 where it does not).
+fn ray_box_all(pos: Vec3, mat: &[f64; 9], size: Vec3, pnt: Vec3, vec: Vec3) -> (f64, [f64; 6]) {
+    let mut all = [-1.0; 6];
     let ssz = size[0] * size[0] + size[1] * size[1] + size[2] * size[2];
     if ray_sphere(pos, ssz, pnt, vec) < 0.0 {
-        return -1.0;
+        return (-1.0, all);
     }
     const IFACE: [[usize; 2]; 3] = [[1, 2], [0, 2], [0, 1]];
     let (lp, lv) = ray_map(pos, mat, pnt, vec);
@@ -272,9 +362,118 @@ fn ray_box(pos: Vec3, mat: &[f64; 9], size: Vec3, pnt: Vec3, vec: Vec3) -> f64 {
             if sol >= 0.0 {
                 let [a, b] = IFACE[i];
                 let (p0, p1) = (lp[a] + sol * lv[a], lp[b] + sol * lv[b]);
-                if p0.abs() <= size[a] && p1.abs() <= size[b] && (x < 0.0 || sol < x) {
+                if p0.abs() <= size[a] && p1.abs() <= size[b] {
+                    if x < 0.0 || sol < x {
+                        x = sol;
+                    }
+                    all[2 * i + if side > 0.0 { 1 } else { 0 }] = sol;
+                }
+            }
+        }
+    }
+    (x, all)
+}
+
+/// Where the ray first meets a heightfield at `pos` with orientation `mat`: its surface
+/// triangles, its base box, or its sides (MuJoCo's `mj_rayHfield`); −1 if it misses.
+pub fn ray_hfield(
+    pos: Vec3,
+    mat: &[f64; 9],
+    h: &crate::hfield::HField,
+    pnt: Vec3,
+    vec: Vec3,
+) -> f64 {
+    let (nrow, ncol, size, data) = (h.nrow, h.ncol, h.size, &h.data);
+    let base_size = [size[0], size[1], size[3] * 0.5];
+    let base_pos = [
+        pos[0] - mat[2] * size[3] * 0.5,
+        pos[1] - mat[5] * size[3] * 0.5,
+        pos[2] - mat[8] * size[3] * 0.5,
+    ];
+    let top_size = [size[0], size[1], size[2] * 0.5];
+    let top_pos = [
+        pos[0] + mat[2] * size[2] * 0.5,
+        pos[1] + mat[5] * size[2] * 0.5,
+        pos[2] + mat[8] * size[2] * 0.5,
+    ];
+    let mut x = ray_box(base_pos, mat, base_size, pnt, vec);
+    let (top, all) = ray_box_all(top_pos, mat, top_size, pnt, vec);
+    if top < 0.0 {
+        return x;
+    }
+    let (lpnt, lvec) = ray_map(pos, mat, pnt, vec);
+    let mut b0 = [1.0; 3];
+    if lvec[0].abs() >= lvec[1].abs() && lvec[0].abs() >= lvec[2].abs() {
+        b0[0] = 0.0;
+    } else if lvec[1].abs() >= lvec[2].abs() {
+        b0[1] = 0.0;
+    } else {
+        b0[2] = 0.0;
+    }
+    let mut b1 = add(b0, scale(lvec, -dot(lvec, b0) / dot(lvec, lvec)));
+    crate::ccd::normalize3(&mut b1);
+    b0 = cross(b1, lvec);
+    crate::ccd::normalize3(&mut b0);
+
+    // The stretch of the ray inside the top box.
+    let mut seg = [0.0, top];
+    for &a in &all {
+        if a > seg[1] {
+            seg = [top, a];
+        }
+    }
+    let dx = (2.0 * size[0]) / (ncol - 1) as f64;
+    let dy = (2.0 * size[1]) / (nrow - 1) as f64;
+    let sx = seg.map(|t| (lpnt[0] + t * lvec[0] + size[0]) / dx);
+    let sy = seg.map(|t| (lpnt[1] + t * lvec[1] + size[1]) / dy);
+    let clamp = |lo: f64, hi: f64, n: usize| {
+        let a = (lo.floor() as i64 - 1).max(0) as usize;
+        let b = (hi.ceil() as i64 + 1).min(n as i64 - 1).max(0) as usize;
+        (a, b)
+    };
+    let (cmin, cmax) = clamp(sx[0].min(sx[1]), sx[0].max(sx[1]), ncol);
+    let (rmin, rmax) = clamp(sy[0].min(sy[1]), sy[0].max(sy[1]), nrow);
+    let v = |r: usize, c: usize| {
+        [
+            dx * c as f64 - size[0],
+            dy * r as f64 - size[1],
+            data[r * ncol + c] as f64 * size[2],
+        ]
+    };
+    for r in rmin..rmax {
+        for c in cmin..cmax {
+            for tri in [
+                [v(r, c), v(r, c + 1), v(r + 1, c + 1)],
+                [v(r, c), v(r + 1, c + 1), v(r + 1, c)],
+            ] {
+                let sol = ray_triangle(tri, lpnt, lvec, b0, b1);
+                if sol >= 0.0 && (x < 0.0 || sol < x) {
                     x = sol;
                 }
+            }
+        }
+    }
+    // The four sides of the top box, below the edge profile.
+    #[allow(clippy::needless_range_loop)]
+    for i in 0..4 {
+        if all[i] >= 0.0 && (all[i] < x || x < 0.0) {
+            let z = (lpnt[2] + all[i] * lvec[2]) / size[2];
+            let (y, y0, z0, z1);
+            if i < 2 {
+                y = (lpnt[1] + all[i] * lvec[1] + size[1]) / dy;
+                y0 = 0f64.max(((nrow - 2) as f64).min(y.floor()));
+                let col = if i == 1 { ncol - 1 } else { 0 };
+                z0 = data[y0.round() as usize * ncol + col] as f64;
+                z1 = data[(y0 + 1.0).round() as usize * ncol + col] as f64;
+            } else {
+                y = (lpnt[0] + all[i] * lvec[0] + size[0]) / dx;
+                y0 = 0f64.max(((ncol - 2) as f64).min(y.floor()));
+                let row = if i == 3 { (nrow - 1) * ncol } else { 0 };
+                z0 = data[y0.round() as usize + row] as f64;
+                z1 = data[(y0 + 1.0).round() as usize + row] as f64;
+            }
+            if z < z0 * (y0 + 1.0 - y) + z1 * (y - y0) {
+                x = all[i];
             }
         }
     }

@@ -54,6 +54,24 @@ def random_state(m: mujoco.MjModel, rng: np.random.Generator):
     return qpos, qvel, ctrl
 
 
+def mesh_polygons(m):
+    """Each mesh's polygons as MuJoCo stores them. Which corner a polygon starts at comes
+    from qhull's internal order and shifts face-clipping contacts by float32 rounding
+    (~1e-8), so the test can also run with exactly these."""
+    out = {}
+    for i in range(m.nmesh):
+        va, nv = m.mesh_vertadr[i], m.mesh_vertnum[i]
+        pa, pn = m.mesh_polyadr[i], m.mesh_polynum[i]
+        adr, num = m.mesh_polyvertadr[pa : pa + pn], m.mesh_polyvertnum[pa : pa + pn]
+        madr, mnum = m.mesh_polymapadr[va : va + nv], m.mesh_polymapnum[va : va + nv]
+        out[mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_MESH, i)] = dict(
+            polygons=[m.mesh_polyvert[a : a + n].tolist() for a, n in zip(adr, num)],
+            normals=m.mesh_polynormal[pa : pa + pn].tolist(),
+            polymap=[m.mesh_polymap[a : a + n].tolist() for a, n in zip(madr, mnum)],
+        )
+    return out
+
+
 def contact_reference(m, rng, args):
     """Simulate from the model's own pose with random velocities and held controls, and
     record MuJoCo's constraint forces at states along the way. Everything is on: contacts,
@@ -115,6 +133,8 @@ def contact_reference(m, rng, args):
         samples=samples,
         trajectory=dict(**start, checkpoints=checkpoints),
     )
+    if m.nmesh:
+        out["meshes"] = mesh_polygons(m)
     with open(args.out, "w") as f:
         json.dump(out, f)
     ncons = [s["ncon"] for s in samples]

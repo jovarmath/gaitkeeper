@@ -409,6 +409,12 @@ pub enum GeomShape {
         cell: f64,
         heights: Vec<f64>,
     },
+    /// The convex hull of a mesh (see `mesh::ConvexMesh`), whose vertices are given in the
+    /// geom frame. Constraint solver only.
+    Mesh(std::sync::Arc<crate::mesh::ConvexMesh>),
+    /// MuJoCo's heightfield (see `hfield::HField`): exact prism collision, constraint
+    /// solver only. Unlike `Heightfield` it is centred on the geom and follows its rotation.
+    HField(std::sync::Arc<crate::hfield::HField>),
 }
 
 /// Geometry collision spheres can touch. On the world body it is static terrain (stairs,
@@ -965,6 +971,45 @@ impl Model {
         )
     }
 
+    /// Add a convex mesh (see `mesh::ConvexMesh`) to `body`, its file frame placed at
+    /// `pos`, `quat`: exact for the constraint solver, with stand-in spheres (`point_radius`)
+    /// at its bounding box corners for the penalty solver. Returns the geom, whose pose is
+    /// the mesh's own frame (centre of mass, principal axes), as in MuJoCo.
+    ///
+    /// ```
+    /// use gaitkeeper::{Model, mesh::ConvexMesh};
+    /// let mut model = Model::new(0.002);
+    /// let v = [0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.2];
+    /// let tet = ConvexMesh::compile("tet", &v, &[], &Default::default()).unwrap();
+    /// let g = model.add_mesh(gaitkeeper::WORLD, [0.0; 3], [1.0, 0.0, 0.0, 0.0], tet, 0.01);
+    /// assert!((model.geoms.pos[g][0] - 0.05).abs() < 1e-7); // its centre of mass
+    /// ```
+    pub fn add_mesh(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        mesh: crate::mesh::ConvexMesh,
+        point_radius: f64,
+    ) -> usize {
+        let (p, q) = crate::mesh::frame_accum(pos, normalize(quat), mesh.pos, mesh.quat);
+        let shape = GeomShape::Mesh(std::sync::Arc::new(mesh));
+        self.add_shape(body, p, q, shape, point_radius)
+    }
+
+    /// Add a MuJoCo heightfield (see `hfield::HField`) to `body`, centred at `pos` with
+    /// orientation `quat`, for the constraint solver. Returns the geom.
+    pub fn add_hfield(
+        &mut self,
+        body: usize,
+        pos: [f64; 3],
+        quat: [f64; 4],
+        hfield: crate::hfield::HField,
+    ) -> usize {
+        let shape = GeomShape::HField(std::sync::Arc::new(hfield));
+        self.add_geom(body, pos, quat, shape, UsedBy::Constraint)
+    }
+
     /// Add rough or hilly ground: a grid of `nx × ny` heights, `cell` m apart, with
     /// corner (0, 0) at `origin`. See `GeomShape::Heightfield`.
     pub fn add_heightfield(
@@ -1014,7 +1059,7 @@ impl Model {
         g.body.len() - 1
     }
 
-    /// Add a solid shape (box, sphere, capsule, cylinder, ellipsoid) to `body`, exact for the
+    /// Add a solid shape (box, sphere, capsule, cylinder, ellipsoid, mesh) to `body`, exact for the
     /// constraint solver (`UsedBy::Constraint`), with stand-in spheres for the penalty
     /// solver (`UsedBy::Penalty`; `point_radius` is the box corners' radius). Returns the
     /// geom.
@@ -1060,6 +1105,16 @@ impl Model {
                 self.add_sphere(body, pos, (radii[0] * radii[1] * radii[2]).cbrt());
             }
             GeomShape::Heightfield { .. } => panic!("use add_heightfield"),
+            GeomShape::HField(_) => panic!("a heightfield is not a solid shape: use add_geom"),
+            GeomShape::Mesh(ref m) => {
+                // Corner points of its bounding box.
+                let a = m.aamm;
+                let c = [0, 1, 2].map(|k| 0.5 * (a[k] + a[3 + k]));
+                let half = [0, 1, 2].map(|k| 0.5 * (a[3 + k] - a[k]));
+                let c = crate::math::quat_rotate(normalize(quat), c);
+                let center = [pos[0] + c[0], pos[1] + c[1], pos[2] + c[2]];
+                self.add_box_points(body, center, quat, half, point_radius);
+            }
         }
         self.only_for(s0, UsedBy::Penalty);
         let g = self.push_geom(body, pos, quat, shape, [0.6, 0.6, 0.6, 1.0]);

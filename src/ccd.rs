@@ -5,14 +5,16 @@
 //! a box, two cylinders, ...).
 //!
 //! `narrowphase` uses it for the pairs MuJoCo has no special function for: ellipsoids,
-//! and capsule–cylinder, cylinder–cylinder and cylinder–box. Same algorithm, same
-//! tolerances (35 iterations, 1e-6), so the contacts land where MuJoCo puts them.
-//! Meshes, heightfield prisms and flexes are not ported.
+//! capsule–cylinder, cylinder–cylinder and cylinder–box, convex meshes (hill-climbing
+//! support, polygon clipping), and heightfields (each grid cell as two triangular prisms,
+//! `hfield_convex`). Same algorithm, same tolerances (35 iterations, 1e-6), so the
+//! contacts land where MuJoCo puts them. Flexes are not ported.
 
 // Index loops and MuJoCo's own rounded constants keep the port line-for-line comparable.
 #![allow(clippy::needless_range_loop, clippy::approx_constant)]
 
 use crate::math::{Vec3, add, cross, dot, scale, sub};
+use crate::mesh::ConvexMesh;
 use crate::narrowphase::{Kind, Mat3, PreContact, Prim};
 
 const MINVAL: f64 = 1e-15;
@@ -29,6 +31,8 @@ const EDGE_TOL: f64 = 0.0888;
 pub const ITERATIONS: usize = 35;
 pub const TOLERANCE: f64 = 1e-6;
 const MAXCONPAIR: usize = 50;
+/// Meshes with fewer vertices are searched exhaustively, larger ones by hill climbing.
+const MESH_HILLCLIMB_MIN: usize = 10;
 
 /// How a shape answers "farthest point in direction d": the full shape, or (for spheres
 /// and capsules, whose radius is added afterwards) just its centre or centre line.
@@ -40,8 +44,13 @@ enum Supp {
 }
 
 #[derive(Clone)]
-struct Obj {
+struct Obj<'a> {
     kind: Kind,
+    mesh: Option<&'a ConvexMesh>,
+    /// Hill-climbing warm start: the last support vertex, as an index into `mesh.hull`.
+    meshindex: i32,
+    /// For a heightfield: the prism being tested (base corners, then top corners).
+    prism: [Vec3; 6],
     supp: Supp,
     size: [f64; 3],
     pos: Vec3,
@@ -53,10 +62,13 @@ struct Obj {
     nsupp: usize,
 }
 
-impl Obj {
-    fn new(p: &Prim, margin: f64) -> Self {
+impl<'a> Obj<'a> {
+    fn new(p: &Prim<'a>, margin: f64) -> Self {
         Obj {
             kind: p.kind,
+            mesh: p.mesh,
+            meshindex: -1,
+            prism: [[0.0; 3]; 6],
             supp: Supp::Full,
             size: p.size,
             pos: p.pos,
@@ -71,7 +83,8 @@ impl Obj {
 
     /// Farthest point of the shape along the unit direction `dir`.
     fn support(&mut self, dir: Vec3) -> Vec3 {
-        let (m, p, s) = (&self.mat, self.pos, self.size);
+        let mat = self.mat;
+        let (m, p, s) = (&mat, self.pos, self.size);
         match self.supp {
             Supp::Point => return p,
             Supp::Line => {
@@ -125,8 +138,88 @@ impl Obj {
                 v
             }
             Kind::Plane => [0.0; 3],
+            Kind::HField => {
+                // MuJoCo's `mjc_prism_support`: the best corner of the bottom or top face.
+                let start = if l[2] < 0.0 { 0 } else { 3 };
+                let mut ibest = start;
+                let mut best = dot(self.prism[start], l);
+                for i in 1..3 {
+                    let t = dot(self.prism[start + i], l);
+                    if t > best {
+                        ibest = start + i;
+                        best = t;
+                    }
+                }
+                self.vertindex = ibest as i32;
+                self.prism[ibest]
+            }
+            Kind::Mesh => {
+                let mesh = self.mesh.expect("mesh shape without mesh data");
+                let i = if mesh.vert.len() < MESH_HILLCLIMB_MIN {
+                    self.mesh_support_exhaustive(mesh, l)
+                } else {
+                    self.mesh_support_hillclimb(mesh, l)
+                };
+                mesh.vert[i].map(|x| x as f64)
+            }
         };
         add(mat_vec(m, local), p)
+    }
+
+    /// MuJoCo's `mjc_meshSupport`: the vertex farthest along local direction `l`, by
+    /// checking every vertex (small meshes).
+    fn mesh_support_exhaustive(&mut self, mesh: &ConvexMesh, l: Vec3) -> usize {
+        let (mut imax, mut max) = (0, -(f32::MAX as f64));
+        if self.vertindex >= 0 {
+            imax = self.vertindex as usize;
+            max = dot3f(l, mesh.vert[imax]);
+        }
+        for (i, &v) in mesh.vert.iter().enumerate() {
+            let d = dot3f(l, v);
+            if d > max {
+                max = d;
+                imax = i;
+            }
+        }
+        self.vertindex = imax as i32;
+        imax
+    }
+
+    /// MuJoCo's `mjc_hillclimbSupport`: walk the hull from the last support vertex (or the
+    /// precomputed one for the nearest of 27 directions) to ever better neighbours.
+    fn mesh_support_hillclimb(&mut self, mesh: &ConvexMesh, l: Vec3) -> usize {
+        let c = |x: f64| (x > 0.4) as usize + 1 - (x < -0.4) as usize;
+        let grid = mesh.extrema[c(l[0]) * 9 + c(l[1]) * 3 + c(l[2])];
+        let mut imax = if self.meshindex >= 0 {
+            self.meshindex as usize
+        } else {
+            grid
+        };
+        let mut max = dot3f(l, mesh.vert[mesh.hull[imax]]);
+        if grid != imax {
+            let seed = dot3f(l, mesh.vert[mesh.hull[grid]]);
+            if seed > max {
+                max = seed;
+                imax = grid;
+            }
+        }
+        loop {
+            let prev = imax;
+            for &n in &mesh.hull_adj[prev] {
+                let d = dot3f(l, mesh.vert[mesh.hull[n]]);
+                if d > max {
+                    max = d;
+                    imax = n;
+                }
+            }
+            if imax == prev {
+                break;
+            }
+        }
+        self.meshindex = imax as i32;
+        let g = mesh.hull[imax];
+        self.vertindex = g as i32;
+        g
     }
 
     /// Finite convergence: a box (or a shrunk point or line) without margin.
@@ -134,8 +227,26 @@ impl Obj {
         if self.margin != 0.0 {
             return false;
         }
-        self.supp != Supp::Full || self.kind == Kind::Box
+        self.supp != Supp::Full || matches!(self.kind, Kind::Box | Kind::Mesh | Kind::HField)
     }
+
+    /// Where GJK starts: the shape's centre (a heightfield prism's centroid; MuJoCo's
+    /// `mjc_center`).
+    fn center(&self) -> Vec3 {
+        if self.kind != Kind::HField {
+            return self.pos;
+        }
+        let mut c = [0.0; 3];
+        for p in &self.prism {
+            c = add(c, *p);
+        }
+        add(mat_vec(&self.mat, scale(c, 1.0 / 6.0)), self.pos)
+    }
+}
+
+/// Dot product of a direction with a single-precision vertex (MuJoCo's `dot3f`).
+fn dot3f(a: Vec3, b: [f32; 3]) -> f64 {
+    a[0] * b[0] as f64 + a[1] * b[1] as f64 + a[2] * b[2] as f64
 }
 
 fn mat_vec(m: &Mat3, v: Vec3) -> Vec3 {
@@ -162,7 +273,7 @@ fn add_scl(a: Vec3, b: Vec3, s: f64) -> Vec3 {
     [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s]
 }
 
-fn normalize3(v: &mut Vec3) -> f64 {
+pub(crate) fn normalize3(v: &mut Vec3) -> f64 {
     let norm = norm3(*v);
     if norm < MINVAL {
         *v = [1.0, 0.0, 0.0];
@@ -1880,6 +1991,7 @@ fn edge_normals(
 ) {
     match o.kind {
         Kind::Box => box_edge_normals(res, endverts, dim, o, triface, trifacei),
+        Kind::Mesh => mesh_edge_normals(res, endverts, dim, o, triface, trifacei),
         Kind::Cylinder if dim == 1 || dim == 2 => res.push([o.mat[2], o.mat[5], o.mat[8]]),
         Kind::Capsule => {
             let r = [o.mat[2], o.mat[5], o.mat[8]];
@@ -1904,6 +2016,7 @@ fn face_normals(
     match o.kind {
         Kind::Box => box_normals(res, ind, dim, o, vi, dir),
         Kind::Cylinder => cylinder_normals(res, ind, dim, o, vi),
+        Kind::Mesh => mesh_normals(res, ind, dim, o, vi),
         _ => {}
     }
 }
@@ -1912,8 +2025,97 @@ fn face_of(o: &Obj, idx: usize) -> Vec<Vec3> {
     match o.kind {
         Kind::Box => box_face(o, idx),
         Kind::Cylinder => cylinder_face(o, idx),
+        Kind::Mesh => mesh_face(o, idx),
         _ => vec![],
     }
+}
+
+/// Up to two numbers common to `a` and `b`, in `a`'s order (MuJoCo's `intersect`).
+fn intersect(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut res = Vec::with_capacity(2);
+    for &x in a {
+        for &y in b {
+            if x == y {
+                res.push(x);
+                if res.len() == 2 {
+                    return res;
+                }
+            }
+        }
+    }
+    res
+}
+
+/// Normals of the mesh polygons that the touching vertex, edge or triangle can lie on
+/// (MuJoCo's `meshNormals`).
+fn mesh_normals(res: &mut Vec<Vec3>, ind: &mut Vec<usize>, dim: usize, o: &Obj, vi: [i32; 3]) {
+    let mesh = o.mesh.expect("mesh data");
+    let map = |k: usize| mesh.polymap[vi[k] as usize].as_slice();
+    let faces = match dim {
+        3 => {
+            let edge = intersect(map(0), map(1));
+            if edge.is_empty() {
+                return;
+            }
+            let face = intersect(&edge, map(2));
+            face.into_iter().take(1).collect()
+        }
+        2 => intersect(map(0), map(1)),
+        1 => map(0).to_vec(),
+        _ => return,
+    };
+    for f in faces {
+        res.push(global(&o.mat, None, mesh.poly_normal[f]));
+        ind.push(f);
+    }
+}
+
+fn mesh_vertex(o: &Obj, mesh: &ConvexMesh, i: usize) -> Vec3 {
+    global(&o.mat, Some(o.pos), mesh.vert[i].map(|x| x as f64))
+}
+
+/// Directions along the mesh edges at the touching vertex or edge, and their far ends
+/// (MuJoCo's `meshEdgeNormals`).
+fn mesh_edge_normals(
+    res: &mut Vec<Vec3>,
+    endverts: &mut Vec<Vec3>,
+    dim: usize,
+    o: &Obj,
+    v: &mut [Vec3; 3],
+    vi: [i32; 3],
+) {
+    let mesh = o.mesh.expect("mesh data");
+    let v1i = vi[0] as usize;
+    v[0] = mesh_vertex(o, mesh, v1i);
+    if dim == 2 {
+        v[1] = mesh_vertex(o, mesh, vi[1] as usize);
+        endverts.push(v[1]);
+        let mut d = sub(v[1], v[0]);
+        normalize3(&mut d);
+        res.push(d);
+    } else if dim == 1 {
+        for &p in &mesh.polymap[v1i] {
+            let poly = &mesh.polygons[p];
+            if let Some(j) = poly.iter().position(|&x| x == v1i) {
+                let k = if j == 0 { poly.len() - 1 } else { j - 1 };
+                let e = mesh_vertex(o, mesh, poly[k]);
+                endverts.push(e);
+                let mut d = sub(e, v[0]);
+                normalize3(&mut d);
+                res.push(d);
+            }
+        }
+    }
+}
+
+/// Polygon `idx` of a mesh in world coordinates, in reverse order (MuJoCo's `meshFace`).
+fn mesh_face(o: &Obj, idx: usize) -> Vec<Vec3> {
+    let mesh = o.mesh.expect("mesh data");
+    mesh.polygons[idx]
+        .iter()
+        .rev()
+        .map(|&i| mesh_vertex(o, mesh, i))
+        .collect()
 }
 
 fn multicontact(
@@ -2054,8 +2256,8 @@ fn multicontact(
 // ---- driver ----
 
 fn ccd(st: &mut Status, o1: &mut Obj, o2: &mut Obj) -> f64 {
-    st.x1[0] = o1.pos;
-    st.x2[0] = o2.pos;
+    st.x1[0] = o1.center();
+    st.x2[0] = o2.center();
     st.epa_nocontact = false;
     let max_contacts = st.max_contacts;
 
@@ -2115,8 +2317,8 @@ fn ccd(st: &mut Status, o1: &mut Obj, o2: &mut Obj) -> f64 {
             return st.dist[0];
         }
         // Deep: start over with the full shapes.
-        st.x1[0] = o1.pos;
-        st.x2[0] = o2.pos;
+        st.x1[0] = o1.center();
+        st.x2[0] = o2.center();
     }
     gjk(st, o1, o2);
 
@@ -2158,7 +2360,7 @@ fn ccd(st: &mut Status, o1: &mut Obj, o2: &mut Obj) -> f64 {
 
 /// How many contacts MuJoCo looks for between two kinds of shape.
 fn max_contacts(k1: Kind, k2: Kind) -> usize {
-    let face = |k: Kind| matches!(k, Kind::Box | Kind::Cylinder);
+    let face = |k: Kind| matches!(k, Kind::Box | Kind::Cylinder | Kind::Mesh);
     let edge = |k: Kind| k == Kind::Capsule;
     if k1 == Kind::Box && k2 == Kind::Box {
         8
@@ -2174,6 +2376,17 @@ fn max_contacts(k1: Kind, k2: Kind) -> usize {
 /// MuJoCo's `mjc_Convex`: contacts between two convex shapes (normal from `a` to `b`).
 pub fn convex(a: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContact>) {
     let (mut o1, mut o2) = (Obj::new(a, margin), Obj::new(b, margin));
+    penetration(&mut o1, &mut o2, margin, max_contacts(a.kind, b.kind), out);
+}
+
+/// MuJoCo's `mjc_penetration`: up to `max_contacts` contacts between two objects.
+fn penetration(
+    o1: &mut Obj,
+    o2: &mut Obj,
+    margin: f64,
+    max_contacts: usize,
+    out: &mut Vec<PreContact>,
+) {
     let mut st = Status {
         separated: false,
         dist: vec![0.0; MAXCONPAIR],
@@ -2182,11 +2395,11 @@ pub fn convex(a: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContact>) {
         nx: 0,
         max_iterations: ITERATIONS,
         tolerance: TOLERANCE,
-        max_contacts: max_contacts(a.kind, b.kind),
+        max_contacts,
         dist_cutoff: 0.0,
         epa_nocontact: false,
     };
-    if ccd(&mut st, &mut o1, &mut o2) < 0.0 {
+    if ccd(&mut st, o1, o2) < 0.0 {
         for i in 0..st.nx {
             let (x1, x2) = (st.x1[i], st.x2[i]);
             let pos = scale(add(x1, x2), 0.5);
@@ -2202,12 +2415,126 @@ pub fn convex(a: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContact>) {
     }
 }
 
+/// MuJoCo's `mjc_ConvexHField`: a heightfield `hf` against a convex shape `b`. Every grid
+/// cell under `b` holds two triangular prisms (surface triangle down to the base); each
+/// that reaches up to `b` is collided with GJK/EPA for one contact. Over 50 contacts are
+/// thinned out like MuJoCo does: the deepest, then always the farthest from those kept.
+pub fn hfield_convex(hf: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContact>) {
+    let h = hf
+        .hfield
+        .expect("heightfield shape without heightfield data");
+    let m1 = &hf.mat;
+    let lp = mat_t_vec(m1, sub(b.pos, hf.pos));
+    let s = h.size;
+    let r = b.rbound() + margin;
+    if s[0] < lp[0] - r
+        || -s[0] > lp[0] + r
+        || s[1] < lp[1] - r
+        || -s[1] > lp[1] + r
+        || s[2] < lp[2] - r
+        || -s[3] > lp[2] + r
+    {
+        return;
+    }
+    // `b`'s bounding box in the heightfield frame, from six support points.
+    let mut local = Obj::new(b, 0.0);
+    local.mat = mat_t_mat(m1, &b.mat);
+    local.pos = lp;
+    let mut aamm = [0.0; 6];
+    for i in 0..3 {
+        let mut dir = [0.0; 3];
+        dir[i] = 1.0;
+        aamm[i + 3] = local.support(dir)[i] + margin;
+        dir[i] = -1.0;
+        aamm[i] = local.support(dir)[i] - margin;
+    }
+    let zmin = aamm[2];
+    let Some([rmin, rmax, cmin, cmax]) = h.subgrid(aamm) else {
+        return;
+    };
+    let nc = h.ncol - 1;
+    let mut found = Vec::new();
+    for r in rmin..rmax {
+        for c in cmin..cmax {
+            let mask = h.cell_mask(r, c, zmin);
+            for tri in 0..2 {
+                if mask >> tri & 1 == 0 {
+                    continue;
+                }
+                let mut o1 = Obj::new(hf, margin);
+                o1.prism = h.prism((r * nc + c) * 2 + tri);
+                let mut o2 = Obj::new(b, margin);
+                penetration(&mut o1, &mut o2, margin, 1, &mut found);
+            }
+        }
+    }
+    if found.len() > MAXCONPAIR {
+        found = farthest_points(&found, MAXCONPAIR);
+    }
+    out.extend(found);
+}
+
+/// Keep `n` contacts: the deepest, then repeatedly the one farthest from all kept (in
+/// their original order; MuJoCo's `filterPreContacts`).
+fn farthest_points(c: &[PreContact], n: usize) -> Vec<PreContact> {
+    let mut selected = vec![false; c.len()];
+    let mut min_dist = vec![f64::MAX; c.len()];
+    let (mut best, mut bestdist) = (None, -f64::MAX);
+    for (i, con) in c.iter().enumerate() {
+        if -con.dist > bestdist {
+            bestdist = -con.dist;
+            best = Some(i);
+        }
+    }
+    let mut nselected = 0;
+    while nselected < n {
+        let Some(b) = best else { break };
+        selected[b] = true;
+        nselected += 1;
+        let bp = c[b].pos;
+        let (mut next, mut nextdist) = (None, -1.0);
+        for i in 0..c.len() {
+            if selected[i] {
+                continue;
+            }
+            let p = c[i].pos;
+            let (dx, dy, dz) = (p[0] - bp[0], p[1] - bp[1], p[2] - bp[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < min_dist[i] {
+                min_dist[i] = d2;
+            }
+            if min_dist[i] > nextdist {
+                nextdist = min_dist[i];
+                next = Some(i);
+            }
+        }
+        best = next;
+    }
+    c.iter()
+        .zip(&selected)
+        .filter(|(_, s)| **s)
+        .map(|(x, _)| *x)
+        .collect()
+}
+
+/// `aᵀ·b` (MuJoCo's `mji_mulMatTMat3`).
+fn mat_t_mat(a: &Mat3, b: &Mat3) -> Mat3 {
+    let mut r = [0.0; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[3 * i + j] = a[i] * b[j] + a[3 + i] * b[3 + j] + a[6 + i] * b[6 + j];
+        }
+    }
+    r
+}
+
 /// The farthest point of `p` along the unit direction `dir`.
 pub fn support_point(p: &Prim, dir: Vec3) -> Vec3 {
     Obj::new(p, 0.0).support(dir)
 }
 
-/// MuJoCo's `mjc_PlaneConvex` for shapes without mesh data: the deepest point only.
+/// MuJoCo's `mjc_PlaneConvex`: the deepest point, and for a mesh up to three more corners
+/// of its face most facing the plane.
 pub fn plane_convex(plane: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContact>) {
     let m1 = &plane.mat;
     let normal = [m1[2], m1[5], m1[8]];
@@ -2223,6 +2550,83 @@ pub fn plane_convex(plane: &Prim, b: &Prim, margin: f64, out: &mut Vec<PreContac
         normal,
         tangent: [0.0; 3],
     });
+    let Some(mesh) = b.mesh else { return };
+    if mesh.polygons.is_empty() || o.vertindex < 0 {
+        return;
+    }
+    let anchor = o.vertindex as usize;
+    // The face at the support vertex most anti-aligned with the plane normal.
+    let local_normal = mat_t_vec(&b.mat, normal);
+    let (mut best, mut best_dot) = (None, 1.0);
+    for &p in &mesh.polymap[anchor] {
+        let pn = mesh.poly_normal[p];
+        let d = pn[0] * local_normal[0] + pn[1] * local_normal[1] + pn[2] * local_normal[2];
+        if d < best_dot {
+            best_dot = d;
+            best = Some(p);
+        }
+    }
+    let Some(best) = best else { return };
+    let face = &mesh.polygons[best];
+    let a = face.iter().position(|&i| i == anchor).unwrap_or(0);
+    let pts: Vec<[f32; 3]> = face.iter().map(|&i| mesh.vert[i]).collect();
+    let (idx, n) = hull4f(&pts, a);
+    for &k in &idx[1..n] {
+        let pnt = add(mat_vec(&b.mat, pts[k].map(|x| x as f64)), b.pos);
+        let vdist = dot(normal, sub(pnt, plane.pos));
+        // Skip points beyond the margin or above the mesh centre.
+        if vdist > margin || dot(normal, sub(pnt, b.pos)) > 0.0 {
+            continue;
+        }
+        out.push(PreContact {
+            dist: vdist,
+            pos: add_scl(pnt, normal, -0.5 * vdist),
+            normal,
+            tangent: [0.0; 3],
+        });
+    }
+}
+
+/// Area of the quadrilateral `a b c d` of single-precision points (MuJoCo's `area4f`).
+fn area4f(h: &[[f32; 3]], a: usize, b: usize, c: usize, d: usize) -> f64 {
+    let s = |x: [f32; 3], y: [f32; 3]| [0, 1, 2].map(|k| x[k] as f64 - y[k] as f64);
+    norm3(cross(s(h[a], h[c]), s(h[b], h[d]))) * 0.5
+}
+
+/// Up to four corners of polygon `h` enclosing the most area, one of them `a` (MuJoCo's
+/// `hull4f`): their positions in `h`, and how many.
+fn hull4f(h: &[[f32; 3]], a: usize) -> ([usize; 4], usize) {
+    let n = h.len();
+    let (mut b, mut c, mut d) = ((a + 1) % n, (a + 2) % n, (a + 3) % n);
+    if n <= 4 {
+        return ([a, b, c, d], n);
+    }
+    let mut m = area4f(h, a, b, c, d);
+    loop {
+        let dn = (d + 1) % n;
+        let mn = area4f(h, a, b, c, dn);
+        if mn <= m {
+            break;
+        }
+        (d, m) = (dn, mn);
+        loop {
+            let cn = (c + 1) % n;
+            let mn = area4f(h, a, b, cn, d);
+            if mn <= m {
+                break;
+            }
+            (c, m) = (cn, mn);
+        }
+        loop {
+            let bn = (b + 1) % n;
+            let mn = area4f(h, a, bn, c, d);
+            if mn <= m {
+                break;
+            }
+            (b, m) = (bn, mn);
+        }
+    }
+    ([a, b, c, d], 4)
 }
 
 #[cfg(test)]
@@ -2232,8 +2636,10 @@ mod tests {
 
     const EYE: Mat3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-    fn prim(kind: Kind, pos: Vec3, mat: Mat3, size: [f64; 3]) -> Prim {
+    fn prim(kind: Kind, pos: Vec3, mat: Mat3, size: [f64; 3]) -> Prim<'static> {
         Prim {
+            mesh: None,
+            hfield: None,
             kind,
             pos,
             mat,

@@ -165,6 +165,35 @@ fn convex_contacts_match_mujoco() {
     check_contact_until("contact_convex", 1e-8, 10);
 }
 
+/// Meshes: convex hulls on the floor (plane multi-contact), on each other (GJK, EPA,
+/// polygon clipping), every primitive on a static mesh, mass and inertia from the mesh
+/// volume, refpos/refquat/scale, a rangefinder hitting a mesh.
+///
+/// With MuJoCo's own polygon lists everything agrees to rounding. With ours (the same
+/// polygons, but each may start at another corner: MuJoCo's order comes from qhull's
+/// internals) contacts move by float32 rounding: the vertices are stored as floats, so
+/// they sit up to ~1e-8 off the plane of their face, and clipping measures depth from the
+/// polygon's first corner.
+#[test]
+fn mesh_contacts_match_mujoco() {
+    check_contact_full("mesh", 1e-9, 1e-9, usize::MAX, true);
+    check_contact_full("mesh", 1e-6, 1e-6, usize::MAX, false);
+}
+
+/// Heightfields: each grid cell as two triangular prisms (GJK/EPA per prism), rotated and
+/// tilted fields, every primitive and a mesh on them, over 50 contacts thinned out the way
+/// MuJoCo does, rangefinders hitting the surface.
+///
+/// The trajectory is compared for the first 10 steps only: MuJoCo itself, nudged by 1e-14,
+/// leaves its own path by 1e-3 within 50 steps here (the thinning runs through exact ties
+/// on the regular grid, and a cylinder rocks over prism edges). Given our states at every
+/// step, MuJoCo computes the same constraint forces; the sampled states (up to step 400)
+/// must match exactly.
+#[test]
+fn hfield_contacts_match_mujoco() {
+    check_contact_until("hfield", 1e-8, 10);
+}
+
 /// Equality constraints: a four-bar linkage closed by a connect, welds (relative pose from
 /// the starting pose, and given with an anchor and torque scale), coupled joints.
 #[test]
@@ -226,13 +255,53 @@ fn check_contact(name: &str, traj_tol: f64) {
 
 /// As `check_contact`, comparing the trajectory up to step `until`.
 fn check_contact_until(name: &str, traj_tol: f64, until: usize) {
+    check_contact_full(name, 1e-9, traj_tol, until, false);
+}
+
+/// Replace each mesh's polygons by MuJoCo's (recorded in the fixture).
+fn use_mujoco_polygons(model: &mut Model, refs: &Value) {
+    use gaitkeeper::model::GeomShape;
+    let idx = |v: &Value| -> Vec<usize> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as usize)
+            .collect()
+    };
+    let list = |v: &Value| v.as_array().unwrap().clone();
+    for shape in &mut model.geoms.shape {
+        let GeomShape::Mesh(m) = shape else { continue };
+        let p = &refs["meshes"][m.name.as_str()];
+        let mut mesh = (**m).clone();
+        mesh.polygons = list(&p["polygons"]).iter().map(idx).collect();
+        mesh.poly_normal = list(&p["normals"])
+            .iter()
+            .map(|n| <[f64; 3]>::try_from(vec(n)).unwrap())
+            .collect();
+        mesh.polymap = list(&p["polymap"]).iter().map(idx).collect();
+        *m = std::sync::Arc::new(mesh);
+    }
+}
+
+/// As `check_contact_until`, with the tolerance on constraint forces, and optionally with
+/// MuJoCo's mesh polygons.
+fn check_contact_full(
+    name: &str,
+    force_tol: f64,
+    traj_tol: f64,
+    until: usize,
+    mujoco_polygons: bool,
+) {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
     let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
     assert!(mjcf.warnings.is_empty(), "{:?}", mjcf.warnings);
-    let model = mjcf.model;
+    let mut model = mjcf.model;
     let refs: Value =
         serde_json::from_str(&std::fs::read_to_string(format!("{dir}{name}.json")).unwrap())
             .unwrap();
+    if mujoco_polygons {
+        use_mujoco_polygons(&mut model, &refs);
+    }
     assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
     let mut data = Data::new(&model);
     let (mut worst_f, mut worst_rows) = (0.0f64, 0.0f64);
@@ -298,7 +367,7 @@ fn check_contact_until(name: &str, traj_tol: f64, until: usize) {
         "{name} vs MuJoCo: constraint forces {worst_f:.0e}, rows {worst_rows:.0e}, trajectory {worst_t:.0e}"
     );
     assert!(
-        worst_f < 1e-9 && worst_rows < 1e-9,
+        worst_f < force_tol && worst_rows < force_tol,
         "constraint forces differ"
     );
     assert!(worst_t < traj_tol, "trajectory differs");

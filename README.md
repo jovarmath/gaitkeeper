@@ -15,7 +15,9 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/tendon.rs` | Fixed and spatial tendons: lengths, wrapping, Jacobians, springs and damping. |
 | `src/collision.rs` | Where things touch: spheres against the ground, boxes and heightfields (penalty solver, GPU); any two shapes, with MuJoCo's pair rules (constraint solver). |
 | `src/narrowphase.rs` | MuJoCo's collision functions for planes, spheres, capsules, cylinders and boxes. |
-| `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs and ellipsoids. |
+| `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs, ellipsoids, meshes and heightfield prisms. |
+| `src/mesh.rs` | Convex meshes as MuJoCo compiles them (STL/OBJ, convex hull, polygons, volume and inertia). |
+| `src/hfield.rs` | MuJoCo's heightfields: an elevation grid, collided as triangular prisms. |
 | `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
 | `src/scene.rs` | The same as text, one item per line (`ball pos=1,0,0.5 radius=0.1`): scene files and `--add`. |
 | `src/sensor.rs` | Sites and MuJoCo's sensors (IMU, force/torque, touch, rangefinder, joint, tendon, actuator, frame, energy) into `data.sensordata`. |
@@ -86,8 +88,8 @@ let model = robot.model; // robot.warnings lists anything in the file that was n
 
 Supported: links with inertia (full tensors are fine), `revolute` / `continuous` / `prismatic`
 / `fixed` joints, joint limits, damping and effort limits, and **sphere** collisions. Only
-spheres touch the ground, so give your robot's feet `<sphere>` collisions; box and mesh
-collisions are skipped (with a warning). Or build a model in code: `Model::add_body`,
+spheres touch the ground, so give your robot's feet `<sphere>` collisions. `<mesh>`
+collisions (STL/OBJ) collide as their convex hull with the constraint solver. Or build a model in code: `Model::add_body`,
 `add_joint`, `add_sphere`, `add_position_actuator` / `add_motor` (see `models.rs`).
 Look things up by name: `model.joint_id("knee")`, `model.body_id("foot")`.
 
@@ -228,8 +230,14 @@ penalty solver and the GPU know only spheres, so every shape also gets stand-in 
 one in each corner of a box, a row along a capsule or cylinder (`model::UsedBy` says which
 solver uses what). URDF `<box>` and `<cylinder>` collisions become such shapes.
 
-Not yet exact: meshes (no collision), and heightfields, which shapes touch at sample
-points.
+**Meshes** (`mesh::ConvexMesh`, `model.add_mesh`, MJCF `<mesh>`, URDF `<mesh>`) collide as
+their convex hull, compiled as MuJoCo does (vertices, polygons, centre of mass, principal
+axes, inertia), with its hill-climbing support and polygon clipping. MuJoCo
+**heightfields** (`hfield::HField`, `model.add_hfield`, MJCF `<hfield>`) collide cell by
+cell as two triangular prisms each, up to 50 contacts per shape, thinned out as MuJoCo
+does. Both are checked against MuJoCo (`tests/fixtures/mesh.xml`, `hfield.xml`). The
+penalty solver's heightfield (`model.add_heightfield`) is a different, smooth surface that
+stand-in spheres touch at sample points.
 
 The **world** they can touch:
 - the ground plane (`model.ground = Some(GroundContact::default())`),
@@ -376,8 +384,8 @@ All kinds and their keys (with defaults): `--items` on the robot example, or
 
 `mjcf::load_mjcf_file` reads MuJoCo models: default classes, bodies with any orientation
 form, inertials (or mass from geoms), hinge/slide/ball/free joints with ranges, damping,
-armature and springs (`stiffness`, `springref`), collision geoms (sphere, box, capsule, cylinder, ellipsoid, with stand-in spheres for
-the penalty solver), visual meshes and materials, actuators on joints and tendons
+armature and springs (`stiffness`, `springref`), collision geoms (sphere, box, capsule, cylinder, ellipsoid, convex mesh, heightfield, with
+stand-in spheres for the penalty solver), visual meshes and materials, actuators on joints and tendons
 (`motor`, `position`, `velocity`, `intvelocity`, `damper`, `cylinder`, `muscle`, `general`,
 with their `damping` and `armature`), `<option integrator>`, sites, tendons (fixed and spatial, see
 "Tendons"), equality constraints (`connect`, `weld`, `joint`, `tendon`, between bodies,

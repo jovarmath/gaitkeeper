@@ -342,14 +342,18 @@ fn log_body(st: &mut Static, model: &Model, body: usize) -> RecordingStreamResul
             .filter(|&g| gm.body[g] == body)
             .enumerate()
         {
-            if let GeomShape::Box { half } = &gm.shape[g] {
-                st.shape(
-                    format!("world/bodies/{name}/geom/{i}"),
-                    Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g])),
+            let path = format!("world/bodies/{name}/geom/{i}");
+            let pose = Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g]));
+            match &gm.shape[g] {
+                GeomShape::Box { half } => st.shape(
+                    path,
+                    pose,
                     &Boxes3D::from_half_sizes([f3(*half)])
                         .with_colors([color(gm.rgba[g])])
                         .with_fill_mode(FillMode::Solid),
-                )?;
+                )?,
+                GeomShape::Mesh(m) => st.shape(path, pose, &convex_mesh(m, gm.rgba[g]))?,
+                _ => {}
             }
         }
     }
@@ -381,6 +385,16 @@ fn log_terrain(st: &mut Static, model: &Model) -> RecordingStreamResult<()> {
                 path,
                 Transform3D::from_translation(f3(gm.pos[g])),
                 &heightfield_mesh(*nx, *ny, *cell, heights),
+            )?,
+            GeomShape::Mesh(m) => st.shape(
+                path,
+                Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g])),
+                &convex_mesh(m, gm.rgba[g]),
+            )?,
+            GeomShape::HField(h) => st.shape(
+                path,
+                Transform3D::from_translation_rotation(f3(gm.pos[g]), quat(gm.quat[g])),
+                &hfield_mesh(h),
             )?,
             // Drawn with the model's visuals.
             GeomShape::Sphere { .. }
@@ -428,6 +442,47 @@ fn checker_floor(z: f32) -> Mesh3D {
 }
 
 /// A heightfield as a triangle mesh, coloured from green (low) to brown (high).
+/// A collision mesh's triangles.
+fn convex_mesh(m: &crate::mesh::ConvexMesh, rgba: [f32; 4]) -> Mesh3D {
+    Mesh3D::new(m.vert.clone())
+        .with_triangle_indices(m.face.iter().map(|f| f.map(|i| i as u32)))
+        .with_albedo_factor(color(rgba).0)
+}
+
+/// A MuJoCo heightfield's surface, coloured by height.
+fn hfield_mesh(h: &crate::hfield::HField) -> Mesh3D {
+    let (nr, nc) = (h.nrow, h.ncol);
+    let dx = 2.0 * h.size[0] / (nc - 1) as f64;
+    let dy = 2.0 * h.size[1] / (nr - 1) as f64;
+    let (mut pos, mut col, mut tri) = (Vec::new(), Vec::new(), Vec::new());
+    for r in 0..nr {
+        for c in 0..nc {
+            let z = h.data[r * nc + c];
+            pos.push([
+                (dx * c as f64 - h.size[0]) as f32,
+                (dy * r as f64 - h.size[1]) as f32,
+                (z as f64 * h.size[2]) as f32,
+            ]);
+            let mix = |a: f32, b: f32| ((a + (b - a) * z) * 255.0) as u8;
+            col.push(Color::from_rgb(
+                mix(0.42, 0.60),
+                mix(0.55, 0.45),
+                mix(0.35, 0.30),
+            ));
+        }
+    }
+    for r in 0..nr - 1 {
+        for c in 0..nc - 1 {
+            let k = (r * nc + c) as u32;
+            let n = nc as u32;
+            tri.extend([[k, k + 1, k + n + 1], [k, k + n + 1, k + n]]);
+        }
+    }
+    Mesh3D::new(pos)
+        .with_triangle_indices(tri)
+        .with_vertex_colors(col)
+}
+
 fn heightfield_mesh(nx: usize, ny: usize, cell: f64, heights: &[f64]) -> Mesh3D {
     let (lo, hi) = heights
         .iter()

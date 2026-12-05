@@ -50,6 +50,9 @@ use crate::{BodyDesc, Data, JointKind, Model, WORLD};
 use roxmltree::Node;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::mesh::{ConvexMesh, MeshInertia, frame_accum};
 
 #[derive(Debug, Clone)]
 pub struct MjcfOptions {
@@ -162,6 +165,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
         classes: HashMap::new(),
         meshes: HashMap::new(),
+        hfields: HashMap::new(),
         materials: HashMap::new(),
         named_geoms: HashMap::new(),
         dampratio: Vec::new(),
@@ -271,20 +275,10 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
             }
         }
         for m in a.children().filter(|n| n.has_tag_name("mesh")) {
-            let Some(file) = m.attribute("file") else {
-                continue;
-            };
-            let name = m.attribute("name").map(str::to_string).unwrap_or_else(|| {
-                Path::new(file)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            let s = match b.get(m, "main", "scale") {
-                Some(v) => vec3(v)?,
-                None => [1.0; 3],
-            };
-            b.meshes.insert(name, (b.meshdir.join(file), s));
+            b.mesh_asset(m)?;
+        }
+        for h in a.children().filter(|n| n.has_tag_name("hfield")) {
+            b.hfield_asset(h)?;
         }
     }
 
@@ -430,7 +424,8 @@ struct Builder<'a, 'o> {
     autolimits: bool,
     meshdir: PathBuf,
     classes: HashMap<String, Class<'a>>,
-    meshes: HashMap<String, (PathBuf, Vec3)>,
+    meshes: HashMap<String, MeshAsset>,
+    hfields: HashMap<String, Arc<crate::hfield::HField>>,
     materials: HashMap<String, [f32; 4]>,
     /// Position actuators given a damping ratio (filled in once the model is complete).
     dampratio: Vec<(usize, f64)>,
@@ -445,10 +440,179 @@ struct Builder<'a, 'o> {
     warnings: BTreeSet<String>,
 }
 
+/// A `<mesh>` asset: its file or inline data, compiled when a geom first needs it.
+struct MeshAsset {
+    file: Option<PathBuf>,
+    vertex: Vec<f32>,
+    face: Vec<usize>,
+    opts: crate::mesh::MeshOptions,
+    compiled: Option<std::result::Result<Arc<ConvexMesh>, String>>,
+}
+
 /// One geom's contribution to its body's mass: mass, centre, orientation, principal moments.
 type GeomMass = (f64, Vec3, Quat, Vec3);
 
 impl<'a> Builder<'a, '_> {
+    /// Read a `<mesh>` asset (compiled later, when a geom uses it).
+    fn mesh_asset(&mut self, m: Node<'a, 'a>) -> Result<()> {
+        let class = m.attribute("class").unwrap_or("main");
+        let file = m.attribute("file");
+        let Some(name) = m.attribute("name").map(str::to_string).or_else(|| {
+            file.and_then(|f| Path::new(f).file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+        }) else {
+            return Ok(());
+        };
+        let mut opts = crate::mesh::MeshOptions::default();
+        if let Some(v) = self.get(m, class, "scale") {
+            opts.scale = vec3(v)?;
+        }
+        if let Some(v) = self.get(m, class, "refpos") {
+            opts.refpos = vec3(v)?;
+        }
+        if let Some(v) = self.get(m, class, "refquat") {
+            opts.refquat = <[f64; 4]>::try_from(nums(v)?)
+                .map_err(|_| MjcfError(format!("mesh '{name}': refquat needs 4 numbers")))?;
+        }
+        opts.inertia = match self.get(m, class, "inertia").unwrap_or("legacy") {
+            "exact" => MeshInertia::Exact,
+            "convex" => MeshInertia::Convex,
+            "legacy" => MeshInertia::Legacy,
+            other => {
+                self.warn(format!(
+                    "mesh inertia=\"{other}\" is not supported: using legacy"
+                ));
+                MeshInertia::Legacy
+            }
+        };
+        if self
+            .get(m, class, "maxhullvert")
+            .is_some_and(|v| v.trim() != "-1")
+        {
+            self.warn("mesh maxhullvert is ignored (the full convex hull is used)".into());
+        }
+        if m.attribute("builtin").is_some() {
+            self.warn(format!("mesh '{name}': builtin meshes are not supported"));
+            return Ok(());
+        }
+        let vertex: Vec<f32> = match m.attribute("vertex") {
+            Some(v) => v
+                .split_whitespace()
+                .map(|x| x.parse::<f32>())
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| MjcfError(format!("mesh '{name}': bad vertex data")))?,
+            None => vec![],
+        };
+        let face: Vec<usize> = match m.attribute("face") {
+            Some(v) => v
+                .split_whitespace()
+                .map(|x| x.parse::<usize>())
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| MjcfError(format!("mesh '{name}': bad face data")))?,
+            None => vec![],
+        };
+        if file.is_none() && vertex.is_empty() {
+            return Ok(());
+        }
+        let file = file.map(|f| self.meshdir.join(f));
+        self.meshes.insert(
+            name,
+            MeshAsset {
+                file,
+                vertex,
+                face,
+                opts,
+                compiled: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Read an `<hfield>` asset: `size`, and `nrow`/`ncol` with `elevation` (top row first,
+    /// as MuJoCo reads it) or a MuJoCo binary `file`.
+    fn hfield_asset(&mut self, h: Node<'a, 'a>) -> Result<()> {
+        let file = h.attribute("file");
+        let Some(name) = h.attribute("name").map(str::to_string).or_else(|| {
+            file.and_then(|f| Path::new(f).file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+        }) else {
+            return Ok(());
+        };
+        let size = <[f64; 4]>::try_from(nums(h.attribute("size").unwrap_or(""))?)
+            .map_err(|_| MjcfError(format!("hfield '{name}': size needs 4 numbers")))?;
+        let (nrow, ncol, data) = match file {
+            Some(f) if f.to_ascii_lowercase().ends_with(".png") => {
+                self.warn(format!(
+                    "hfield '{name}': PNG heightfields are not supported"
+                ));
+                return Ok(());
+            }
+            Some(f) => crate::hfield::HField::load_custom(&self.meshdir.join(f))
+                .map_err(|e| MjcfError(format!("hfield '{name}': {e}")))?,
+            None => {
+                let nrow = parse_num(h.attribute("nrow").unwrap_or("0"))? as usize;
+                let ncol = parse_num(h.attribute("ncol").unwrap_or("0"))? as usize;
+                let n = nrow * ncol;
+                let data = match h.attribute("elevation") {
+                    Some(e) => {
+                        let v: Vec<f32> = e
+                            .split_whitespace()
+                            .map(|x| x.parse::<f32>())
+                            .collect::<std::result::Result<_, _>>()
+                            .map_err(|_| MjcfError(format!("hfield '{name}': bad elevation")))?;
+                        if v.len() != n {
+                            return err(format!(
+                                "hfield '{name}': elevation needs nrow·ncol = {n} numbers"
+                            ));
+                        }
+                        // The XML lists the top row (largest y) first.
+                        let mut flipped = vec![0.0; n];
+                        for i in 0..nrow {
+                            let r = nrow - 1 - i;
+                            flipped[r * ncol..(r + 1) * ncol]
+                                .copy_from_slice(&v[i * ncol..(i + 1) * ncol]);
+                        }
+                        flipped
+                    }
+                    None => vec![0.0; n],
+                };
+                (nrow, ncol, data)
+            }
+        };
+        let hf = crate::hfield::HField::new(&name, nrow, ncol, size, data).map_err(MjcfError)?;
+        self.hfields.insert(name, Arc::new(hf));
+        Ok(())
+    }
+
+    /// The compiled mesh asset `name` (`None`, with a warning, if it cannot be used).
+    fn convex_mesh(&mut self, name: &str) -> Option<Arc<ConvexMesh>> {
+        let Some(asset) = self.meshes.get_mut(name) else {
+            self.warn(format!("mesh '{name}' is not defined in <asset>"));
+            return None;
+        };
+        let result = asset
+            .compiled
+            .get_or_insert_with(|| {
+                let (vert, face) = if asset.vertex.is_empty() {
+                    let path = asset.file.as_deref().unwrap_or(Path::new(""));
+                    crate::mesh::load_file(path).map_err(|e| e.0)?
+                } else {
+                    (asset.vertex.clone(), asset.face.clone())
+                };
+                ConvexMesh::compile(name, &vert, &face, &asset.opts)
+                    .map(Arc::new)
+                    .map_err(|e| e.0)
+            })
+            .clone();
+        match result {
+            Ok(m) => Some(m),
+            Err(e) => {
+                self.warn(e);
+                None
+            }
+        }
+    }
+
     fn warn(&mut self, msg: String) {
         self.warnings.insert(msg);
     }
@@ -658,7 +822,7 @@ impl<'a> Builder<'a, '_> {
         }
 
         for g in node.children().filter(|n| n.has_tag_name("geom")) {
-            self.geom(model, body, g, class, shift, moves, is_object, &name)?;
+            self.geom(model, body, g, class, shift, moves, is_object)?;
         }
         for c in node.children().filter(|n| n.is_element()) {
             match c.tag_name().name() {
@@ -844,7 +1008,7 @@ impl<'a> Builder<'a, '_> {
         if !(0.0..=5.0).contains(&group) {
             return Ok(None);
         }
-        let (size, pos, quat) = self.geom_frame(g, class, shift)?;
+        let (size, mut pos, mut quat) = self.geom_frame(g, class, shift)?;
         let s = |k: usize| size.get(k).copied().unwrap_or(0.0);
         let pi = std::f64::consts::PI;
         let ty = self.get(g, class, "type").unwrap_or("sphere");
@@ -894,6 +1058,14 @@ impl<'a> Builder<'a, '_> {
                 )
             }
             "plane" | "hfield" => return Ok(None),
+            "mesh" => {
+                let Some(m) = self.get(g, class, "mesh").and_then(|n| self.convex_mesh(n)) else {
+                    return Ok(None);
+                };
+                // Like MuJoCo: the mesh's own frame (centre of mass, principal axes).
+                (pos, quat) = frame_accum(pos, quat, m.pos, m.quat);
+                (m.volume, m.unit_inertia())
+            }
             other => {
                 self.warn(format!(
                     "body '{body}': mass of <geom type=\"{other}\"> not computed; give the body an <inertial>"
@@ -918,17 +1090,34 @@ impl<'a> Builder<'a, '_> {
         shift: Vec3,
         moves: bool,
         is_object: bool,
-        body_name: &str,
     ) -> Result<()> {
         let ty = self.get(g, class, "type").unwrap_or("sphere");
         let (size, pos, quat) = self.geom_frame(g, class, shift)?;
         let s = |k: usize| size.get(k).copied().unwrap_or(0.0);
-        if let Some(n) = g.attribute("name") {
-            let v = (body, pos, quat, ty.to_string(), s(0));
-            self.named_geoms.insert(n.to_string(), v);
+        if ty != "mesh" && self.get(g, class, "mesh").is_some() {
+            self.warn("fitting a primitive geom to a mesh is not supported".into());
         }
         let collides = self.num(g, class, "contype", 1.0)? != 0.0
             || self.num(g, class, "conaffinity", 1.0)? != 0.0;
+        // A mesh geom's frame is moved onto the mesh's own frame, as in MuJoCo.
+        let mesh = match self.get(g, class, "mesh") {
+            Some(n) if ty == "mesh" && (collides || g.attribute("name").is_some()) => {
+                self.convex_mesh(n)
+            }
+            _ => None,
+        };
+        let (cpos, cquat, sz) = match &mesh {
+            Some(m) => {
+                let (p, q) = frame_accum(pos, quat, m.pos, m.quat);
+                let a = m.aamm;
+                (p, q, [0, 1, 2].map(|k| a[k].abs().max(a[3 + k].abs())))
+            }
+            None => (pos, quat, [s(0), s(1), s(2)]),
+        };
+        if let Some(n) = g.attribute("name") {
+            let v = (body, cpos, cquat, ty.to_string(), sz[0]);
+            self.named_geoms.insert(n.to_string(), v);
+        }
         let visible = self.num(g, class, "group", 0.0)? <= 2.0;
 
         if collides {
@@ -952,10 +1141,28 @@ impl<'a> Builder<'a, '_> {
                 "ellipsoid" => Some(GeomShape::Ellipsoid {
                     radii: [s(0), s(1), s(2)],
                 }),
+                "mesh" => mesh.clone().map(GeomShape::Mesh),
+                "hfield" => {
+                    let name = self.get(g, class, "hfield").unwrap_or_default();
+                    match self.hfields.get(name) {
+                        Some(h) => Some(GeomShape::HField(h.clone())),
+                        None => {
+                            self.warn(format!("hfield '{name}' is not defined in <asset>"));
+                            None
+                        }
+                    }
+                }
                 _ => None,
             };
             use crate::model::UsedBy;
+            let (pos, quat) = (cpos, cquat);
+            if ty == "hfield" && !self.opts.constraint_solver {
+                self.warn("heightfields only collide with the constraint solver".into());
+            }
             match (ty, exact) {
+                ("hfield", Some(shape)) => {
+                    model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
+                }
                 ("box", _) if !moves => {
                     model.add_geom_box(body, pos, quat, [s(0), s(1), s(2)]);
                 }
@@ -970,8 +1177,7 @@ impl<'a> Builder<'a, '_> {
                     model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
                 }
                 (_, Some(shape)) if shapes || (is_object && ty == "box") => {
-                    let pr = (0.2 * [s(0), s(1), s(2)].into_iter().fold(f64::MAX, f64::min))
-                        .min(0.01);
+                    let pr = (0.2 * sz.into_iter().fold(f64::MAX, f64::min)).min(0.01);
                     let g = model.add_shape(body, pos, quat, shape, pr);
                     if is_object && ty == "box" {
                         // A free box is also something penalty spheres can rest on and push.
@@ -981,9 +1187,6 @@ impl<'a> Builder<'a, '_> {
                 (_, Some(shape)) => {
                     model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
                 }
-                ("mesh", _) => self.warn(format!(
-                    "body '{body_name}': mesh collisions are skipped (spheres, boxes, capsules, cylinders and ellipsoids collide)"
-                )),
                 _ => {}
             }
             model.spheres.surface[s0..].fill(surface);
@@ -1014,10 +1217,15 @@ impl<'a> Builder<'a, '_> {
                 let Some(name) = self.get(g, class, "mesh") else {
                     return Ok(());
                 };
-                let Some((path, sc)) = self.meshes.get(name).cloned() else {
+                let Some(asset) = self.meshes.get(name) else {
                     self.warn(format!("mesh '{name}' is not defined in <asset>"));
                     return Ok(());
                 };
+                // Inline meshes are drawn from their collision geom.
+                let Some(path) = asset.file.clone() else {
+                    return Ok(());
+                };
+                let sc = asset.opts.scale;
                 if !path.exists() {
                     self.warn(format!("mesh files not found, e.g. {}", path.display()));
                     return Ok(());
@@ -1059,7 +1267,7 @@ impl<'a> Builder<'a, '_> {
             model.ground = Some(ground);
             return Ok(());
         }
-        self.geom(model, WORLD, g, "main", [0.0; 3], false, false, "world")
+        self.geom(model, WORLD, g, "main", [0.0; 3], false, false)
     }
 
     /// A `<site>` on `body` (pose relative to the body frame moved by `shift`).

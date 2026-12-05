@@ -8,8 +8,10 @@ pub mod dynamics;
 pub mod envs;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod hfield;
 pub mod kinematics;
 pub mod math;
+pub mod mesh;
 pub mod mjcf;
 pub mod model;
 pub mod models;
