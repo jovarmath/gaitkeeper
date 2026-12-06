@@ -1694,25 +1694,31 @@ fn solve_with(
     a.extend_from_slice(a0);
     rows.iterations = 0;
     if n > 0 {
+        // `jar` = J a − aref and `mdiff` = M (a − a0) at the start; afterwards both follow
+        // `a` along each step (as MuJoCo's Jaref and Ma), with no product recomputed.
+        rows.mul(a0, &mut ja);
+        for i in 0..n {
+            jar[i] = ja[i] - rows.aref[i];
+        }
         // Start from the last step's answer if it is better (cost relative to a0's).
         if let Some(warm) = warm.filter(|w| w.len() == nv) {
             rows.mul(warm, &mut ja);
             for i in 0..n {
-                jar[i] = ja[i] - rows.aref[i];
+                ja[i] -= rows.aref[i];
             }
-            let mut cw = evaluate(rows, &jar, &mut force, |_, _, _| {});
+            let mut cw = evaluate(rows, &ja, &mut force, |_, _, _| {});
             for k in 0..nv {
                 diff[k] = warm[k] - a0[k];
             }
             mul_m(&diff, &mut mdiff);
             cw += 0.5 * dot_n(&diff, &mdiff);
-            rows.mul(a0, &mut ja);
-            for i in 0..n {
-                jar[i] = ja[i] - rows.aref[i];
-            }
             let c0 = evaluate(rows, &jar, &mut force, |_, _, _| {});
             if cw <= c0 {
                 a.copy_from_slice(warm);
+                std::mem::swap(&mut ja, &mut jar);
+            } else {
+                diff.fill(0.0);
+                mdiff.fill(0.0);
             }
         }
         let trace: f64 = (0..nv).map(|i| m[i * nv + i]).sum();
@@ -1744,14 +1750,6 @@ fn solve_with(
         let mut base = std::mem::take(&mut w.base);
         loop {
             // Cost, gradient M(a − a0) − Jᵀf and Hessian M + Jᵀ H J at `a`.
-            rows.mul(&a, &mut ja);
-            for i in 0..n {
-                jar[i] = ja[i] - rows.aref[i];
-            }
-            for k in 0..nv {
-                diff[k] = a[k] - a0[k];
-            }
-            mul_m(&diff, &mut mdiff);
             blocks.clear();
             state.fill(0);
             let cost = 0.5 * dot_n(&diff, &mdiff)
@@ -1862,6 +1860,11 @@ fn solve_with(
             rows.iterations += 1;
             for k in 0..nv {
                 a[k] += alpha * p[k];
+                diff[k] += alpha * p[k];
+                mdiff[k] += alpha * mp[k];
+            }
+            for i in 0..n {
+                jar[i] += alpha * jp[i];
             }
             last_cost = Some(cost);
             if alpha == 0.0 || alpha * pn <= 1e-16 * an {
@@ -1872,10 +1875,6 @@ fn solve_with(
         FACTOR.with_borrow_mut(|f| *f = factor);
         (w.state, w.fstate, w.blocks, w.v, w.tmp) = (state, fstate, blocks, v, tmp);
         (w.g, w.p, w.mp, w.minv, w.base) = (g, p, mp, minv_g, base);
-    }
-    rows.mul(&a, &mut ja);
-    for i in 0..n {
-        jar[i] = ja[i] - rows.aref[i];
     }
     evaluate(rows, &jar, &mut force, |_, _, _| {});
     rows.force.clear();
@@ -1898,11 +1897,36 @@ fn add_blocks(
     nv: usize,
     tmp: &mut Vec<f64>,
 ) {
-    for &(s, b) in blocks {
+    let mut idx = 0;
+    while idx < blocks.len() {
+        let (s, b) = blocks[idx];
+        idx += 1;
         match b {
-            Block::Diag(d) => {
-                let (c, v) = rows.row(s);
-                add_outer(hess, nv, c, &[v], d);
+            Block::Diag(_) => {
+                // The single rows that follow over the same columns (a pyramidal contact's,
+                // a connect's) go in together.
+                let c = rows.row(s).0;
+                let first = idx - 1;
+                while idx < blocks.len()
+                    && idx - first < 10
+                    && matches!(blocks[idx].1, Block::Diag(_))
+                    && rows.row(blocks[idx].0).0 == c
+                {
+                    idx += 1;
+                }
+                let batch = &blocks[first..idx];
+                match batch.len() {
+                    1 => add_rows::<1>(rows, batch, hess, nv, tmp),
+                    2 => add_rows::<2>(rows, batch, hess, nv, tmp),
+                    3 => add_rows::<3>(rows, batch, hess, nv, tmp),
+                    4 => add_rows::<4>(rows, batch, hess, nv, tmp),
+                    5 => add_rows::<5>(rows, batch, hess, nv, tmp),
+                    6 => add_rows::<6>(rows, batch, hess, nv, tmp),
+                    7 => add_rows::<7>(rows, batch, hess, nv, tmp),
+                    8 => add_rows::<8>(rows, batch, hess, nv, tmp),
+                    9 => add_rows::<9>(rows, batch, hess, nv, tmp),
+                    _ => add_rows::<10>(rows, batch, hess, nv, tmp),
+                }
             }
             Block::Cone { dim, .. } => {
                 let (c0, _) = rows.row(s);
@@ -1920,6 +1944,56 @@ fn add_blocks(
                     b.dense(&mut bval);
                     add_dense_block(rows, s, dim, &bval, hess, nv);
                 }
+            }
+        }
+    }
+}
+
+/// Add `Σ_q D_q J_qᵀ J_q` for `R` single rows `batch` over the same columns to the lower
+/// triangle of `hess`: each entry a dot product over the rows, scattered once.
+fn add_rows<const R: usize>(
+    rows: &Rows,
+    batch: &[(usize, Block)],
+    hess: &mut [f64],
+    nv: usize,
+    tmp: &mut Vec<f64>,
+) {
+    let cols = rows.row(batch[0].0).0;
+    let k = cols.len();
+    if k == 0 {
+        return;
+    }
+    // Column by column: J (first half) and D J (second half).
+    tmp.clear();
+    tmp.resize(2 * k * R, 0.0);
+    let (jt, wt) = tmp.split_at_mut(k * R);
+    for (q, &(s, b)) in batch.iter().enumerate() {
+        let Block::Diag(d) = b else { unreachable!() };
+        for (a, &v) in rows.row(s).1.iter().enumerate() {
+            jt[a * R + q] = v;
+            wt[a * R + q] = d * v;
+        }
+    }
+    let (jt, wt) = (jt.as_chunks::<R>().0, wt.as_chunks::<R>().0);
+    let lo = cols[0];
+    let contiguous = cols[k - 1] - lo + 1 == k;
+    for (a, &r) in cols.iter().enumerate() {
+        let wa = wt[a];
+        let row = &mut hess[r * nv..=r * nv + r];
+        let dot = |jb: &[f64; R]| {
+            let mut acc = 0.0;
+            for q in 0..R {
+                acc += wa[q] * jb[q];
+            }
+            acc
+        };
+        if contiguous {
+            for (h, jb) in row[lo..].iter_mut().zip(&jt[..=a]) {
+                *h += dot(jb);
+            }
+        } else {
+            for (&c, jb) in cols[..=a].iter().zip(&jt[..=a]) {
+                row[c] += dot(jb);
             }
         }
     }
@@ -1986,35 +2060,6 @@ fn add_cone<const D: usize, const R: usize>(
         } else {
             for (&c, lb) in cols[..=a].iter().zip(&lt[..=a]) {
                 row[c] += dot(lb);
-            }
-        }
-    }
-}
-
-/// Add `scale Σ_q l_qᵀ l_q` to the lower triangle of `hess`, each `l_q` a row over the
-/// ascending columns `cols`: along contiguous slices when the columns are a range.
-fn add_outer(hess: &mut [f64], nv: usize, cols: &[usize], parts: &[&[f64]], scale: f64) {
-    let k = cols.len();
-    if k == 0 {
-        return;
-    }
-    let lo = cols[0];
-    let contiguous = cols[k - 1] - lo + 1 == k;
-    for (a, &r) in cols.iter().enumerate() {
-        let row = &mut hess[r * nv..=r * nv + r];
-        for l in parts {
-            let la = scale * l[a];
-            if la == 0.0 {
-                continue;
-            }
-            if contiguous {
-                for (h, x) in row[lo..].iter_mut().zip(&l[..=a]) {
-                    *h += la * x;
-                }
-            } else {
-                for (&c, x) in cols[..=a].iter().zip(&l[..=a]) {
-                    row[c] += la * x;
-                }
             }
         }
     }
