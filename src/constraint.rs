@@ -249,10 +249,17 @@ impl Rows {
     }
 
     /// Push a row with a dense Jacobian (its nonzeros are kept).
-    fn push(&mut self, kind: RowKind, id: usize, jac: Vec<f64>, pos: f64, margin: f64, da: f64) {
-        let nz = jac.iter().enumerate().filter(|(_, v)| **v != 0.0);
-        let (c, v): (Vec<usize>, Vec<f64>) = nz.map(|(c, v)| (c, *v)).unzip();
-        self.push_sparse(kind, id, &c, &v, pos, margin, da);
+    fn push(&mut self, kind: RowKind, id: usize, jac: &[f64], pos: f64, margin: f64, da: f64) {
+        if self.sp_adr.is_empty() {
+            self.sp_adr.push(0);
+        }
+        for (c, &v) in jac.iter().enumerate() {
+            if v != 0.0 {
+                self.sp_col.push(c);
+                self.sp_val.push(v);
+            }
+        }
+        self.push_sparse(kind, id, &[], &[], pos, margin, da);
     }
 
     /// Push a row with Jacobian entries `vals` at the ascending DOFs `cols`.
@@ -392,18 +399,20 @@ pub fn equality_data0(model: &Model) -> Vec<[f64; 11]> {
     out
 }
 
-/// Translation and rotation Jacobians (one 3-vector per DOF) of point `p` on `body`.
-fn point_jac(model: &Model, data: &Data, body: usize, p: Vec3) -> (Vec<Vec3>, Vec<Vec3>) {
-    let nv = model.nv();
-    let (mut jp, mut jr) = (vec![[0.0; 3]; nv], vec![[0.0; 3]; nv]);
+/// `point_jac` over the DOFs that move `body` only: (DOF, translation, rotation).
+fn chain_jac(model: &Model, data: &Data, body: usize, p: Vec3) -> Vec<(usize, Vec3, Vec3)> {
+    let mut out = Vec::new();
     let mut dof = model.body_last_dof(body);
     while let Some(k) = dof {
         let c = &data.cdof[k];
-        jp[k] = add([c[3], c[4], c[5]], cross([c[0], c[1], c[2]], p));
-        jr[k] = [c[0], c[1], c[2]];
+        out.push((
+            k,
+            add([c[3], c[4], c[5]], cross([c[0], c[1], c[2]], p)),
+            [c[0], c[1], c[2]],
+        ));
         dof = model.dof_parent[k];
     }
-    (jp, jr)
+    out
 }
 
 /// A unit vector along `v` and `|v|` (MuJoCo's `mju_normalize3`: `(1, 0, 0)` if `v ≈ 0`).
@@ -642,12 +651,48 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                 let p1 = add(mat_vec(&quat_to_mat(data.xquat[b1]), a1), data.xpos[b1]);
                 let p2 = add(mat_vec(&quat_to_mat(data.xquat[b2]), a2), data.xpos[b2]);
                 let cpos = sub(p1, p2);
-                let (jp1, jr1) = point_jac(model, data, b1, p1);
-                let (jp2, jr2) = point_jac(model, data, b2, p2);
+                // Only the DOFs moving either body: the union of their chains.
+                let (c1, c2) = (
+                    chain_jac(model, data, b1, p1),
+                    chain_jac(model, data, b2, p2),
+                );
+                let mut cols: Vec<usize> = c1.iter().chain(&c2).map(|c| c.0).collect();
+                cols.sort_unstable();
+                cols.dedup();
+                let at = |c: &[(usize, Vec3, Vec3)], d: usize| {
+                    c.iter()
+                        .find(|x| x.0 == d)
+                        .map_or(([0.0; 3], [0.0; 3]), |x| (x.1, x.2))
+                };
+                let jac: Vec<(Vec3, Vec3, Vec3, Vec3)> = cols
+                    .iter()
+                    .map(|&d| {
+                        let ((p1, r1), (p2, r2)) = (at(&c1, d), at(&c2, d));
+                        (p1, r1, p2, r2)
+                    })
+                    .collect();
                 let tran = body_w[b1][0] + body_w[b2][0];
+                let mut nz_c = Vec::with_capacity(cols.len());
+                let mut nz_v = Vec::with_capacity(cols.len());
+                let mut push_nz =
+                    |rows: &mut Rows, vals: &mut dyn Iterator<Item = f64>, pos: f64, da: f64| {
+                        nz_c.clear();
+                        nz_v.clear();
+                        for (&c, v) in cols.iter().zip(vals) {
+                            if v != 0.0 {
+                                nz_c.push(c);
+                                nz_v.push(v);
+                            }
+                        }
+                        rows.push_sparse(RowKind::Equality, e, &nz_c, &nz_v, pos, 0.0, da);
+                    };
                 for k in 0..3 {
-                    let jac = (0..nv).map(|d| jp1[d][k] - jp2[d][k]).collect();
-                    rows.push(RowKind::Equality, e, jac, cpos[k], 0.0, tran);
+                    push_nz(
+                        &mut rows,
+                        &mut jac.iter().map(|x| x.0[k] - x.2[k]),
+                        cpos[k],
+                        tran,
+                    );
                 }
                 if weld {
                     // Orientation error: neg(q2) · q1 · relpose (vector part), and its
@@ -657,16 +702,21 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                     let q = mul_quat(data.xquat[b2], eqs.frame2[e]);
                     let qn = [q[0], -q[1], -q[2], -q[3]];
                     let err = mul_quat(qn, quat);
-                    let mut cols = vec![[0.0; 3]; nv];
-                    for d in 0..nv {
-                        let axis = sub(jr1[d], jr2[d]);
-                        let q3 = mul_quat(mul_quat_axis(qn, axis), quat);
-                        cols[d] = [0.5 * q3[1] * ts, 0.5 * q3[2] * ts, 0.5 * q3[3] * ts];
-                    }
+                    let rj: Vec<Vec3> = jac
+                        .iter()
+                        .map(|x| {
+                            let q3 = mul_quat(mul_quat_axis(qn, sub(x.1, x.3)), quat);
+                            [0.5 * q3[1] * ts, 0.5 * q3[2] * ts, 0.5 * q3[3] * ts]
+                        })
+                        .collect();
                     let rot = body_w[b1][1] + body_w[b2][1];
                     for k in 0..3 {
-                        let jac = (0..nv).map(|d| cols[d][k]).collect();
-                        rows.push(RowKind::Equality, e, jac, err[k + 1] * ts, 0.0, rot);
+                        push_nz(
+                            &mut rows,
+                            &mut rj.iter().map(|x| x[k]),
+                            err[k + 1] * ts,
+                            rot,
+                        );
                     }
                 }
                 let n = rows.len() - start;
@@ -677,7 +727,43 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                         .sqrt(),
                 )
             }
-            EqualityKind::Joint | EqualityKind::Tendon => {
+            EqualityKind::Joint => {
+                // One or two DOFs: joint 1, minus the polynomial's slope at joint 2.
+                let (o1, d1) = (eqs.obj1[e], j.dof_adr[eqs.obj1[e]]);
+                let qa1 = j.qpos_adr[o1];
+                let (v1, r1, mut da) = (data.qpos[qa1], model.qpos0[qa1], dof_w[d1]);
+                let mut ent = vec![(d1, 1.0)];
+                let cpos = match eqs.obj2[e] {
+                    Some(o2) => {
+                        let (qa2, d2) = (j.qpos_adr[o2], j.dof_adr[o2]);
+                        let dif = data.qpos[qa2] - model.qpos0[qa2];
+                        let c = &dat;
+                        let deriv = c[1]
+                            + 2.0 * c[2] * dif
+                            + 3.0 * c[3] * dif * dif
+                            + 4.0 * c[4] * dif * dif * dif;
+                        if d2 == d1 {
+                            ent[0].1 += 1.0 * -deriv;
+                        } else {
+                            ent.push((d2, 0.0 + 1.0 * -deriv));
+                        }
+                        da += dof_w[d2];
+                        v1 - r1
+                            - c[0]
+                            - (c[1] * dif
+                                + c[2] * dif * dif
+                                + c[3] * dif * dif * dif
+                                + c[4] * dif * dif * dif * dif)
+                    }
+                    None => v1 - r1 - dat[0],
+                };
+                ent.sort_unstable_by_key(|x| x.0);
+                ent.retain(|x| x.1 != 0.0);
+                let (c, v): (Vec<usize>, Vec<f64>) = ent.into_iter().unzip();
+                rows.push_sparse(RowKind::Equality, e, &c, &v, cpos, 0.0, da);
+                None
+            }
+            EqualityKind::Tendon => {
                 // Value, its value at qpos0, Jacobian and invweight of a joint or tendon.
                 let obj = |o: usize| -> (f64, f64, Vec<f64>, f64) {
                     if eqs.kind[e] == EqualityKind::Tendon {
@@ -715,7 +801,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                     }
                     None => v1 - r1 - dat[0],
                 };
-                rows.push(RowKind::Equality, e, jac, cpos, 0.0, da);
+                rows.push(RowKind::Equality, e, &jac, cpos, 0.0, da);
                 None
             }
         };
@@ -737,7 +823,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
         }
         for d in j.dof_adr[jnt]..j.dof_adr[jnt] + j.kind[jnt].nv() {
             let start = rows.len();
-            rows.push(RowKind::Friction, d, unit(d), 0.0, 0.0, dof_w[d]);
+            rows.push_sparse(RowKind::Friction, d, &[d], &[1.0], 0.0, 0.0, dof_w[d]);
             rows.floss[start] = j.frictionloss[jnt];
             group(
                 &mut rows,
@@ -757,11 +843,10 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             continue;
         }
         let start = rows.len();
-        let jac = data.ten_j[t].clone();
         rows.push(
             RowKind::TendonFriction,
             t,
-            jac,
+            &data.ten_j[t],
             0.0,
             0.0,
             data.ten_invweight0[t],
@@ -811,7 +896,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                 for k in 0..3 {
                     jac[d + k] = -axis[k];
                 }
-                rows.push(RowKind::Limit, jnt, jac, dist, margin, dof_w[d]);
+                rows.push(RowKind::Limit, jnt, &jac, dist, margin, dof_w[d]);
                 group(
                     &mut rows,
                     start,
@@ -837,7 +922,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                 let start = rows.len();
                 let mut jac = vec![0.0; nv];
                 jac[d] = -side;
-                rows.push(RowKind::Limit, jnt, jac, dist, margin, dof_w[d]);
+                rows.push(RowKind::Limit, jnt, &jac, dist, margin, dof_w[d]);
                 group(
                     &mut rows,
                     start,
@@ -858,11 +943,11 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             let dist = side * (range[if side < 0.0 { 0 } else { 1 }] - len);
             if dist < margin {
                 let start = rows.len();
-                let jac = data.ten_j[t].iter().map(|x| x * -side).collect();
+                let jac: Vec<f64> = data.ten_j[t].iter().map(|x| x * -side).collect();
                 rows.push(
                     RowKind::TendonLimit,
                     t,
-                    jac,
+                    &jac,
                     dist,
                     margin,
                     data.ten_invweight0[t],
@@ -1204,14 +1289,19 @@ fn evaluate(
 ) -> f64 {
     let mut cost = 0.0;
     force.fill(0.0);
-    let quad = |i: usize,
-                cost: &mut f64,
-                force: &mut [f64],
-                block: &mut dyn FnMut(usize, usize, &[f64])| {
+    #[inline(always)]
+    fn quad<F: FnMut(usize, usize, &[f64])>(
+        rows: &Rows,
+        jar: &[f64],
+        i: usize,
+        cost: &mut f64,
+        force: &mut [f64],
+        block: &mut F,
+    ) {
         force[i] = -rows.d[i] * jar[i];
         *cost += 0.5 * rows.d[i] * jar[i] * jar[i];
         block(i, 1, &[rows.d[i]]);
-    };
+    }
     for g in &rows.groups {
         match g.kind {
             RowKind::Friction | RowKind::TendonFriction => {
@@ -1224,7 +1314,7 @@ fn evaluate(
                     force[i] = -fl;
                     cost += -0.5 * r * fl * fl + fl * jar[i];
                 } else {
-                    quad(i, &mut cost, force, &mut block);
+                    quad(rows, jar, i, &mut cost, force, &mut block);
                 }
             }
             RowKind::Elliptic if g.len > 1 => {
@@ -1240,7 +1330,7 @@ fn evaluate(
                     // Inside the cone, moving apart: no force.
                 } else if mu * n + t <= 0.0 || (t <= 0.0 && n < 0.0) {
                     for k in i..i + dim {
-                        quad(k, &mut cost, force, &mut block);
+                        quad(rows, jar, k, &mut cost, force, &mut block);
                     }
                 } else {
                     // On the cone's surface: cost ½ Dm (N − μT)².
@@ -1275,14 +1365,14 @@ fn evaluate(
             }
             RowKind::Equality => {
                 for k in g.start..g.start + g.len {
-                    quad(k, &mut cost, force, &mut block);
+                    quad(rows, jar, k, &mut cost, force, &mut block);
                 }
             }
             _ => {
                 // One-sided rows: push only while violated.
                 for k in g.start..g.start + g.len {
                     if jar[k] < 0.0 {
-                        quad(k, &mut cost, force, &mut block);
+                        quad(rows, jar, k, &mut cost, force, &mut block);
                     }
                 }
             }
@@ -1477,6 +1567,7 @@ fn solve_with(
         let mut factored = false;
         let (mut blocks, mut bval) = (Vec::new(), Vec::new());
         let mut v = vec![0.0; nv];
+        let mut tmp = Vec::new();
         loop {
             // Cost, gradient M(a − a0) − Jᵀf and Hessian M + Jᵀ H J at `a`.
             rows.mul(&a, &mut ja);
@@ -1555,6 +1646,37 @@ fn solve_with(
                         hess.copy_from_slice(m);
                     }
                     for &(s, len, off) in &blocks {
+                        // A cone's rows share their columns: Jᵀ H J as Jᵀ (H J).
+                        let (c0, _) = rows.row(s);
+                        if len > 1 && (1..len).all(|x| rows.row(s + x).0 == c0) {
+                            let k = c0.len();
+                            tmp.clear();
+                            tmp.resize(len * k, 0.0);
+                            for x in 0..len {
+                                for y in 0..len {
+                                    let hxy = bval[off + x * len + y];
+                                    if hxy == 0.0 {
+                                        continue;
+                                    }
+                                    let vy = rows.row(s + y).1;
+                                    let t = &mut tmp[x * k..(x + 1) * k];
+                                    for (t, v) in t.iter_mut().zip(vy) {
+                                        *t += hxy * v;
+                                    }
+                                }
+                            }
+                            for x in 0..len {
+                                let vx = rows.row(s + x).1;
+                                let t = &tmp[x * k..(x + 1) * k];
+                                for (ia, (&r, jr)) in c0.iter().zip(vx).enumerate() {
+                                    let row = &mut hess[r * nv..=r * nv + r];
+                                    for (&c, tc) in c0[..=ia].iter().zip(t) {
+                                        row[c] += jr * tc;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         for x in 0..len {
                             let (cx, vx) = rows.row(s + x);
                             for y in 0..len {
