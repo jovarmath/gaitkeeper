@@ -303,6 +303,8 @@ struct Shape<'a> {
     body: usize,
     prim: Option<narrowphase::Prim<'a>>,
     surface: crate::Surface,
+    /// The primitive's bounding radius (`Prim::rbound`), found once a step.
+    rb: f64,
 }
 
 /// The body that `body` moves with: itself if it has a joint, else its parent's (MuJoCo's
@@ -348,6 +350,7 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
                 hfield: None,
             }),
             surface: g.surface,
+            rb: 0.0,
         });
     }
     let sp = &model.spheres;
@@ -365,6 +368,7 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
                 hfield: None,
             }),
             surface: sp.surface[s],
+            rb: 0.0,
         });
     }
     let gm = &model.geoms;
@@ -407,7 +411,11 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
                 hfield,
             }),
             surface: gm.surface[g],
+            rb: 0.0,
         });
+    }
+    for s in &mut shapes {
+        s.rb = s.prim.as_ref().map_or(0.0, |p| p.rbound());
     }
 
     let mut pre = Vec::new();
@@ -622,9 +630,9 @@ fn collide_shapes(
             let (s1, p1, s2, p2) = if swap { (b, pb, a, pa) } else { (a, pa, b, pb) };
             // Bounding spheres first.
             let near = if p1.kind == Kind::Plane {
-                dot(sub(p2.pos, p1.pos), narrowphase::col(&p1.mat, 2)) <= reach + p2.rbound()
+                dot(sub(p2.pos, p1.pos), narrowphase::col(&p1.mat, 2)) <= reach + s2.rb
             } else {
-                let r = p1.rbound() + p2.rbound() + reach;
+                let r = s1.rb + s2.rb + reach;
                 let d = sub(p2.pos, p1.pos);
                 dot(d, d) <= r * r
             };
@@ -666,12 +674,26 @@ fn broadphase(shapes: &[Shape], filter: &PairFilter) -> Vec<(usize, usize)> {
     for (i, s) in shapes.iter().enumerate() {
         match &s.prim {
             Some(p) if !matches!(p.kind, Kind::Plane | Kind::HField) => {
-                boxes.push((i, p.pos, p.rbound() + s.surface.margin + s.surface.gap));
+                boxes.push((i, p.pos, s.rb + s.surface.margin + s.surface.gap));
             }
             _ => unbounded.push(i),
         }
     }
-    boxes.sort_unstable_by(|a, b| (a.1[0] - a.2).total_cmp(&(b.1[0] - b.2)));
+    // Sweep along the axis the shapes spread most along (the bounds are cubes, so any
+    // axis finds the same pairs), testing the other two.
+    let spread = |k: usize| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for b in &boxes {
+            lo = lo.min(b.1[k]);
+            hi = hi.max(b.1[k]);
+        }
+        hi - lo
+    };
+    let ax = (0..3)
+        .max_by(|&a, &b| spread(a).total_cmp(&spread(b)))
+        .unwrap_or(0);
+    let (o1, o2) = ((ax + 1) % 3, (ax + 2) % 3);
+    boxes.sort_unstable_by(|a, b| (a.1[ax] - a.2).total_cmp(&(b.1[ax] - b.2)));
     // Found pairs as bits (row: the lower index), read back in the order of the all-pairs
     // loop, which MuJoCo's contact order follows.
     let n = shapes.len();
@@ -682,12 +704,12 @@ fn broadphase(shapes: &[Shape], filter: &PairFilter) -> Vec<(usize, usize)> {
         bits[lo * words + hi / 64] |= 1 << (hi % 64);
     };
     for (a, &(i, ci, ri)) in boxes.iter().enumerate() {
-        let hi = ci[0] + ri;
+        let hi = ci[ax] + ri;
         for &(j, cj, rj) in &boxes[a + 1..] {
-            if cj[0] - rj > hi {
+            if cj[ax] - rj > hi {
                 break;
             }
-            if (ci[1] - cj[1]).abs() <= ri + rj && (ci[2] - cj[2]).abs() <= ri + rj {
+            if (ci[o1] - cj[o1]).abs() <= ri + rj && (ci[o2] - cj[o2]).abs() <= ri + rj {
                 set(i, j);
             }
         }
