@@ -158,6 +158,13 @@ impl Viewer {
                 f3(data.xipos[body]),
             ]);
         }
+        // Down to the collision spheres too (the feet), so a leg reaches the ground it stands
+        // on instead of ending at its centre of mass.
+        for (s, &body) in model.spheres.body.iter().enumerate() {
+            if let Some(p) = data.sphere_xpos.get(s) {
+                segments.push(vec![f3(data.xpos[body]), f3(*p)]);
+            }
+        }
         if model.visuals.body.is_empty() {
             rec.log(
                 "world/skeleton",
