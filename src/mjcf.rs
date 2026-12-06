@@ -212,6 +212,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     let mut option_warnings = Vec::new();
     // MuJoCo's default (models built in code default to ImplicitFast).
     let mut integrator = crate::model::Integrator::Euler;
+    let mut euler_damping = true;
     let mut magnetic = [0.0, -0.5, 0.0];
     let mut fluid = crate::fluid::Fluid::default();
     for o in sections("option") {
@@ -247,6 +248,12 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         if let Some(t) = o.attribute("noslip_tolerance") {
             copts.noslip_tolerance = parse_num(t)?;
         }
+        if let Some(n) = o.attribute("ls_iterations") {
+            copts.ls_iterations = parse_num(n)? as usize;
+        }
+        if let Some(t) = o.attribute("ls_tolerance") {
+            copts.ls_tolerance = parse_num(t)?;
+        }
         match o.attribute("integrator") {
             None | Some("Euler") => {}
             Some("RK4") => integrator = crate::model::Integrator::RK4,
@@ -259,6 +266,21 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         if let Some(t) = o.attribute("timestep") {
             timestep = parse_num(t)?;
         }
+        for f in o.children().filter(|n| n.has_tag_name("flag")) {
+            for at in f.attributes() {
+                let on = match at.value() {
+                    "enable" => true,
+                    "disable" => false,
+                    v => return err(format!("flag {}: '{v}'", at.name())),
+                };
+                match (at.name(), on) {
+                    ("eulerdamp", _) => euler_damping = on,
+                    // Defaults, or collision details with no effect here.
+                    ("multiccd" | "nativeccd", _) => {}
+                    (n, _) => option_warnings.push(format!("flag {n} is not supported")),
+                }
+            }
+        }
         if let Some(g) = o.attribute("gravity") {
             gravity = vec3(g)?;
         }
@@ -266,6 +288,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     let mut model = Model::new(opts.timestep.unwrap_or(timestep));
     model.gravity = gravity;
     model.integrator = integrator;
+    model.euler_damping = euler_damping;
     model.magnetic = magnetic;
     model.fluid.density = fluid.density;
     model.fluid.viscosity = fluid.viscosity;
@@ -1715,64 +1738,75 @@ impl<'a> Builder<'a, '_> {
                 },
             }
         };
-        let e = match tag {
-            "connect" | "weld" if el.attribute("site1").is_some() => {
-                self.warn(format!(
-                    "<{tag}> between sites is ignored (give body1/body2)"
-                ));
-                return Ok(());
-            }
-            "connect" => {
-                let Some(b1) = body("body1")? else {
-                    return err(format!("connect '{name}' needs body1"));
-                };
-                let b2 = body("body2")?.unwrap_or(0);
-                let anchor = self.params(el, class, "anchor", [0.0; 3])?;
-                model.add_connect(b1, b2, anchor)
-            }
-            "weld" => {
-                let Some(b1) = body("body1")? else {
-                    return err(format!("weld '{name}' needs body1"));
-                };
-                let b2 = body("body2")?.unwrap_or(0);
-                let rp = self.params(el, class, "relpose", [0.0; 7])?;
-                // A zero quaternion (the default) means: the pose they start in.
-                let relpose = (rp[3..].iter().any(|&x| x != 0.0))
-                    .then(|| ([rp[0], rp[1], rp[2]], [rp[3], rp[4], rp[5], rp[6]]));
-                let anchor = self.params(el, class, "anchor", [0.0; 3])?;
-                let ts = self.num(el, class, "torquescale", 1.0)?;
-                model.add_weld(b1, b2, relpose, anchor, ts)
-            }
-            "tendon" => {
-                let tendon = |key: &str| -> Result<Option<usize>> {
-                    match el.attribute(key) {
-                        None => Ok(None),
-                        Some(n) => match model.tendon_id(n) {
-                            Some(t) => Ok(Some(t)),
-                            None => err(format!("equality '{name}': unknown tendon '{n}'")),
-                        },
+        let e =
+            match tag {
+                "connect" | "weld" if el.attribute("site1").is_some() => {
+                    let site =
+                        |key: &str| -> Result<usize> {
+                            let n = el.attribute(key).unwrap_or_default();
+                            model.sites.name.iter().position(|s| s == n).ok_or_else(|| {
+                                MjcfError(format!("{tag} '{name}': unknown site '{n}'"))
+                            })
+                        };
+                    let (s1, s2) = (site("site1")?, site("site2")?);
+                    if tag == "connect" {
+                        model.add_connect_sites(s1, s2)
+                    } else {
+                        let ts = self.num(el, class, "torquescale", 1.0)?;
+                        model.add_weld_sites(s1, s2, ts)
                     }
-                };
-                let Some(t1) = tendon("tendon1")? else {
-                    return err(format!("tendon equality '{name}' needs tendon1"));
-                };
-                let t2 = tendon("tendon2")?;
-                let poly = self.params(el, class, "polycoef", [0.0, 1.0, 0.0, 0.0, 0.0])?;
-                model.add_tendon_coupling(t1, t2, poly)
-            }
-            "joint" => {
-                let Some(j1) = joint("joint1")? else {
-                    return err(format!("joint equality '{name}' needs joint1"));
-                };
-                let j2 = joint("joint2")?;
-                let poly = self.params(el, class, "polycoef", [0.0, 1.0, 0.0, 0.0, 0.0])?;
-                model.add_joint_coupling(j1, j2, poly)
-            }
-            other => {
-                self.warn(format!("<equality><{other}> is ignored"));
-                return Ok(());
-            }
-        };
+                }
+                "connect" => {
+                    let Some(b1) = body("body1")? else {
+                        return err(format!("connect '{name}' needs body1"));
+                    };
+                    let b2 = body("body2")?.unwrap_or(0);
+                    let anchor = self.params(el, class, "anchor", [0.0; 3])?;
+                    model.add_connect(b1, b2, anchor)
+                }
+                "weld" => {
+                    let Some(b1) = body("body1")? else {
+                        return err(format!("weld '{name}' needs body1"));
+                    };
+                    let b2 = body("body2")?.unwrap_or(0);
+                    let rp = self.params(el, class, "relpose", [0.0; 7])?;
+                    // A zero quaternion (the default) means: the pose they start in.
+                    let relpose = (rp[3..].iter().any(|&x| x != 0.0))
+                        .then(|| ([rp[0], rp[1], rp[2]], [rp[3], rp[4], rp[5], rp[6]]));
+                    let anchor = self.params(el, class, "anchor", [0.0; 3])?;
+                    let ts = self.num(el, class, "torquescale", 1.0)?;
+                    model.add_weld(b1, b2, relpose, anchor, ts)
+                }
+                "tendon" => {
+                    let tendon = |key: &str| -> Result<Option<usize>> {
+                        match el.attribute(key) {
+                            None => Ok(None),
+                            Some(n) => match model.tendon_id(n) {
+                                Some(t) => Ok(Some(t)),
+                                None => err(format!("equality '{name}': unknown tendon '{n}'")),
+                            },
+                        }
+                    };
+                    let Some(t1) = tendon("tendon1")? else {
+                        return err(format!("tendon equality '{name}' needs tendon1"));
+                    };
+                    let t2 = tendon("tendon2")?;
+                    let poly = self.params(el, class, "polycoef", [0.0, 1.0, 0.0, 0.0, 0.0])?;
+                    model.add_tendon_coupling(t1, t2, poly)
+                }
+                "joint" => {
+                    let Some(j1) = joint("joint1")? else {
+                        return err(format!("joint equality '{name}' needs joint1"));
+                    };
+                    let j2 = joint("joint2")?;
+                    let poly = self.params(el, class, "polycoef", [0.0, 1.0, 0.0, 0.0, 0.0])?;
+                    model.add_joint_coupling(j1, j2, poly)
+                }
+                other => {
+                    self.warn(format!("<equality><{other}> is ignored"));
+                    return Ok(());
+                }
+            };
         let eqs = &mut model.equalities;
         eqs.name[e] = name;
         eqs.active[e] = self.get(el, class, "active").is_none_or(|v| v == "true");

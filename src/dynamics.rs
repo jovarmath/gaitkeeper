@@ -125,8 +125,10 @@ fn symmetric_part(model: &Model, data: &mut Data) {
     match model.integrator {
         Integrator::RK4 => return, // fully explicit
         Integrator::Euler => {
-            for d in 0..nv {
-                data.qld[d * nv + d] += dt * model.dof_damping[d];
+            if model.euler_damping {
+                for d in 0..nv {
+                    data.qld[d * nv + d] += dt * model.dof_damping[d];
+                }
             }
         }
         Integrator::ImplicitFast | Integrator::Implicit => {
@@ -760,6 +762,16 @@ fn forward_inner(model: &Model, data: &mut Data) {
             + data.qfrc_contact[d]
             - data.qfrc_bias[d];
     }
+    // Euler with nothing to take implicitly integrates the constraint solver's own
+    // acceleration, as MuJoCo (short of convergence, not quite M⁻¹ of the total force).
+    if model.integrator == Integrator::Euler
+        && matches!(model.solver, crate::model::Solver::Constraint(_))
+        && !(model.euler_damping && model.dof_damping.iter().any(|&b| b > 0.0))
+        && data.qacc_solver.len() == model.nv()
+    {
+        data.qacc.copy_from_slice(&data.qacc_solver);
+        return;
+    }
     data.qacc.copy_from_slice(&data.qfrc_total);
     implicit_mass_matrix(model, data);
     let free = if model.integrator == Integrator::ImplicitFast {
@@ -1008,6 +1020,17 @@ fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::C
             opts.noslip_tolerance,
         );
     }
+    data.qacc_solver = if rows.qacc.len() == a0.len() && opts.noslip_iterations == 0 {
+        std::mem::take(&mut rows.qacc)
+    } else {
+        // After noslip (as MuJoCo) or with no constraint: from the forces.
+        let mut qacc = data.qfrc_contact.clone();
+        solve_mass_matrix(model, &data.qld, &mut qacc);
+        for (q, a) in qacc.iter_mut().zip(&a0) {
+            *q += a;
+        }
+        qacc
+    };
     data.qacc_smooth = a0;
     data.sphere_force.fill([0.0; 3]);
     for k in 0..data.contacts.len() {
@@ -1110,8 +1133,13 @@ fn advance(model: &Model, data: &mut Data, act_dot: &[f64], qacc: &[f64], qvel: 
     let v = qvel.map_or_else(|| data.qvel.clone(), <[f64]>::to_vec);
     integrate_pos(model, &mut data.qpos, &v, h);
     data.time += h;
-    // The next step's constraint solver starts from here (MuJoCo's `qacc_warmstart`).
-    data.qacc_warmstart.copy_from_slice(&data.qacc);
+    // The next step's constraint solver starts from its own last answer (MuJoCo's
+    // `qacc_warmstart`, its `qacc`: without the integrator's implicit correction).
+    let warm = match model.solver {
+        crate::model::Solver::Constraint(_) => &data.qacc_solver,
+        crate::model::Solver::Penalty => &data.qacc,
+    };
+    data.qacc_warmstart.copy_from_slice(warm);
 }
 
 /// `qpos ← qpos ⊕ h·qvel` (quaternions turned by their angular velocity).

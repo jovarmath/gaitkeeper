@@ -110,6 +110,10 @@ pub struct Data {
     pub qacc_smooth: Vec<f64>,
     /// Where the constraint solver starts next step: the last step's `qacc`.
     pub qacc_warmstart: Vec<f64>,
+    /// The acceleration the constraint solver found, `qacc_smooth + M⁻¹ qfrc_contact`, with
+    /// the plain mass matrix (MuJoCo's `qacc`; `qacc` here is the integrator's, with damping
+    /// taken implicitly). The next step's warm start, as in MuJoCo.
+    pub qacc_solver: Vec<f64>,
     /// Cached `constraint::invweight0` of the model (computed on first use).
     pub invweight: (Vec<[f64; 2]>, Vec<f64>),
     /// Cached `constraint::equality_data0`: equality data completed at `qpos0`.
@@ -179,6 +183,7 @@ impl Data {
             efc: Default::default(),
             qacc_smooth: vec![0.0; nv],
             qacc_warmstart: vec![0.0; nv],
+            qacc_solver: vec![0.0; nv],
             invweight: (Vec::new(), Vec::new()),
             eq_data: Vec::new(),
             ten_length: vec![0.0; model.tendons.len()],

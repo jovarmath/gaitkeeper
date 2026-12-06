@@ -1,0 +1,45 @@
+<!-- <connect> and <weld> between sites (rotated, off-centre), including the world.
+     Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="equality_sites">
+  <option timestep="0.002"/>
+  <worldbody>
+    <site name="w" pos="1 0 1.2" euler="0 30 0"/>
+    <!-- a four-bar loop closed by a site connect -->
+    <body pos="0 0 1">
+      <joint type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+      <body pos="0.3 0 0">
+        <joint type="hinge" axis="0 1 0"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02"/>
+        <site name="tip" pos="0 0 -0.3"/>
+      </body>
+    </body>
+    <body pos="0.35 0 1">
+      <joint type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02"/>
+      <site name="tip2" pos="-0.05 0 -0.3"/>
+    </body>
+    <!-- two free blocks welded at rotated sites -->
+    <body pos="0 0.5 1">
+      <freejoint/>
+      <geom type="box" size="0.05 0.04 0.03"/>
+      <site name="a" pos="0.05 0.01 0" euler="0 0 40"/>
+    </body>
+    <body pos="0.12 0.52 1.02" euler="10 0 0">
+      <freejoint/>
+      <geom type="box" size="0.04 0.04 0.04"/>
+      <site name="b" pos="-0.04 0 0.01" euler="20 0 30"/>
+    </body>
+    <!-- a block welded to a world site -->
+    <body pos="1 0 1">
+      <freejoint/>
+      <geom type="sphere" size="0.05"/>
+      <site name="c" pos="0 0 0.1" euler="0 0 15"/>
+    </body>
+  </worldbody>
+  <equality>
+    <connect site1="tip" site2="tip2"/>
+    <weld site1="a" site2="b" torquescale="0.5"/>
+    <weld site1="w" site2="c"/>
+  </equality>
+</mujoco>

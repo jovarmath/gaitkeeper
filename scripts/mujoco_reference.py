@@ -76,11 +76,13 @@ def contact_reference(m, rng, args):
     """Simulate from the model's own pose with random velocities and held controls, and
     record MuJoCo's constraint forces at states along the way. Everything is on: contacts,
     joint limits, joint friction (frictionloss)."""
-    # Solve the constraint problem to machine precision (it has one exact answer).
+    # Solve the constraint problem to machine precision (it has one exact answer), unless
+    # the model's own (possibly unconverged) solver is under test.
     m.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
-    m.opt.iterations = 1000
-    m.opt.tolerance = 1e-15
-    m.opt.ls_tolerance = 1e-15
+    if not args.keep_solver:
+        m.opt.iterations = 1000
+        m.opt.tolerance = 1e-15
+        m.opt.ls_tolerance = 1e-15
     d = mujoco.MjData(m)
     d.qvel = rng.normal(size=m.nv) * 0.5
     if m.nu:
@@ -130,6 +132,7 @@ def contact_reference(m, rng, args):
         nv=m.nv,
         nu=m.nu,
         timestep=m.opt.timestep,
+        keep_solver=args.keep_solver,
         samples=samples,
         trajectory=dict(**start, checkpoints=checkpoints),
     )
@@ -151,6 +154,12 @@ def main():
     p.add_argument("--contact", action="store_true", help="keep contacts and joint limits")
     p.add_argument("--ctrl-scale", type=float, default=1.0, help="--contact: scale the controls")
     p.add_argument("--keep-integrator", action="store_true", help="use the model's integrator")
+    p.add_argument(
+        "--keep-solver",
+        action="store_true",
+        help="--contact: the model's own iterations and tolerance (the trajectory is then "
+        "checked, not each state's forces, which depend on the warm start)",
+    )
     args = p.parse_args()
 
     if args.strip_meshes:

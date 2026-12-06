@@ -1,0 +1,29 @@
+<!-- implicitfast with the solver held to one Newton iteration and three line-search
+     evaluations: the next step warm-starts from the solver's unconverged answer (not the
+     integrator's), as in MuJoCo. Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="solver_capped">
+  <option timestep="0.002" integrator="implicitfast" iterations="1" ls_iterations="3"/>
+  <worldbody>
+    <geom type="plane" size="2 2 0.1"/>
+    <body pos="0 0 0.3">
+      <freejoint/>
+      <geom type="box" size="0.15 0.08 0.03" mass="2"/>
+      <body pos="0.15 0 0">
+        <joint name="a" type="hinge" axis="0 1 0" damping="0.5" range="-1 1"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.25" size="0.02"/>
+        <body pos="0 0 -0.25">
+          <joint name="b" type="hinge" axis="0 1 0" damping="0.2"/>
+          <geom type="sphere" size="0.04"/>
+        </body>
+      </body>
+      <body pos="-0.15 0 0">
+        <joint name="c" type="hinge" axis="1 0 0" damping="0.3" frictionloss="0.05"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.25" size="0.02"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position joint="a" kp="20"/>
+    <motor joint="c" gear="2"/>
+  </actuator>
+</mujoco>

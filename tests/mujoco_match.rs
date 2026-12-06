@@ -278,6 +278,29 @@ fn gravcomp_matches_mujoco() {
     check_contact("gravcomp", 1e-8);
 }
 
+/// Euler with `eulerdamp` off and a solver stopped at two iterations: the unconverged
+/// acceleration is integrated and warm-starts the next step, as in MuJoCo, with its line
+/// search held to `ls_iterations`. 100 steps: past them a capped line search meets a tie
+/// at a friction kink (the Newton point lands on the bracket's end, inside or out by the
+/// last bit), and the two runs part; each step from MuJoCo's own state still agrees.
+#[test]
+fn eulerdamp_unconverged_matches_mujoco() {
+    check_contact_until("eulerdamp_unconverged", 1e-10, 100);
+}
+
+/// implicitfast, one Newton iteration and three line-search evaluations: the warm start
+/// is the solver's unconverged answer, not the integrator's acceleration.
+#[test]
+fn solver_capped_matches_mujoco() {
+    check_contact_until("solver_capped", 1e-10, 100);
+}
+
+/// Connect and weld between sites (rotated and off-centre, and to a world site).
+#[test]
+fn equality_sites_match_mujoco() {
+    check_contact("equality_sites", 1e-8);
+}
+
 /// Ball joint limits: one row on the rotation angle, in a chain and on a free body.
 #[test]
 fn ball_limits_match_mujoco() {
@@ -378,21 +401,32 @@ fn check_contact_full(
     let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
     assert!(mjcf.warnings.is_empty(), "{:?}", mjcf.warnings);
     let mut model = mjcf.model;
-    // The reference ran MuJoCo to tolerance 1e-15 (scripts/mujoco_reference.py).
-    if let gaitkeeper::Solver::Constraint(o) = &mut model.solver {
-        o.tolerance = 1e-15;
-        o.iterations = 1000;
-    }
     let refs: Value =
         serde_json::from_str(&std::fs::read_to_string(format!("{dir}{name}.json")).unwrap())
             .unwrap();
     if mujoco_polygons {
         use_mujoco_polygons(&mut model, &refs);
     }
+    // The reference ran MuJoCo to tolerance 1e-15 (scripts/mujoco_reference.py), unless
+    // it kept the model's own solver options: then each state's forces depend on the warm
+    // start, and only the trajectory is compared.
+    let keep_solver = refs["keep_solver"].as_bool().unwrap_or(false);
+    if let gaitkeeper::Solver::Constraint(o) = &mut model.solver
+        && !keep_solver
+    {
+        o.tolerance = 1e-15;
+        o.iterations = 1000;
+        o.ls_tolerance = 1e-15;
+    }
     assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
     let mut data = Data::new(&model);
     let (mut worst_f, mut worst_rows) = (0.0f64, 0.0f64);
-    for s in refs["samples"].as_array().unwrap() {
+    let samples = if keep_solver {
+        &[][..]
+    } else {
+        refs["samples"].as_array().unwrap()
+    };
+    for s in samples {
         set_state(&mut data, s);
         forward(&model, &mut data);
         let step = s["step"].as_u64().unwrap();

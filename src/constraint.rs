@@ -74,6 +74,11 @@ pub struct ConstraintOptions {
     /// Noslip stops once a sweep improves the cost by less than this (relative to the
     /// mass matrix's trace).
     pub noslip_tolerance: f64,
+    /// Cost evaluations each line search may make (MuJoCo's `ls_iterations`).
+    pub ls_iterations: usize,
+    /// The line search stops once the slope is below `tolerance · ls_tolerance` (relative
+    /// to the step and the mass matrix's trace; MuJoCo's `ls_tolerance`).
+    pub ls_tolerance: f64,
 }
 
 impl Default for ConstraintOptions {
@@ -85,6 +90,8 @@ impl Default for ConstraintOptions {
             tolerance: 1e-8,
             noslip_iterations: 0,
             noslip_tolerance: 1e-6,
+            ls_iterations: 50,
+            ls_tolerance: 0.01,
         }
     }
 }
@@ -162,6 +169,9 @@ pub struct Rows {
     pub contacts: Vec<ConContact>,
     /// Newton iterations the last `solve` took.
     pub iterations: usize,
+    /// The acceleration the solver stopped at (MuJoCo's `qacc`): short of convergence it
+    /// is not quite `qacc_smooth + M⁻¹ Jᵀ force`.
+    pub qacc: Vec<f64>,
     groups: Vec<Group>,
     /// The Jacobian, sparse: row `i`'s columns and values at `sp_adr[i]..sp_adr[i + 1]`
     /// (see `jac_row`).
@@ -359,6 +369,9 @@ pub fn equality_data0(model: &Model) -> Vec<[f64; 11]> {
     d.qpos.copy_from_slice(&model.qpos0);
     fwd_position(model, &mut d);
     for (e, dat) in out.iter_mut().enumerate() {
+        if eqs.sites[e] {
+            continue; // anchors given
+        }
         let (b1, b2) = (eqs.obj1[e], eqs.obj2[e].unwrap_or(0));
         let global = |b: usize, v: Vec3| add(mat_vec(&quat_to_mat(d.xquat[b]), v), d.xpos[b]);
         let local = |b: usize, p: Vec3| mat_t_vec(&quat_to_mat(d.xquat[b]), sub(p, d.xpos[b]));
@@ -641,7 +654,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                     // Jacobian 0.5 · neg(q2) · (jr1 − jr2) · q1 · relpose.
                     let ts = dat[10];
                     let quat = mul_quat(data.xquat[b1], [dat[6], dat[7], dat[8], dat[9]]);
-                    let q = data.xquat[b2];
+                    let q = mul_quat(data.xquat[b2], eqs.frame2[e]);
                     let qn = [q[0], -q[1], -q[2], -q[3]];
                     let err = mul_quat(qn, quat);
                     let mut cols = vec![[0.0; 3]; nv];
@@ -1114,7 +1127,7 @@ fn jdot_v(model: &Model, data: &Data, rows: &mut Rows) {
             let ts = dat[10];
             let rel = [dat[6], dat[7], dat[8], dat[9]];
             let q0r = mul_quat(data.xquat[b1], rel);
-            let q1 = data.xquat[b2];
+            let q1 = mul_quat(data.xquat[b2], eqs.frame2[e]);
             let negq1 = [q1[0], -q1[1], -q1[2], -q1[3]];
             let w1 = [data.cvel[b1][0], data.cvel[b1][1], data.cvel[b1][2]];
             let w2 = [data.cvel[b2][0], data.cvel[b2][1], data.cvel[b2][2]];
@@ -1276,6 +1289,93 @@ fn evaluate(
         }
     }
     cost
+}
+
+/// `cost(jar + α·jp) − cost(jar)` of the constraint rows, row by row without cancellation
+/// (MuJoCo's `PrimalEval`): near convergence the change is far below the cost's rounding.
+fn cost_change(rows: &Rows, jar: &[f64], jp: &[f64], alpha: f64) -> f64 {
+    // A quadratic row's change, ½ D (x² − s²) = ½ D·step·(s + x).
+    let quad = |i: usize| {
+        let step = alpha * jp[i];
+        0.5 * rows.d[i] * step * (2.0 * jar[i] + step)
+    };
+    let mut dc = 0.0;
+    for g in &rows.groups {
+        match g.kind {
+            RowKind::Friction | RowKind::TendonFriction => {
+                let i = g.start;
+                let (r, fl) = (rows.r[i], rows.floss[i]);
+                let (s, x) = (jar[i], jar[i] + alpha * jp[i]);
+                // Zone (−1 linear below, 0 quadratic, 1 linear above) and cost.
+                let zone = |v: f64| {
+                    if v <= -r * fl {
+                        (-1, -0.5 * r * fl * fl - fl * v)
+                    } else if v >= r * fl {
+                        (1, -0.5 * r * fl * fl + fl * v)
+                    } else {
+                        (0, 0.5 * rows.d[i] * v * v)
+                    }
+                };
+                let ((zs, cs), (zx, cx)) = (zone(s), zone(x));
+                dc += match (zs, zx) {
+                    (0, 0) => quad(i),
+                    (-1, -1) => -fl * (x - s),
+                    (1, 1) => fl * (x - s),
+                    _ => cx - cs,
+                };
+            }
+            RowKind::Elliptic if g.len > 1 => {
+                let (i, dim) = (g.start, g.len);
+                let x: Vec<f64> = (i..i + dim).map(|k| jar[k] + alpha * jp[k]).collect();
+                let (zs, cs) = cone_cost(rows, g, &jar[i..i + dim]);
+                let (zx, cx) = cone_cost(rows, g, &x);
+                dc += match (zs, zx) {
+                    (0, 0) => 0.0,
+                    (2, 2) => (i..i + dim).map(quad).sum(),
+                    _ => cx - cs,
+                };
+            }
+            RowKind::Equality => dc += (g.start..g.start + g.len).map(quad).sum::<f64>(),
+            _ => {
+                for k in g.start..g.start + g.len {
+                    let (s, x) = (jar[k], jar[k] + alpha * jp[k]);
+                    if x < 0.0 {
+                        dc += if s < 0.0 {
+                            quad(k)
+                        } else {
+                            0.5 * rows.d[k] * x * x
+                        };
+                    } else if s < 0.0 {
+                        dc -= 0.5 * rows.d[k] * s * s;
+                    }
+                }
+            }
+        }
+    }
+    dc
+}
+
+/// An elliptic cone's zone (0 no force, 1 on the surface, 2 all rows quadratic) and cost.
+fn cone_cost(rows: &Rows, g: &Group, jar: &[f64]) -> (u8, f64) {
+    let con = &rows.contacts[g.contact.unwrap()];
+    let (dim, mu, f) = (g.len, con.mu, con.friction);
+    let n = jar[0] * mu;
+    let t = (1..dim)
+        .map(|k| (jar[k] * f[k - 1]).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if n >= mu * t || (t <= 0.0 && n >= 0.0) {
+        (0, 0.0)
+    } else if mu * n + t <= 0.0 || (t <= 0.0 && n < 0.0) {
+        let c = (0..dim)
+            .map(|k| 0.5 * rows.d[g.start + k] * jar[k] * jar[k])
+            .sum();
+        (2, c)
+    } else {
+        let dm = rows.d[g.start] / (mu * mu * (1.0 + mu * mu));
+        let w = n - mu * t;
+        (1, 0.5 * dm * w * w)
+    }
 }
 
 thread_local! {
@@ -1505,10 +1605,11 @@ fn solve_with(
             rows.mul(&p, &mut jp);
             let mut mp = vec![0.0; nv];
             mul_m(&p, &mut mp);
-            // MuJoCo's line search tolerance: `tolerance · ls_tolerance (0.01) · |p| / scale`.
+            // MuJoCo's line search tolerance: `tolerance · ls_tolerance · |p| / scale`.
             let pnorm = p.iter().map(|x| x * x).sum::<f64>().sqrt();
-            let gtol = tol * 0.01 * pnorm / scale;
-            let alpha = line_search(rows, dot_n(&p, &mp), dot_n(&mp, &diff), &jar, &jp, gtol);
+            let gtol = tol * opts.ls_tolerance * pnorm / scale;
+            let search = LineSearch::new(rows, dot_n(&p, &mp), dot_n(&mp, &diff), &jar, &jp);
+            let alpha = search.run(gtol, opts.ls_iterations);
             rows.iterations += 1;
             for k in 0..nv {
                 a[k] += alpha * p[k];
@@ -1527,64 +1628,233 @@ fn solve_with(
     }
     evaluate(rows, &jar, &mut force, |_, _, _| {});
     rows.force = force;
+    rows.qacc = a;
     let mut qfrc = vec![0.0; nv];
     rows.mul_t_add(&rows.force, &mut qfrc);
     qfrc
 }
 
-/// The step α ≥ 0 minimizing the cost along `p`: φ'(α) = α·pMp + pMd − f(α)·Jp is
-/// increasing; safeguarded Newton on it from α = 0 (exact in a few steps for quadratic
-/// pieces), done once |φ'| < `gtol` (MuJoCo's `PrimalSearch`) or at machine precision.
-fn line_search(rows: &Rows, pmp: f64, pmd: f64, jar: &[f64], jp: &[f64], gtol: f64) -> f64 {
-    let n = jar.len();
-    let (mut ja, mut force) = (vec![0.0; n], vec![0.0; n]);
-    let mut slope = |alpha: f64| -> (f64, f64) {
-        for i in 0..n {
-            ja[i] = jar[i] + alpha * jp[i];
+/// A point of the line search: the step, the cost there relative to the start, and the
+/// cost's first and second derivatives along the search direction.
+#[derive(Clone, Copy)]
+struct Pnt {
+    alpha: f64,
+    cost: f64,
+    d1: f64,
+    d2: f64,
+}
+
+/// The lower cost of two points (ties: the smaller slope), MuJoCo's `primalBetterPnt`.
+fn better(a: Pnt, b: Pnt) -> Pnt {
+    if a.cost < b.cost || (a.cost == b.cost && a.d1.abs() <= b.d1.abs()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// The cost along a search direction `p`: `φ(α) = ½α²·pMp + α·pMd + constraint cost`,
+/// convex. MuJoCo's `PrimalSearch` finds its minimum, at most `ls_iterations` evaluations.
+struct LineSearch<'a> {
+    rows: &'a Rows,
+    pmp: f64,
+    pmd: f64,
+    jar: &'a [f64],
+    jp: &'a [f64],
+    ja: Vec<f64>,
+    force: Vec<f64>,
+    /// Evaluations made.
+    evals: usize,
+}
+
+impl<'a> LineSearch<'a> {
+    fn new(rows: &'a Rows, pmp: f64, pmd: f64, jar: &'a [f64], jp: &'a [f64]) -> Self {
+        let n = jar.len();
+        Self {
+            rows,
+            pmp,
+            pmd,
+            jar,
+            jp,
+            ja: vec![0.0; n],
+            force: vec![0.0; n],
+            evals: 0,
         }
-        let mut d2 = pmp;
-        evaluate(rows, &ja, &mut force, |s, len, hb| {
+    }
+
+    fn eval(&mut self, alpha: f64) -> Pnt {
+        self.evals += 1;
+        for i in 0..self.jar.len() {
+            self.ja[i] = self.jar[i] + alpha * self.jp[i];
+        }
+        let jp = self.jp;
+        let mut d2 = self.pmp;
+        evaluate(self.rows, &self.ja, &mut self.force, |s, len, hb| {
             for x in 0..len {
                 for y in 0..len {
                     d2 += jp[s + x] * hb[x * len + y] * jp[s + y];
                 }
             }
         });
-        let mut d1 = alpha * pmp + pmd;
-        for (f, p) in force.iter().zip(jp) {
+        let mut d1 = alpha * self.pmp + self.pmd;
+        for (f, p) in self.force.iter().zip(jp) {
             d1 -= f * p;
         }
-        (d1, d2)
-    };
-    let (d0, dd0) = slope(0.0);
-    if d0 >= 0.0 {
-        return 0.0;
+        Pnt {
+            alpha,
+            cost: 0.5 * alpha * alpha * self.pmp
+                + alpha * self.pmd
+                + cost_change(self.rows, self.jar, jp, alpha),
+            d1,
+            d2: if d2 > 0.0 { d2 } else { MINVAL },
+        }
     }
-    let (mut lo, mut hi) = (0.0, f64::INFINITY);
-    let mut alpha = -d0 / dd0;
-    for _ in 0..100 {
-        let (d1, d2) = slope(alpha);
-        if d1 == 0.0 || d1.abs() < gtol || d1.abs() <= 1e-15 * d0.abs() {
-            return alpha;
+
+    /// The step: Newton steps from 0 until the minimum is bracketed, then a bracketed
+    /// Newton / Illinois secant / bisection search; done once |φ'| < `gtol` with the cost
+    /// lowered, or out of evaluations (the best point found; 0 if none lowers the cost).
+    fn run(mut self, gtol: f64, max: usize) -> f64 {
+        let max = max.max(1);
+        let p0 = self.eval(0.0);
+        let mut p1 = self.eval(-p0.d1 / p0.d2);
+        if p1.d1.abs() < gtol && (p1.alpha == 0.0 || p1.cost < 0.0) {
+            return p1.alpha;
         }
-        if d1 < 0.0 {
-            lo = alpha;
-        } else {
-            hi = alpha;
+        let dir = if p1.d1 < 0.0 { 1.0 } else { -1.0 };
+        let opposite = |a: &Pnt, b: &Pnt| (a.d1 < 0.0 && b.d1 > 0.0) || (a.d1 > 0.0 && b.d1 < 0.0);
+        let bracketed = opposite(&p0, &p1);
+        // One-sided Newton steps (on overshoot, at most two inside (0, p1)).
+        let mut p2 = p0;
+        let mut nstep = 0;
+        while p1.d1 * dir <= -gtol && self.evals < max {
+            let next = p1.alpha - p1.d1 / p1.d2;
+            if bracketed {
+                let inside = if p1.alpha > 0.0 {
+                    next > 0.0 && next < p1.alpha
+                } else {
+                    next < 0.0 && next > p1.alpha
+                };
+                if !inside || nstep >= 2 {
+                    break;
+                }
+            }
+            p2 = p1;
+            nstep += 1;
+            p1 = self.eval(next);
+            if p1.d1.abs() < gtol && p1.cost < 0.0 {
+                return p1.alpha;
+            }
         }
-        let newton = alpha - d1 / d2;
-        alpha = if newton > lo && newton < hi {
-            newton
-        } else if hi.is_finite() {
-            0.5 * (lo + hi)
+        if bracketed && p1.d1 * dir < 0.0 {
+            p2 = p0;
+        }
+        if !bracketed && p1.d1 * dir < 0.0 && self.evals >= max {
+            return p1.alpha; // could not bracket
+        }
+        self.bracket(p1, p2, gtol, max)
+    }
+
+    /// MuJoCo's `primalSearchBracket`.
+    fn bracket(&mut self, p1: Pnt, p2: Pnt, gtol: f64, max: usize) -> f64 {
+        let accept = |p: Pnt| if p.cost < 0.0 { p.alpha } else { 0.0 };
+        if !((p1.d1 < 0.0 && p2.d1 > 0.0) || (p1.d1 > 0.0 && p2.d1 < 0.0)) {
+            return accept(better(p1, p2));
+        }
+        // pl.d1 < 0 < pr.d1; p2's Newton step has been tried.
+        let (mut pl, mut pr, mut tried_l, mut tried_r) = if p1.alpha < p2.alpha {
+            (p1, p2, false, true)
         } else {
-            2.0 * alpha
+            (p2, p1, true, false)
         };
-        if hi - lo <= 1e-16 * hi {
-            break;
+        #[derive(PartialEq)]
+        enum Tier {
+            Newton,
+            Secant,
+            Midpoint,
         }
+        let (mut wl, mut wr) = (1.0, 1.0);
+        let mut tier = Tier::Newton;
+        let mut streak = 0;
+        while self.evals < max {
+            let (lo, hi) = (pl.alpha, pr.alpha);
+            let width = hi - lo;
+            let mid = 0.5 * (lo + hi);
+            if width <= 0.0 || mid <= lo || mid >= hi {
+                return accept(better(pl, pr));
+            }
+            let mut alpha = mid;
+            let (mut used_mid, mut used_newton, mut from_left) = (false, false, false);
+            let mut prev_slope = 0.0;
+            if tier == Tier::Newton {
+                let al = pl.alpha - pl.d1 / pl.d2;
+                let vl = !tried_l && al > lo && al < hi;
+                let ar = pr.alpha - pr.d1 / pr.d2;
+                let vr = !tried_r && ar > lo && ar < hi;
+                if vl && (!vr || -pl.d1 <= pr.d1) {
+                    (alpha, tried_l, used_newton, from_left, prev_slope) =
+                        (al, true, true, true, -pl.d1);
+                } else if vr {
+                    (alpha, tried_r, used_newton, from_left, prev_slope) =
+                        (ar, true, true, false, pr.d1);
+                } else {
+                    tier = Tier::Secant;
+                }
+            }
+            if tier == Tier::Secant {
+                // Illinois-weighted secant, kept 10% inside the bracket.
+                let (gl, gr) = (wl * pl.d1, wr * pr.d1);
+                let denom = gr - gl;
+                used_mid = true;
+                alpha = mid;
+                if denom > MINVAL {
+                    let cand = lo + (-gl / denom).clamp(0.1, 0.9) * (hi - lo);
+                    if cand > lo && cand < hi {
+                        alpha = cand;
+                        used_mid = false;
+                    }
+                }
+            } else if tier == Tier::Midpoint {
+                alpha = mid;
+                used_mid = true;
+            }
+            let pn = self.eval(alpha);
+            if pn.d1.abs() < gtol || pn.d1 == 0.0 {
+                return accept(pn);
+            }
+            // The slope must rise along α: if not, rounding has the last word.
+            if pn.d1 <= pl.d1 || pn.d1 >= pr.d1 {
+                if used_mid || alpha == mid {
+                    return accept(pn);
+                }
+                tier = Tier::Midpoint;
+                continue;
+            }
+            if pn.d1 < 0.0 {
+                (pl, tried_l, wl) = (pn, false, 1.0);
+                if wr > MINVAL {
+                    wr *= 0.5;
+                }
+            } else {
+                (pr, tried_r, wr) = (pn, false, 1.0);
+                if wl > MINVAL {
+                    wl *= 0.5;
+                }
+            }
+            if used_mid || pr.alpha - pl.alpha <= 0.5 * width {
+                tier = Tier::Newton;
+                streak = 0;
+            } else if used_newton {
+                streak += 1;
+                let flipped = if from_left { pn.d1 > 0.0 } else { pn.d1 < 0.0 };
+                if !(flipped || pn.d1.abs() <= 0.5 * prev_slope) || streak >= 3 {
+                    tier = Tier::Secant;
+                }
+            } else {
+                tier = Tier::Midpoint;
+            }
+        }
+        accept(better(pl, pr))
     }
-    alpha
 }
 
 /// Above this many rows changing state between Newton steps, the dense Hessian is

@@ -550,6 +550,12 @@ pub struct Equalities {
     pub obj2: Vec<Option<usize>>,
     pub data: Vec<[f64; 11]>,
     pub relpose_from_qpos0: Vec<bool>,
+    /// Between sites (MuJoCo's site semantics): both anchors are given (not completed in
+    /// the starting pose); for a weld, `data[6..10]` is site 1's orientation in body 1 and
+    /// `frame2` site 2's in body 2, and the two site frames are held aligned.
+    pub sites: Vec<bool>,
+    /// Orientation on body 2's side of a weld (identity between bodies).
+    pub frame2: Vec<[f64; 4]>,
     pub active: Vec<bool>,
     pub solref: Vec<[f64; 2]>,
     pub solimp: Vec<[f64; 5]>,
@@ -595,6 +601,8 @@ pub struct Model {
     pub magnetic: [f64; 3],
     /// How `step` moves time forward (see `Integrator`).
     pub integrator: Integrator,
+    /// Euler takes joint damping implicitly (MuJoCo's `eulerdamp` flag, on by default).
+    pub euler_damping: bool,
     /// The fluid the world is in: drag, lift, added mass (see `fluid`). None by default.
     pub fluid: crate::fluid::Fluid,
     /// How contacts and joint limits are resolved (see `Solver`).
@@ -648,6 +656,7 @@ impl Model {
             limit_timeconst: 0.02,
             magnetic: [0.0, -0.5, 0.0],
             integrator: Integrator::ImplicitFast,
+            euler_damping: true,
             fluid: Default::default(),
             self_collision: false,
             contact_exclude: Vec::new(),
@@ -716,6 +725,8 @@ impl Model {
         e.obj2.push(obj2);
         e.data.push(data);
         e.relpose_from_qpos0.push(false);
+        e.sites.push(false);
+        e.frame2.push([1.0, 0.0, 0.0, 0.0]);
         e.active.push(true);
         e.solref.push([0.02, 1.0]);
         e.solimp.push([0.9, 0.95, 0.001, 0.5, 2.0]);
@@ -730,6 +741,34 @@ impl Model {
         data[..3].copy_from_slice(&anchor);
         data[10] = 1.0;
         self.push_equality(EqualityKind::Connect, body1, Some(body2), data)
+    }
+
+    /// Connect two sites (a ball joint between them): site 2 is held on site 1.
+    pub fn add_connect_sites(&mut self, site1: usize, site2: usize) -> usize {
+        let s = &self.sites;
+        let mut data = [0.0; 11];
+        data[..3].copy_from_slice(&s.pos[site1]);
+        data[3..6].copy_from_slice(&s.pos[site2]);
+        data[10] = 1.0;
+        let (b1, b2) = (s.body[site1], s.body[site2]);
+        let e = self.push_equality(EqualityKind::Connect, b1, Some(b2), data);
+        self.equalities.sites[e] = true;
+        e
+    }
+
+    /// Weld two sites: their frames are held together (position and orientation).
+    pub fn add_weld_sites(&mut self, site1: usize, site2: usize, torquescale: f64) -> usize {
+        let s = &self.sites;
+        let mut data = [0.0; 11];
+        data[..3].copy_from_slice(&s.pos[site2]);
+        data[3..6].copy_from_slice(&s.pos[site1]);
+        data[6..10].copy_from_slice(&normalize(s.quat[site1]));
+        data[10] = torquescale;
+        let (b1, b2, q2) = (s.body[site1], s.body[site2], normalize(s.quat[site2]));
+        let e = self.push_equality(EqualityKind::Weld, b1, Some(b2), data);
+        self.equalities.sites[e] = true;
+        self.equalities.frame2[e] = q2;
+        e
     }
 
     /// Weld `body2` to `body1`: keep their relative pose, `relpose` (position, quaternion of
