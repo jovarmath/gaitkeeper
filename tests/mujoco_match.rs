@@ -249,6 +249,12 @@ fn go2_on_the_floor_matches_mujoco() {
 
 /// `traj_tol`: how far 400 steps may drift. Stiff contact (elliptic cones, impratio 100)
 /// amplifies rounding at every stick/slip switch; the forces themselves must agree to 1e-9.
+/// Ball joint limits: one row on the rotation angle, in a chain and on a free body.
+#[test]
+fn ball_limits_match_mujoco() {
+    check_contact("ball_limits", 1e-8);
+}
+
 /// The noslip post-pass: boxes, a capsule (condim 4) and a ball (condim 6) on a ramp and the
 /// floor, a hinge chain with joint and tendon dry friction, each its own island.
 #[test]

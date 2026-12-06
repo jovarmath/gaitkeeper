@@ -256,14 +256,13 @@ impl Model {
         let hinge_or_slide =
             |j: usize| matches!(self.joints.kind[j], JointKind::Hinge | JointKind::Slide);
         match kind {
-            JointPos(j)
-            | JointVel(j)
-            | JointActuatorForce(j)
-            | JointLimitPos(j)
-            | JointLimitVel(j)
-            | JointLimitForce(j) => assert!(
+            JointPos(j) | JointVel(j) | JointActuatorForce(j) => assert!(
                 hinge_or_slide(j),
                 "sensor '{name}': needs a hinge or slide joint"
+            ),
+            JointLimitPos(j) | JointLimitVel(j) | JointLimitForce(j) => assert!(
+                hinge_or_slide(j) || self.joints.kind[j] == JointKind::Ball,
+                "sensor '{name}': needs a hinge, slide or ball joint"
             ),
             BallQuat(j) | BallAngVel(j) => assert!(
                 self.joints.kind[j] == JointKind::Ball,

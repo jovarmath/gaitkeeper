@@ -957,8 +957,9 @@ impl<'a> Builder<'a, '_> {
                 .map_err(|_| MjcfError(format!("joint '{name}': range needs 2 numbers")))?;
             match kind {
                 _ if !limited || lo >= hi => {}
-                JointKind::Ball => self.warn("ball joint limits are ignored".into()),
-                JointKind::Hinge => model.set_joint_range(jnt, lo * self.angle, hi * self.angle),
+                JointKind::Hinge | JointKind::Ball => {
+                    model.set_joint_range(jnt, lo * self.angle, hi * self.angle)
+                }
                 _ => model.set_joint_range(jnt, lo, hi),
             }
         }

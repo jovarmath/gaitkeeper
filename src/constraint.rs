@@ -393,6 +393,16 @@ fn point_jac(model: &Model, data: &Data, body: usize, p: Vec3) -> (Vec<Vec3>, Ve
     (jp, jr)
 }
 
+/// A unit vector along `v` and `|v|` (MuJoCo's `mju_normalize3`: `(1, 0, 0)` if `v ≈ 0`).
+fn normalize3(v: Vec3) -> (Vec3, f64) {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if n < MINVAL {
+        ([1.0, 0.0, 0.0], n)
+    } else {
+        (v.map(|x| x / n), n)
+    }
+}
+
 pub(crate) fn mat_vec(m: &[f64; 9], v: Vec3) -> Vec3 {
     [
         m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
@@ -747,6 +757,49 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     // ---- Joint limits ----
     for jnt in 0..model.njoints() {
         let Some(range) = j.range[jnt] else { continue };
+        if j.kind[jnt] == JointKind::Ball {
+            // One row on the rotation angle θ (MuJoCo): dist = max(range) − θ, pushing
+            // back along the rotation axis.
+            let a = j.qpos_adr[jnt];
+            let mut q = [
+                data.qpos[a],
+                data.qpos[a + 1],
+                data.qpos[a + 2],
+                data.qpos[a + 3],
+            ];
+            let n = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if n >= MINVAL {
+                q.iter_mut().for_each(|x| *x /= n);
+            } else {
+                q = [1.0, 0.0, 0.0, 0.0];
+            }
+            let (axis, s) = normalize3([q[1], q[2], q[3]]);
+            let mut angle = 2.0 * s.atan2(q[0]);
+            if angle > std::f64::consts::PI {
+                angle -= 2.0 * std::f64::consts::PI;
+            }
+            let (axis, value) = normalize3(axis.map(|x| x * angle));
+            let dist = range[0].max(range[1]) - value;
+            let margin = j.limit_margin[jnt];
+            if dist < margin {
+                let d = j.dof_adr[jnt];
+                let start = rows.len();
+                let mut jac = vec![0.0; nv];
+                for k in 0..3 {
+                    jac[d + k] = -axis[k];
+                }
+                rows.push(RowKind::Limit, jnt, jac, dist, margin, dof_w[d]);
+                group(
+                    &mut rows,
+                    start,
+                    RowKind::Limit,
+                    j.limit_solref[jnt],
+                    j.limit_solimp[jnt],
+                    None,
+                );
+            }
+            continue;
+        }
         if !matches!(j.kind[jnt], JointKind::Hinge | JointKind::Slide) {
             continue;
         }

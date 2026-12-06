@@ -56,8 +56,9 @@ pub struct Joints {
     pub qpos_adr: Vec<usize>,
     pub dof_adr: Vec<usize>,
     pub axis: Vec<[f64; 3]>,
-    /// Allowed position range `[lower, upper]`, if known (e.g. from a URDF). Not enforced by
-    /// the physics; tasks use it, e.g. to keep servo targets in range.
+    /// Allowed position range `[lower, upper]`, if known (e.g. from a URDF or MJCF). Enforced
+    /// as joint limits (a ball joint's by its rotation angle, up to `max(lower, upper)`);
+    /// tasks also use it, e.g. to keep servo targets in range.
     pub range: Vec<Option<[f64; 2]>>,
     /// Constraint solver: how hard the limits are (MuJoCo's `solreflimit`, `solimplimit`)
     /// and how far before the limit they start (`margin`).
@@ -735,7 +736,9 @@ impl Model {
         self.joints.name[jnt] = name.to_string();
     }
 
-    /// Record the allowed range of a hinge/slide joint (see `Joints::range`).
+    /// Record the allowed range of a hinge/slide joint (see `Joints::range`). For a ball
+    /// joint, the largest rotation angle away from its reference orientation is
+    /// `max(lower, upper)` (radians, as MuJoCo); enforced by the constraint solver only.
     pub fn set_joint_range(&mut self, jnt: usize, lower: f64, upper: f64) {
         assert!(lower <= upper, "joint range must have lower <= upper");
         self.joints.range[jnt] = Some([lower, upper]);
