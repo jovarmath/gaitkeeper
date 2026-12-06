@@ -26,18 +26,53 @@ pub trait BatchSim {
     /// Overwrite the state of only the listed envs (e.g. ones whose episode ended).
     /// `qpos`: `envs.len() * nq`, `qvel`: `envs.len() * nv`, in the order of `envs`.
     fn reset_envs(&mut self, envs: &[usize], qpos: &[f64], qvel: &[f64]);
+    /// Give env `e` its own variant of the model (same structure, other numbers: masses,
+    /// friction...), or `None` to go back to the shared one. For domain randomization.
+    fn set_env_model(&mut self, e: usize, model: Option<Model>) -> Result<(), String> {
+        let _ = (e, model);
+        Err("this backend runs one model for all envs (no per-env variants)".into())
+    }
+}
+
+/// Whether `v` can stand in for `base` in a batch: the same bodies, joints and controls.
+pub fn same_structure(base: &Model, v: &Model) -> Result<(), String> {
+    let dims = |m: &Model| {
+        (
+            m.nbody(),
+            m.njoints(),
+            m.nq(),
+            m.nv(),
+            m.nu(),
+            m.actuators.na(),
+        )
+    };
+    if dims(base) != dims(v) || base.dof_parent != v.dof_parent {
+        return Err("a model variant must have the same bodies, joints and actuators".into());
+    }
+    Ok(())
 }
 
 /// CPU backend: one `Data` per environment, spread over all cores with rayon.
 pub struct CpuBatch {
     model: Model,
     pub envs: Vec<Data>,
+    /// Per-env model variants (`set_env_model`); `None`: the shared model.
+    variants: Vec<Option<Box<Model>>>,
 }
 
 impl CpuBatch {
     pub fn new(model: Model, n_envs: usize) -> Self {
         let envs = vec![Data::new(&model); n_envs];
-        Self { model, envs }
+        Self {
+            model,
+            envs,
+            variants: vec![None; n_envs],
+        }
+    }
+
+    /// The model env `e` runs (its variant, or the shared one).
+    pub fn env_model(&self, e: usize) -> &Model {
+        self.variants[e].as_deref().unwrap_or(&self.model)
     }
 }
 
@@ -54,11 +89,15 @@ impl BatchSim for CpuBatch {
         let model = &self.model;
         // Each env is independent, so rayon can hand them to different cores.
         // Running all `n` steps per env in one go keeps that env's data hot in cache.
-        self.envs.par_iter_mut().for_each(|data| {
-            for _ in 0..n {
-                step(model, data);
-            }
-        });
+        self.envs
+            .par_iter_mut()
+            .zip(&self.variants)
+            .for_each(|(data, v)| {
+                let model = v.as_deref().unwrap_or(model);
+                for _ in 0..n {
+                    step(model, data);
+                }
+            });
     }
 
     fn set_state(&mut self, qpos: &[f64], qvel: &[f64]) {
@@ -99,6 +138,14 @@ impl BatchSim for CpuBatch {
                 .qvel
                 .copy_from_slice(&qvel[k * nv..(k + 1) * nv]);
         }
+    }
+
+    fn set_env_model(&mut self, e: usize, model: Option<Model>) -> Result<(), String> {
+        if let Some(m) = &model {
+            same_structure(&self.model, m)?;
+        }
+        self.variants[e] = model.map(Box::new);
+        Ok(())
     }
 
     fn set_qfrc_applied(&mut self, qfrc: &[f64]) {

@@ -16,6 +16,7 @@
 use crate::batch::BatchSim;
 use crate::kinematics::{fwd_position, fwd_velocity};
 use crate::math::{Vec3, add, cross, quat_rotate};
+use crate::randomize::Randomization;
 use crate::{Data, Model};
 use rayon::prelude::*;
 
@@ -194,6 +195,8 @@ struct Slot<St> {
     outcome: Outcome,
     truncated: bool,
     info: Vec<f32>,
+    /// Seconds until the next random push.
+    next_push: f64,
 }
 
 /// Many copies of a task, stepped together. This is what the RL code trains on.
@@ -211,6 +214,7 @@ pub struct VecEnv<S: BatchSim, T: Task> {
     qvel: Vec<f64>,
     ctrl: Vec<f64>,
     n_info: usize,
+    randomization: Option<Randomization>,
 }
 
 impl<S: BatchSim, T: Task> VecEnv<S, T> {
@@ -236,6 +240,7 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
                 outcome: Outcome::default(),
                 truncated: false,
                 info: vec![0.0; n_info],
+                next_push: f64::INFINITY,
             })
             .collect();
         sim.step(0);
@@ -255,6 +260,7 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
             ctrl: vec![0.0; n * nu],
             task,
             n_info,
+            randomization: None,
         };
         let all: Vec<usize> = (0..n).collect();
         env.reset(&all);
@@ -269,6 +275,20 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
 
     pub fn n_envs(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Train on varied robots and worlds (see `randomize`): from now on every episode
+    /// starts on a new variant of the model, and pushes come as `r.push` says. Restarts
+    /// every episode. Fails if the backend can't run per-env variants.
+    pub fn randomize(&mut self, r: Randomization) -> Result<(), String> {
+        if r.changes_model() {
+            self.sim.set_env_model(0, None)?;
+        }
+        self.randomization = Some(r);
+        let all: Vec<usize> = (0..self.n_envs()).collect();
+        self.reset(&all);
+        self.observe_all();
+        Ok(())
     }
 
     pub fn model(&self) -> &Model {
@@ -323,8 +343,36 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
         self.sim.step(task.substeps());
         self.sim.get_state(&mut self.qpos, &mut self.qvel);
 
-        // 2. Score every env, in parallel.
+        // Random pushes: a sudden change of the base's velocity.
         let (nq, nv) = (model.nq(), model.nv());
+        if let Some(p) = self.randomization.as_ref().and_then(|r| r.push) {
+            let dt = self.control_dt();
+            let mut pushed = Vec::new();
+            for (e, s) in self.slots.iter_mut().enumerate() {
+                s.next_push -= dt;
+                if s.next_push <= 0.0 {
+                    s.next_push = s.rng.range(p.interval[0], p.interval[1]);
+                    let dv = Randomization::push_velocity(&model, &p, &mut s.rng);
+                    for (v, d) in self.qvel[e * nv..(e + 1) * nv].iter_mut().zip(dv) {
+                        *v += d;
+                    }
+                    pushed.push(e);
+                }
+            }
+            if !pushed.is_empty() {
+                let q: Vec<f64> = pushed
+                    .iter()
+                    .flat_map(|&e| self.qpos[e * nq..(e + 1) * nq].to_vec())
+                    .collect();
+                let v: Vec<f64> = pushed
+                    .iter()
+                    .flat_map(|&e| self.qvel[e * nv..(e + 1) * nv].to_vec())
+                    .collect();
+                self.sim.reset_envs(&pushed, &q, &v);
+            }
+        }
+
+        // 2. Score every env, in parallel.
         let (dt, max) = (self.control_dt(), task.max_episode_steps());
         let (qpos, qvel) = (&self.qpos, &self.qvel);
         self.slots
@@ -390,6 +438,7 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
         let (nq, nv) = (model.nq(), model.nv());
         let mut q = Vec::with_capacity(envs.len() * nq);
         let mut v = Vec::with_capacity(envs.len() * nv);
+        let mut variants = Vec::new();
         for &e in envs {
             let s = &mut self.slots[e];
             s.data.qpos.copy_from_slice(&model.qpos0);
@@ -402,6 +451,14 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
                 &mut s.data.qvel,
                 &mut s.state,
             );
+            if let Some(r) = &self.randomization {
+                if r.changes_model() {
+                    variants.push((e, r.sample(&model, &mut s.rng)));
+                }
+                if let Some(p) = r.push {
+                    s.next_push = s.rng.range(p.interval[0], p.interval[1]);
+                }
+            }
             s.step = 0;
             s.action.fill(0.0);
             s.prev_action.fill(0.0);
@@ -410,6 +467,11 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
             v.extend_from_slice(&s.data.qvel);
         }
         self.sim.reset_envs(envs, &q, &v);
+        for (e, m) in variants {
+            self.sim
+                .set_env_model(e, Some(m))
+                .expect("the backend took variants in `randomize`");
+        }
     }
 
     fn observe_all(&mut self) {
@@ -490,6 +552,98 @@ mod tests {
         let mut model = pendulum_chain(1, 1e-3);
         model.add_motor(0, 1.0, 50.0);
         VecEnv::new(CpuBatch::new(model, n), Swing, 7)
+    }
+
+    #[test]
+    fn randomized_envs_run_their_own_variants() {
+        let mut env = swing_env(4);
+        let base = env.model().clone();
+        env.randomize(Randomization {
+            mass: Some([0.5, 1.5]),
+            damping: Some([0.5, 2.0]),
+            ..Default::default()
+        })
+        .unwrap();
+        let mass = |env: &VecEnv<CpuBatch, Swing>, e: usize| env.sim.env_model(e).bodies.mass[1];
+        let before: Vec<f64> = (0..4).map(|e| mass(&env, e)).collect();
+        assert!(before.iter().all(|&m| m != base.bodies.mass[1]));
+        assert!(before[0] != before[1] && before[1] != before[2]);
+        // A new episode, a new variant.
+        env.reset(&[2]);
+        assert_ne!(mass(&env, 2), before[2]);
+        assert_eq!(mass(&env, 1), before[1]);
+        // The variant is what is simulated: from the same state with the same push, the
+        // envs end up in different places.
+        env.sim.set_state(&[0.3; 4], &[0.0; 4]);
+        env.step(&[0.5; 4]);
+        let (mut q, mut v) = ([0.0; 4], [0.0; 4]);
+        env.sim.get_state(&mut q, &mut v);
+        assert!(q[0] != q[1] && q[1] != q[3], "{q:?}");
+    }
+
+    /// A free ball in zero gravity: only pushes move it.
+    struct Float;
+    impl Task for Float {
+        type State = ();
+        fn obs_size(&self) -> usize {
+            1
+        }
+        fn action_size(&self) -> usize {
+            0
+        }
+        fn reset(&self, _: &Model, _: &mut Rng, _: &mut [f64], _: &mut [f64], _: &mut ()) {}
+        fn apply_action(&self, _: &Model, _: &[f32], _: &mut [f64]) {}
+        fn observe(&self, ctx: &Ctx, _: &(), obs: &mut [f32]) {
+            obs[0] = ctx.data.qvel[0] as f32;
+        }
+        fn evaluate(&self, _: &Ctx, _: &mut (), _: &mut [f32]) -> Outcome {
+            Outcome::default()
+        }
+    }
+
+    #[test]
+    fn pushes_kick_the_base_now_and_then() {
+        let mut model = Model::new(1e-3);
+        model.gravity = [0.0; 3];
+        let b = model.add_body(
+            "ball",
+            crate::WORLD,
+            crate::BodyDesc {
+                mass: 1.0,
+                inertia: [0.01; 3],
+                ..Default::default()
+            },
+        );
+        model.add_joint(b, crate::JointKind::Free, [0.0, 0.0, 1.0]);
+        let mut env = VecEnv::new(CpuBatch::new(model, 3), Float, 5);
+        let push = crate::randomize::Push {
+            interval: [0.05, 0.05],
+            speed: 1.0,
+            spin: 0.0,
+        };
+        env.randomize(Randomization {
+            push: Some(push),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            env.sim
+                .envs
+                .iter()
+                .all(|d| d.qvel.iter().all(|&v| v == 0.0))
+        );
+        // 0.02 s a step: the first push lands on step 3, the second on step 5.
+        for _ in 0..3 {
+            env.step(&[]);
+        }
+        let mut q = vec![0.0; 3 * 7];
+        let mut v = vec![0.0; 3 * 6];
+        env.sim.get_state(&mut q, &mut v);
+        for e in 0..3 {
+            let h = v[e * 6].hypot(v[e * 6 + 1]);
+            assert!(h > 0.0 && h <= 1.0, "env {e}: {h}");
+            assert_eq!(v[e * 6 + 2], 0.0, "pushes are horizontal");
+        }
     }
 
     #[test]
