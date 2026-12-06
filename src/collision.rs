@@ -410,50 +410,19 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
         });
     }
 
-    let weld = weld_ids(model);
-    let moves = |b: usize| model.body_last_dof(b).is_some();
-    let weld_parent = |w: usize| weld[model.bodies.parent[w].unwrap_or(WORLD)];
-    let root: Vec<usize> = (0..model.nbody()).map(|b| tree_root(model, b)).collect();
-    let excluded = |a: usize, b: usize| {
-        !model.contact_exclude.is_empty() && model.contact_exclude.contains(&[a.min(b), a.max(b)])
-    };
-    let explicit = |a: Collider, b: Collider| {
-        model
-            .contact_pairs
-            .iter()
-            .any(|p| p.pair == [a, b] || p.pair == [b, a])
-    };
     let mut pre = Vec::new();
-    for (i, j) in broadphase(&shapes) {
-        let (a, b) = (&shapes[i], &shapes[j]);
-        let (wa, wb) = (weld[a.body], weld[b.body]);
-        if wa == wb || !(moves(a.body) || moves(b.body)) {
-            continue;
+    PAIR_FILTER.with_borrow_mut(|filter| {
+        let key = filter_key(model, &shapes);
+        if filter.key != key || filter.n != shapes.len() {
+            *filter = PairFilter::new(model, &shapes, key);
         }
-        if wa != WORLD && wb != WORLD && (wa == weld_parent(wb) || wb == weld_parent(wa)) {
-            continue;
+        for (i, j) in broadphase(&shapes, filter) {
+            let (a, b) = (&shapes[i], &shapes[j]);
+            let (sa, sb) = (&a.surface, &b.surface);
+            let (margin, gap) = (sa.margin + sb.margin, sa.gap + sb.gap);
+            collide_shapes(model, data, a, b, margin, gap, None, &mut pre, out);
         }
-        if a.body != WORLD
-            && b.body != WORLD
-            && root[a.body] == root[b.body]
-            && !model.self_collision
-        {
-            continue;
-        }
-        if excluded(a.body, b.body) {
-            continue;
-        }
-        let (sa, sb) = (&a.surface, &b.surface);
-        if sa.contype & sb.conaffinity == 0 && sb.contype & sa.conaffinity == 0 {
-            continue;
-        }
-        // An explicit pair takes its place (below).
-        if !model.contact_pairs.is_empty() && explicit(a.what, b.what) {
-            continue;
-        }
-        let (margin, gap) = (sa.margin + sb.margin, sa.gap + sb.gap);
-        collide_shapes(model, data, a, b, margin, gap, None, &mut pre, out);
-    }
+    });
     // Explicit pairs: always tested (MuJoCo's `<pair>`).
     if !model.contact_pairs.is_empty() {
         let index = |c: Collider| shapes.iter().position(|s| s.what == c);
@@ -463,6 +432,116 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
             };
             let (a, b) = (&shapes[i], &shapes[j]);
             collide_shapes(model, data, a, b, p.margin, p.gap, Some(k), &mut pre, out);
+        }
+    }
+}
+
+/// The shape pairs that may collide, as far as the model alone decides (bodies, welds,
+/// trees, excludes, contype/conaffinity, explicit pairs): bit `j` of row `i < j`.
+#[derive(Default)]
+struct PairFilter {
+    key: u64,
+    n: usize,
+    words: usize,
+    bits: Vec<u64>,
+}
+
+thread_local! {
+    /// The last model's filter on this thread, found again by its key.
+    static PAIR_FILTER: std::cell::RefCell<PairFilter> = std::cell::RefCell::new(PairFilter::default());
+}
+
+/// A fingerprint of everything `PairFilter::new` reads, so a model changed between steps
+/// gets a new filter.
+fn filter_key(model: &Model, shapes: &[Shape]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |x: u64| h = (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    mix(model.nbody() as u64);
+    mix(model.nv() as u64);
+    mix(model.self_collision as u64);
+    for s in shapes {
+        let w = match s.what {
+            Collider::Ground => 0,
+            Collider::Sphere(i) => 1 + 2 * i as u64,
+            Collider::Geom(i) => 2 + 2 * i as u64,
+        };
+        mix(w);
+        mix(s.body as u64);
+        mix(s.surface.contype as u64);
+        mix(s.surface.conaffinity as u64);
+    }
+    for e in &model.contact_exclude {
+        mix(e[0] as u64);
+        mix(e[1] as u64);
+    }
+    for p in &model.contact_pairs {
+        for c in p.pair {
+            mix(match c {
+                Collider::Ground => 0,
+                Collider::Sphere(i) => 1 + 2 * i as u64,
+                Collider::Geom(i) => 2 + 2 * i as u64,
+            });
+        }
+    }
+    h
+}
+
+impl PairFilter {
+    fn new(model: &Model, shapes: &[Shape], key: u64) -> Self {
+        let weld = weld_ids(model);
+        let moves = |b: usize| model.body_last_dof(b).is_some();
+        let weld_parent = |w: usize| weld[model.bodies.parent[w].unwrap_or(WORLD)];
+        let root: Vec<usize> = (0..model.nbody()).map(|b| tree_root(model, b)).collect();
+        let excluded = |a: usize, b: usize| {
+            !model.contact_exclude.is_empty()
+                && model.contact_exclude.contains(&[a.min(b), a.max(b)])
+        };
+        let explicit = |a: Collider, b: Collider| {
+            model
+                .contact_pairs
+                .iter()
+                .any(|p| p.pair == [a, b] || p.pair == [b, a])
+        };
+        let allowed = |a: &Shape, b: &Shape| {
+            let (wa, wb) = (weld[a.body], weld[b.body]);
+            if wa == wb || !(moves(a.body) || moves(b.body)) {
+                return false;
+            }
+            if wa != WORLD && wb != WORLD && (wa == weld_parent(wb) || wb == weld_parent(wa)) {
+                return false;
+            }
+            if a.body != WORLD
+                && b.body != WORLD
+                && root[a.body] == root[b.body]
+                && !model.self_collision
+            {
+                return false;
+            }
+            if excluded(a.body, b.body) {
+                return false;
+            }
+            let (sa, sb) = (&a.surface, &b.surface);
+            if sa.contype & sb.conaffinity == 0 && sb.contype & sa.conaffinity == 0 {
+                return false;
+            }
+            // An explicit pair takes its place (tested on its own).
+            model.contact_pairs.is_empty() || !explicit(a.what, b.what)
+        };
+        let n = shapes.len();
+        let words = n.div_ceil(64);
+        let mut bits = vec![0u64; n * words];
+        for i in 0..n {
+            for j in i + 1..n {
+                if allowed(&shapes[i], &shapes[j]) {
+                    bits[i * words + j / 64] |= 1 << (j % 64);
+                }
+            }
+        }
+        PairFilter {
+            key,
+            n,
+            words,
+            bits,
         }
     }
 }
@@ -577,10 +656,10 @@ fn collide_shapes(
     }
 }
 
-/// Candidate pairs `(i, j)`, `i < j`, ascending: those whose bounding boxes (around the
+/// Candidate pairs `(i, j)`, `i < j`, ascending, that `filter` allows: those whose bounding boxes (around the
 /// bounding spheres, widened by the margin) overlap, by sweep and prune along x. Planes and
 /// heightfields have no bounds: they pair with every shape.
-fn broadphase(shapes: &[Shape]) -> Vec<(usize, usize)> {
+fn broadphase(shapes: &[Shape], filter: &PairFilter) -> Vec<(usize, usize)> {
     use narrowphase::Kind;
     let mut unbounded = Vec::new();
     let mut boxes = Vec::with_capacity(shapes.len());
@@ -621,7 +700,7 @@ fn broadphase(shapes: &[Shape]) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     for i in 0..n {
         for w in 0..words {
-            let mut b = bits[i * words + w];
+            let mut b = bits[i * words + w] & filter.bits[i * filter.words + w];
             while b != 0 {
                 pairs.push((i, w * 64 + b.trailing_zeros() as usize));
                 b &= b - 1;
