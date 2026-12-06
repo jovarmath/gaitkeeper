@@ -249,6 +249,14 @@ fn go2_on_the_floor_matches_mujoco() {
 
 /// `traj_tol`: how far 400 steps may drift. Stiff contact (elliptic cones, impratio 100)
 /// amplifies rounding at every stick/slip switch; the forces themselves must agree to 1e-9.
+/// `<contact>`: an excluded body pair, explicit pairs (own friction, condim, solref,
+/// margin and gap, from default classes, with the floor and geoms that collide with nothing
+/// else), and geom `gap`.
+#[test]
+fn contact_pairs_match_mujoco() {
+    check_contact("contact_pairs", 1e-8);
+}
+
 /// Ball joint limits: one row on the rotation angle, in a chain and on a free body.
 #[test]
 fn ball_limits_match_mujoco() {

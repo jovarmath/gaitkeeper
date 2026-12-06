@@ -404,6 +404,11 @@ Fluid forces (`<option density viscosity wind>`, geom `fluidshape="ellipsoid"` a
 ellipsoid geom gets blunt and slender drag, angular drag, Kutta and Magnus lift and added
 mass, with their velocity derivatives in the implicitfast integrator (`src/fluid.rs`;
 `tests/fixtures/fluid*.xml` match MuJoCo to 1e-13 with every integrator).
+`<contact>` works as in MuJoCo: `<exclude body1 body2>` stops two bodies touching, and
+`<pair geom1 geom2>` makes two geoms always touch (whatever their `contype`/`conaffinity`)
+with their own `condim`, `friction`, `solref`, `solimp`, `margin` and `gap`, from default
+classes or mixed from the geoms (`model.contact_exclude`, `model.contact_pairs`); geom `gap`
+detects contacts early but keeps them inactive until `margin`.
 `<option noslip_iterations noslip_tolerance>` runs MuJoCo's noslip pass after the solve:
 a few sweeps over the friction forces alone (dry joint and tendon friction, pyramidal and
 elliptic contact friction) with the constraint softness removed, so objects resting on a

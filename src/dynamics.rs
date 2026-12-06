@@ -630,6 +630,7 @@ pub fn find_contacts(model: &Model, data: &mut Data) {
                     depth,
                     margin,
                     tangent: [0.0; 3],
+                    explicit: None,
                 },
                 force: [0.0; 3],
                 damping: [0.0; 2],

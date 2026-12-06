@@ -97,10 +97,46 @@ pub struct Surface {
     pub solimp: [f64; 5],
     /// Contacts start this far before the surfaces touch (m).
     pub margin: f64,
+    /// Contacts are detected `gap` further out than `margin` but stay inactive until
+    /// `margin` (MuJoCo's `gap`; for custom contact handling). 0 by default.
+    pub gap: f64,
     /// MuJoCo's collision filter bits: two shapes can touch if `contype` of either shares a
     /// bit with `conaffinity` of the other.
     pub contype: u32,
     pub conaffinity: u32,
+}
+
+/// Two shapes that always touch, with their own contact parameters (MuJoCo's `<pair>`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactPair {
+    pub pair: [crate::collision::Collider; 2],
+    /// 1, 3, 4 or 6 (as `Surface::condim`).
+    pub condim: usize,
+    /// `[slide, slide, twist, roll, roll]`.
+    pub friction: [f64; 5],
+    pub solref: [f64; 2],
+    pub solimp: [f64; 5],
+    pub margin: f64,
+    pub gap: f64,
+}
+
+impl ContactPair {
+    /// A pair with the parameters MuJoCo gives an unspecified `<pair>`: those of the
+    /// higher-priority surface, else mixed (`max` friction and condim, averaged solref and
+    /// solimp); the larger margin and gap.
+    pub fn new(pair: [crate::collision::Collider; 2], a: &Surface, b: &Surface) -> Self {
+        let m = crate::constraint::mix(a, b);
+        let f = m.friction;
+        Self {
+            pair,
+            condim: m.condim,
+            friction: [f[0], f[0], f[1], f[2], f[2]],
+            solref: m.solref,
+            solimp: m.solimp,
+            margin: a.margin.max(b.margin),
+            gap: a.gap.max(b.gap),
+        }
+    }
 }
 
 impl Default for Surface {
@@ -112,6 +148,7 @@ impl Default for Surface {
             solref: SOLREF,
             solimp: SOLIMP,
             margin: 0.0,
+            gap: 0.0,
             contype: 1,
             conaffinity: 1,
         }
@@ -557,6 +594,13 @@ pub struct Model {
     /// Spheres of *different* robots and objects always touch (see
     /// `collision::sphere_pairs`).
     pub self_collision: bool,
+    /// Body pairs that never touch each other (MuJoCo's `<contact><exclude>`), each stored
+    /// as `[smaller, larger]`. Explicit `contact_pairs` still apply.
+    pub contact_exclude: Vec<[usize; 2]>,
+    /// Shape pairs always tested for contact, whatever their `contype`/`conaffinity`, the
+    /// bodies they are on or `contact_exclude`, with their own contact parameters
+    /// (MuJoCo's `<contact><pair>`). Constraint solver only.
+    pub contact_pairs: Vec<ContactPair>,
     /// Starting joint positions used by `Data::new` (length `nq`). Edit to change the initial pose.
     pub qpos0: Vec<f64>,
     /// Damping per DOF: adds a force `-dof_damping * qvel` (length `nv`).
@@ -596,6 +640,8 @@ impl Model {
             integrator: Integrator::ImplicitFast,
             fluid: Default::default(),
             self_collision: false,
+            contact_exclude: Vec::new(),
+            contact_pairs: Vec::new(),
             solver: Solver::Penalty,
             qpos0: Vec::new(),
             dof_damping: Vec::new(),

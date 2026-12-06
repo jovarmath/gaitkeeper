@@ -513,7 +513,7 @@ fn impedance(si: &[f64; 5], dif: f64) -> f64 {
 }
 
 /// Mix two surfaces as MuJoCo's `mj_contactParam` does (default `solmix`/`fricmix`).
-fn mix(a: &Surface, b: &Surface) -> Surface {
+pub(crate) fn mix(a: &Surface, b: &Surface) -> Surface {
     if a.priority != b.priority {
         return if a.priority > b.priority { *a } else { *b };
     }
@@ -548,20 +548,30 @@ fn mujoco_contacts(model: &Model, data: &Data) -> Vec<ConContact> {
         .iter()
         .map(|cf| {
             let c = &cf.contact;
-            let m = mix(&surface(c.pair[0]), &surface(c.pair[1]));
-            let f = m.friction.map(|x| x.max(MINMU));
-            let dist = c.margin - c.depth;
+            // An explicit `<pair>`'s own parameters, else the two surfaces mixed.
+            let (friction, dim, solref, solimp) = match c.explicit {
+                Some(p) => {
+                    let p = &model.contact_pairs[p];
+                    (p.friction, p.condim, p.solref, p.solimp)
+                }
+                None => {
+                    let m = mix(&surface(c.pair[0]), &surface(c.pair[1]));
+                    let f = m.friction;
+                    ([f[0], f[0], f[1], f[2], f[2]], m.condim, m.solref, m.solimp)
+                }
+            };
+            let friction = friction.map(|x| x.max(MINMU));
             ConContact {
                 body: c.body,
                 pos: c.pos,
                 frame: make_frame(c.normal, c.tangent),
-                dist,
+                dist: c.margin - c.depth,
                 margin: c.margin,
-                friction: [f[0], f[0], f[1], f[2], f[2]],
-                dim: m.condim,
-                solref: m.solref,
-                solimp: m.solimp,
-                mu: f[0],
+                friction,
+                dim,
+                solref,
+                solimp,
+                mu: friction[0],
             }
         })
         .collect()
@@ -862,6 +872,10 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     rows.reserve(more, more * 12);
     let (mut chain, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
     for (id, con) in contacts.iter().enumerate() {
+        // Found within the gap: reported, but not a constraint yet (MuJoCo's `exclude`).
+        if con.dist >= con.margin {
+            continue;
+        }
         // Relative velocity (and spin) of body 2 against body 1 at the contact, in the
         // contact frame. Walk both DOF chains down to their common ancestor, like MuJoCo.
         // (DOF, translation rows, rotation rows), DOFs descending.

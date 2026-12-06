@@ -170,6 +170,8 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         hfields: HashMap::new(),
         materials: HashMap::new(),
         named_geoms: HashMap::new(),
+        colliders: HashMap::new(),
+        pair_geoms: Default::default(),
         dampratio: Vec::new(),
         actuator_names: HashMap::new(),
         muscle_fallback: Default::default(),
@@ -293,6 +295,15 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     }
 
     // ---- Bodies ----
+    for sec in sections("contact") {
+        for p in sec.children().filter(|n| n.has_tag_name("pair")) {
+            for key in ["geom1", "geom2"] {
+                if let Some(n) = p.attribute(key) {
+                    b.pair_geoms.insert(n.to_string());
+                }
+            }
+        }
+    }
     for wb in sections("worldbody") {
         for node in wb.children().filter(|n| n.is_element()) {
             match node.tag_name().name() {
@@ -304,6 +315,13 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
                 }
                 _ => {}
             }
+        }
+    }
+
+    // ---- Contact pairs and exclusions ----
+    for sec in sections("contact") {
+        for el in sec.children().filter(|n| n.is_element()) {
+            b.contact(&mut model, el)?;
         }
     }
 
@@ -445,6 +463,10 @@ struct Builder<'a, 'o> {
     muscle_fallback: std::cell::Cell<bool>,
     /// Named geoms (body, pose in the body frame, type, first size), for tendon wrapping.
     named_geoms: HashMap<String, (usize, Vec3, Quat, String, f64)>,
+    /// Named geoms as colliders, with their surface, for `<contact><pair>`.
+    colliders: HashMap<String, (crate::collision::Collider, Surface)>,
+    /// Geoms named in a `<pair>`: built as colliders even with `contype=conaffinity=0`.
+    pair_geoms: std::collections::HashSet<String>,
     opts: &'o MjcfOptions,
     /// Sorted and without repeats (one line per kind of problem).
     warnings: BTreeSet<String>,
@@ -873,9 +895,7 @@ impl<'a> Builder<'a, '_> {
         s.margin = self.num(g, class, "margin", 0.0)?;
         s.contype = self.num(g, class, "contype", 1.0)? as u32;
         s.conaffinity = self.num(g, class, "conaffinity", 1.0)? as u32;
-        if self.num(g, class, "gap", 0.0)? != 0.0 {
-            self.warn("geom gap is ignored".into());
-        }
+        s.gap = self.num(g, class, "gap", 0.0)?;
         Ok(s)
     }
 
@@ -1109,7 +1129,9 @@ impl<'a> Builder<'a, '_> {
             self.warn("fitting a primitive geom to a mesh is not supported".into());
         }
         let collides = self.num(g, class, "contype", 1.0)? != 0.0
-            || self.num(g, class, "conaffinity", 1.0)? != 0.0;
+            || self.num(g, class, "conaffinity", 1.0)? != 0.0
+            || g.attribute("name")
+                .is_some_and(|n| self.pair_geoms.contains(n));
         // A mesh geom's frame is moved onto the mesh's own frame, as in MuJoCo.
         let mesh = match self.get(g, class, "mesh") {
             Some(n) if ty == "mesh" && (collides || g.attribute("name").is_some()) => {
@@ -1233,6 +1255,19 @@ impl<'a> Builder<'a, '_> {
             }
             model.spheres.surface[s0..].fill(surface);
             model.geoms.surface[g0..].fill(surface);
+            if let Some(n) = g.attribute("name") {
+                use crate::collision::Collider;
+                let c = if model.geoms.body.len() > g0 {
+                    Some(Collider::Geom(g0))
+                } else if model.spheres.body.len() > s0 {
+                    Some(Collider::Sphere(s0))
+                } else {
+                    None
+                };
+                if let Some(c) = c {
+                    self.colliders.insert(n.to_string(), (c, surface));
+                }
+            }
         }
 
         // Fixed boxes are drawn as terrain already.
@@ -1305,6 +1340,10 @@ impl<'a> Builder<'a, '_> {
             ground.surface = self.surface(g, "main")?;
             if self.get(g, "main", "friction").is_some() {
                 ground.friction = ground.surface.friction[0];
+            }
+            if let Some(n) = g.attribute("name") {
+                let c = crate::collision::Collider::Ground;
+                self.colliders.insert(n.to_string(), (c, ground.surface));
             }
             model.ground = Some(ground);
             return Ok(());
@@ -1495,6 +1534,74 @@ impl<'a> Builder<'a, '_> {
         tn.limit_solimp[t] = li;
         tn.friction_solref[t] = fr;
         tn.friction_solimp[t] = fi;
+        Ok(())
+    }
+
+    /// One element of `<contact>`: `<exclude body1 body2>` or `<pair geom1 geom2 ...>`.
+    fn contact(&mut self, model: &mut Model, el: Node<'a, 'a>) -> Result<()> {
+        let class = "main";
+        match el.tag_name().name() {
+            "exclude" => {
+                let body = |key: &str| -> Result<usize> {
+                    let n = el.attribute(key).unwrap_or_default();
+                    model
+                        .body_id(n)
+                        .ok_or_else(|| MjcfError(format!("exclude: unknown body '{n}'")))
+                };
+                let (a, b) = (body("body1")?, body("body2")?);
+                model.contact_exclude.push([a.min(b), a.max(b)]);
+            }
+            "pair" => {
+                let geom = |key: &str| {
+                    let n = el.attribute(key).unwrap_or_default();
+                    self.colliders.get(n).copied().ok_or(n)
+                };
+                let (a, b) = match (geom("geom1"), geom("geom2")) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(n), _) | (_, Err(n)) => {
+                        self.warn(format!(
+                            "<pair> with geom '{n}': not a collision shape here; skipped"
+                        ));
+                        return Ok(());
+                    }
+                };
+                let mut p = crate::model::ContactPair::new([a.0, b.0], &a.1, &b.1);
+                if let Some(c) = self.get(el, class, "condim") {
+                    p.condim = parse_num(c)? as usize;
+                    if ![1, 3, 4, 6].contains(&p.condim) {
+                        return err(format!("pair condim {} (must be 1, 3, 4 or 6)", p.condim));
+                    }
+                }
+                if let Some(f) = self.get(el, class, "friction") {
+                    for (k, v) in nums(f)?.into_iter().take(5).enumerate() {
+                        p.friction[k] = v;
+                    }
+                }
+                if let Some(v) = self.get(el, class, "solref") {
+                    p.solref = <[f64; 2]>::try_from(nums(v)?)
+                        .map_err(|_| MjcfError("pair solref needs 2 numbers".into()))?;
+                }
+                if let Some(v) = self.get(el, class, "solimp") {
+                    for (k, x) in nums(v)?.into_iter().take(5).enumerate() {
+                        p.solimp[k] = x;
+                    }
+                }
+                if let Some(v) = self.get(el, class, "margin") {
+                    p.margin = parse_num(v)?;
+                }
+                if let Some(v) = self.get(el, class, "gap") {
+                    p.gap = parse_num(v)?;
+                }
+                if self
+                    .get(el, class, "solreffriction")
+                    .is_some_and(|v| nums(v).is_ok_and(|v| v.iter().any(|&x| x != 0.0)))
+                {
+                    self.warn("pair solreffriction is ignored".into());
+                }
+                model.contact_pairs.push(p);
+            }
+            other => self.warn(format!("<contact><{other}> is not supported")),
+        }
         Ok(())
     }
 

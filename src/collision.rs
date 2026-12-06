@@ -45,6 +45,8 @@ pub struct Contact {
     /// Second axis of the contact frame when the shapes fix one (along a capsule lying on
     /// the ground), else zero.
     pub tangent: Vec3,
+    /// The explicit pair (`model.contact_pairs`) this contact comes from, if any.
+    pub explicit: Option<usize>,
 }
 
 impl Contact {
@@ -260,6 +262,7 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
                 depth,
                 margin,
                 tangent: [0.0; 3],
+                explicit: None,
             });
         }
     };
@@ -411,66 +414,113 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
     let moves = |b: usize| model.body_last_dof(b).is_some();
     let weld_parent = |w: usize| weld[model.bodies.parent[w].unwrap_or(WORLD)];
     let root: Vec<usize> = (0..model.nbody()).map(|b| tree_root(model, b)).collect();
+    let excluded = |a: usize, b: usize| {
+        !model.contact_exclude.is_empty() && model.contact_exclude.contains(&[a.min(b), a.max(b)])
+    };
+    let explicit = |a: Collider, b: Collider| {
+        model
+            .contact_pairs
+            .iter()
+            .any(|p| p.pair == [a, b] || p.pair == [b, a])
+    };
     let mut pre = Vec::new();
     for (i, j) in broadphase(&shapes) {
+        let (a, b) = (&shapes[i], &shapes[j]);
+        let (wa, wb) = (weld[a.body], weld[b.body]);
+        if wa == wb || !(moves(a.body) || moves(b.body)) {
+            continue;
+        }
+        if wa != WORLD && wb != WORLD && (wa == weld_parent(wb) || wb == weld_parent(wa)) {
+            continue;
+        }
+        if a.body != WORLD
+            && b.body != WORLD
+            && root[a.body] == root[b.body]
+            && !model.self_collision
         {
+            continue;
+        }
+        if excluded(a.body, b.body) {
+            continue;
+        }
+        let (sa, sb) = (&a.surface, &b.surface);
+        if sa.contype & sb.conaffinity == 0 && sb.contype & sa.conaffinity == 0 {
+            continue;
+        }
+        // An explicit pair takes its place (below).
+        if !model.contact_pairs.is_empty() && explicit(a.what, b.what) {
+            continue;
+        }
+        let (margin, gap) = (sa.margin + sb.margin, sa.gap + sb.gap);
+        collide_shapes(model, data, a, b, margin, gap, None, &mut pre, out);
+    }
+    // Explicit pairs: always tested (MuJoCo's `<pair>`).
+    if !model.contact_pairs.is_empty() {
+        let index = |c: Collider| shapes.iter().position(|s| s.what == c);
+        for (k, p) in model.contact_pairs.iter().enumerate() {
+            let (Some(i), Some(j)) = (index(p.pair[0]), index(p.pair[1])) else {
+                continue;
+            };
             let (a, b) = (&shapes[i], &shapes[j]);
-            let (wa, wb) = (weld[a.body], weld[b.body]);
-            if wa == wb || !(moves(a.body) || moves(b.body)) {
-                continue;
+            collide_shapes(model, data, a, b, p.margin, p.gap, Some(k), &mut pre, out);
+        }
+    }
+}
+
+/// The contacts between two shapes, found up to `margin + gap` apart (active from `margin`).
+#[allow(clippy::too_many_arguments)]
+fn collide_shapes(
+    model: &Model,
+    data: &Data,
+    a: &Shape,
+    b: &Shape,
+    margin: f64,
+    gap: f64,
+    explicit: Option<usize>,
+    pre: &mut Vec<narrowphase::PreContact>,
+    out: &mut Vec<Contact>,
+) {
+    use narrowphase::Kind;
+    let reach = margin + gap;
+    let start = out.len();
+    match (&a.prim, &b.prim) {
+        (Some(pa), Some(pb)) => {
+            // MuJoCo's order: lower kind first, then lower body.
+            let swap = (pa.kind, a.body) > (pb.kind, b.body);
+            let (s1, p1, s2, p2) = if swap { (b, pb, a, pa) } else { (a, pa, b, pb) };
+            // Bounding spheres first.
+            let near = if p1.kind == Kind::Plane {
+                dot(sub(p2.pos, p1.pos), narrowphase::col(&p1.mat, 2)) <= reach + p2.rbound()
+            } else {
+                let r = p1.rbound() + p2.rbound() + reach;
+                let d = sub(p2.pos, p1.pos);
+                dot(d, d) <= r * r
+            };
+            if !near {
+                return;
             }
-            if wa != WORLD && wb != WORLD && (wa == weld_parent(wb) || wb == weld_parent(wa)) {
-                continue;
-            }
-            if a.body != WORLD
-                && b.body != WORLD
-                && root[a.body] == root[b.body]
-                && !model.self_collision
-            {
-                continue;
-            }
-            let (sa, sb) = (&a.surface, &b.surface);
-            if sa.contype & sb.conaffinity == 0 && sb.contype & sa.conaffinity == 0 {
-                continue;
-            }
-            let margin = sa.margin + sb.margin;
-            match (&a.prim, &b.prim) {
-                (Some(pa), Some(pb)) => {
-                    // MuJoCo's order: lower kind first, then lower body.
-                    let swap = (pa.kind, a.body) > (pb.kind, b.body);
-                    let (s1, p1, s2, p2) = if swap { (b, pb, a, pa) } else { (a, pa, b, pb) };
-                    // Bounding spheres first.
-                    let near = if p1.kind == Kind::Plane {
-                        dot(sub(p2.pos, p1.pos), narrowphase::col(&p1.mat, 2))
-                            <= margin + p2.rbound()
-                    } else {
-                        let r = p1.rbound() + p2.rbound() + margin;
-                        let d = sub(p2.pos, p1.pos);
-                        dot(d, d) <= r * r
-                    };
-                    if !near {
-                        continue;
-                    }
-                    pre.clear();
-                    narrowphase::collide(p1, p2, margin, &mut pre);
-                    // MuJoCo keeps a contact only while `dist < margin`.
-                    for c in pre.iter().filter(|c| c.dist < margin) {
-                        out.push(Contact {
-                            pair: [s1.what, s2.what],
-                            body: [s1.body, s2.body],
-                            pos: c.pos,
-                            normal: c.normal,
-                            depth: margin - c.dist,
-                            margin,
-                            tangent: c.tangent,
-                        });
-                    }
-                }
-                (None, Some(p)) => heightfield_points(model, data, a, b, p, margin, out),
-                (Some(p), None) => heightfield_points(model, data, b, a, p, margin, out),
-                (None, None) => {}
+            pre.clear();
+            narrowphase::collide(p1, p2, reach, pre);
+            // MuJoCo keeps a contact only while `dist < margin + gap`.
+            for c in pre.iter().filter(|c| c.dist < reach) {
+                out.push(Contact {
+                    pair: [s1.what, s2.what],
+                    body: [s1.body, s2.body],
+                    pos: c.pos,
+                    normal: c.normal,
+                    depth: margin - c.dist,
+                    margin,
+                    tangent: c.tangent,
+                    explicit,
+                });
             }
         }
+        (None, Some(p)) => heightfield_points(model, data, a, b, p, margin, gap, out),
+        (Some(p), None) => heightfield_points(model, data, b, a, p, margin, gap, out),
+        (None, None) => {}
+    }
+    for c in &mut out[start..] {
+        c.explicit = explicit;
     }
 }
 
@@ -484,7 +534,7 @@ fn broadphase(shapes: &[Shape]) -> Vec<(usize, usize)> {
     for (i, s) in shapes.iter().enumerate() {
         match &s.prim {
             Some(p) if !matches!(p.kind, Kind::Plane | Kind::HField) => {
-                boxes.push((i, p.pos, p.rbound() + s.surface.margin));
+                boxes.push((i, p.pos, p.rbound() + s.surface.margin + s.surface.gap));
             }
             _ => unbounded.push(i),
         }
@@ -514,6 +564,7 @@ fn broadphase(shapes: &[Shape]) -> Vec<(usize, usize)> {
 }
 
 /// A shape against heightfield `hf`: its sample points (see `shape_contacts`).
+#[allow(clippy::too_many_arguments)]
 fn heightfield_points(
     model: &Model,
     data: &Data,
@@ -521,6 +572,7 @@ fn heightfield_points(
     other: &Shape,
     p: &narrowphase::Prim,
     margin: f64,
+    gap: f64,
     out: &mut Vec<Contact>,
 ) {
     use narrowphase::{Kind, col};
@@ -597,10 +649,11 @@ fn heightfield_points(
     };
     for c in points {
         if let Some((pos, normal, depth)) =
-            sphere_heightfield(c, r + margin, origin, *nx, *ny, *cell, heights)
+            sphere_heightfield(c, r + margin + gap, origin, *nx, *ny, *cell, heights)
         {
-            let dist = margin - depth;
-            if dist >= margin {
+            let reach = margin + gap;
+            let dist = reach - depth;
+            if dist >= reach {
                 continue;
             }
             out.push(Contact {
@@ -608,9 +661,10 @@ fn heightfield_points(
                 body: [hf.body, other.body],
                 pos: add(pos, scale(normal, 0.5 * dist)),
                 normal,
-                depth,
+                depth: margin - dist,
                 margin,
                 tangent: [0.0; 3],
+                explicit: None,
             });
         }
     }

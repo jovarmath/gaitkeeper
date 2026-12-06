@@ -1,0 +1,47 @@
+<!-- <contact> exclude and pair (own friction, condim, solref, margin, gap, defaults), and
+     geom gap. Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="contact_pairs">
+  <option timestep="0.002"/>
+  <default>
+    <pair friction="0.4 0.4 0.01 0.001 0.001"/>
+    <default class="soft">
+      <pair solref="0.03 0.8" condim="4"/>
+    </default>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="2 2 0.1"/>
+    <!-- Two boxes stacked; the exclude lets the top one sink through the lower. -->
+    <body name="lower" pos="0 0 0.05">
+      <freejoint/>
+      <geom type="box" size="0.05 0.05 0.05"/>
+    </body>
+    <body name="upper" pos="0.02 0 0.14">
+      <freejoint/>
+      <geom type="box" size="0.04 0.04 0.04"/>
+    </body>
+    <!-- A ball with no collision bits: it only touches what its pairs say. -->
+    <body name="ghost" pos="0.4 0 0.1">
+      <freejoint/>
+      <geom name="ghost" type="sphere" size="0.05" contype="0" conaffinity="0"/>
+    </body>
+    <body name="pad" pos="0.4 0 0.03">
+      <freejoint/>
+      <geom name="pad" type="box" size="0.1 0.1 0.02" contype="0" conaffinity="0"/>
+    </body>
+    <!-- A capsule hovering in the gap of a margin. -->
+    <body name="hover" pos="-0.4 0 0.06">
+      <freejoint/>
+      <geom name="hover" type="capsule" size="0.03 0.08" euler="0 90 0" gap="0.02" margin="0.01"/>
+    </body>
+    <body name="cyl" pos="-0.4 0.3 0.08">
+      <freejoint/>
+      <geom name="cyl" type="cylinder" size="0.04 0.04" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <contact>
+    <exclude body1="lower" body2="upper"/>
+    <pair geom1="ghost" geom2="pad" class="soft"/>
+    <pair geom1="pad" geom2="floor" margin="0.005" gap="0.002" condim="1"/>
+    <pair geom1="cyl" geom2="floor" friction="0.9 0.9 0.02 0.002 0.002" condim="6"/>
+  </contact>
+</mujoco>
