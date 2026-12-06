@@ -1,0 +1,18 @@
+<!-- <compiler inertiafromgeom="true">: body inertia from the geoms even where an <inertial>
+     is given; boundmass and boundinertia lift a nearly massless body. Checked against
+     MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="inertia_compiler">
+  <compiler inertiafromgeom="true" boundmass="0.05" boundinertia="0.0002"/>
+  <option timestep="0.002"/>
+  <worldbody>
+    <body pos="0 0 0.5">
+      <joint type="hinge" axis="0 1 0"/>
+      <inertial pos="0.3 0 0" mass="5" diaginertia="0.1 0.1 0.1"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03"/>
+      <body pos="0.3 0 0">
+        <joint type="hinge" axis="1 0 0" damping="0.01"/>
+        <geom type="box" size="0.03 0.01 0.005" pos="0.05 0 0" density="10"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

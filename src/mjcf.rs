@@ -242,6 +242,12 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         if let Some(t) = o.attribute("ls_tolerance") {
             copts.ls_tolerance = parse_num(t)?;
         }
+        match o.attribute("solver") {
+            None | Some("Newton") => {}
+            Some(s) => option_warnings.push(format!(
+                "solver {s} is not supported: using Newton (same solution, other iterations)"
+            )),
+        }
         match o.attribute("integrator") {
             None | Some("Euler") => {}
             Some("RK4") => integrator = crate::model::Integrator::RK4,
@@ -638,6 +644,12 @@ struct Compiler {
     eulerseq: [u8; 3],
     autolimits: bool,
     meshdir: PathBuf,
+    /// Body inertia from the geoms: always (`Some(true)`), never (`Some(false)`), or when
+    /// the body has no `<inertial>` (`None`, MuJoCo's "auto").
+    inertiafromgeom: Option<bool>,
+    /// Lower bounds on every body's mass and principal moments.
+    boundmass: f64,
+    boundinertia: f64,
 }
 
 impl Compiler {
@@ -647,6 +659,9 @@ impl Compiler {
             eulerseq: *b"xyz",
             autolimits: true,
             meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
+            inertiafromgeom: None,
+            boundmass: 0.0,
+            boundinertia: 0.0,
         }
     }
 
@@ -671,6 +686,20 @@ impl Compiler {
         }
         if let Some(d) = c.attribute("meshdir").or(c.attribute("assetdir")) {
             self.meshdir = dir.map(|p| p.join(d)).unwrap_or_else(|| d.into());
+        }
+        if let Some(v) = c.attribute("inertiafromgeom") {
+            self.inertiafromgeom = match v {
+                "true" => Some(true),
+                "false" => Some(false),
+                "auto" => None,
+                o => return err(format!("compiler inertiafromgeom '{o}'")),
+            };
+        }
+        if let Some(v) = c.attribute("boundmass") {
+            self.boundmass = parse_num(v)?;
+        }
+        if let Some(v) = c.attribute("boundinertia") {
+            self.boundinertia = parse_num(v)?;
         }
         Ok(())
     }
@@ -1131,7 +1160,10 @@ impl<'a> Builder<'a, '_> {
             quat,
             ..Default::default()
         };
-        if let Some(inertial) = node.children().find(|n| n.has_tag_name("inertial")) {
+        let inertial = node.children().find(|n| n.has_tag_name("inertial"));
+        let cc = self.at(node).clone();
+        let from_geoms = cc.inertiafromgeom.unwrap_or(inertial.is_none());
+        if let Some(inertial) = inertial.filter(|_| !from_geoms) {
             desc.mass = self.num(inertial, class, "mass", 0.0)?;
             desc.ipos = sub(self.vec(inertial, class, "pos", [0.0; 3])?, shift);
             let frame = self.orientation(inertial, class)?;
@@ -1148,7 +1180,7 @@ impl<'a> Builder<'a, '_> {
                 desc.inertia = moments.map(|m| m.max(0.0));
                 desc.iquat = quat_mul(frame, quat_from_matrix(axes));
             }
-        } else {
+        } else if from_geoms {
             // Like MuJoCo: mass and inertia from the geoms (density 1000 by default).
             let mut parts = Vec::new();
             for (g, cl, xf) in items.iter().filter(|(n, _, _)| n.has_tag_name("geom")) {
@@ -1159,7 +1191,12 @@ impl<'a> Builder<'a, '_> {
             }
             self.xf = identity;
             combine_inertia(&parts, &mut desc);
+        } else {
+            // Neither: no mass, the inertial frame at the body's own origin.
+            desc.ipos = scale(shift, -1.0);
         }
+        desc.mass = desc.mass.max(cc.boundmass);
+        desc.inertia = desc.inertia.map(|i| i.max(cc.boundinertia));
         if desc.mass < 0.0 || desc.inertia.iter().any(|&i| i < 0.0) {
             return err(format!("body '{name}': negative mass or inertia"));
         }

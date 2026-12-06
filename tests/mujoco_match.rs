@@ -323,6 +323,12 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// `<compiler inertiafromgeom="true" boundmass boundinertia>`.
+#[test]
+fn inertia_compiler_matches_mujoco() {
+    check_contact("inertia_compiler", 1e-8);
+}
+
 /// `<adhesion>`: a body pulled along the mean normal of its contacts (gap ones too).
 #[test]
 fn adhesion_matches_mujoco() {
