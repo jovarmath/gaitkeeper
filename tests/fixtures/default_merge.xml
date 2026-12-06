@@ -1,0 +1,35 @@
+<!-- Two top-level <default> sections (as when a file includes another with its own): both
+     add to the main class, the later one winning where they overlap. Checked against MuJoCo
+     by tests/mujoco_match.rs. -->
+<mujoco model="default_merge">
+  <option timestep="0.002"/>
+  <default>
+    <geom type="box" size="0.05 0.05 0.05" contype="0" conaffinity="1" friction="0.5"/>
+    <joint damping="0.3"/>
+    <default class="soft">
+      <geom solref="0.05 1"/>
+    </default>
+  </default>
+  <default>
+    <geom friction="0.9"/>
+    <default class="arm">
+      <joint damping="1.5"/>
+    </default>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 1" contype="1" conaffinity="1"/>
+    <body pos="0 0 0.2">
+      <freejoint/>
+      <geom/>
+      <geom class="soft" pos="0.1 0 0" size="0.03 0.03 0.03"/>
+    </body>
+    <body pos="0.5 0 0.4">
+      <joint type="hinge" axis="0 1 0" class="arm"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+      <body pos="0.3 0 0">
+        <joint type="hinge" axis="0 1 0"/>
+        <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.02"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>

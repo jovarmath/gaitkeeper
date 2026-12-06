@@ -323,6 +323,12 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// Several top-level `<default>` sections merge into the main class.
+#[test]
+fn default_merge_matches_mujoco() {
+    check_contact("default_merge", 1e-8);
+}
+
 /// Site transmissions: thrusters without a reference site, and actuators relative to one.
 #[test]
 fn site_actuators_match_mujoco() {

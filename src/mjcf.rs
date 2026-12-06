@@ -478,7 +478,10 @@ fn expand_includes(xml: &str, dir: Option<&Path>, depth: usize) -> Result<String
 /// A `<default class>`: its parent class and the `<default>` node holding its elements.
 struct Class<'a> {
     parent: Option<String>,
-    node: Node<'a, 'a>,
+    /// Every `<default>` that defines it, in file order: a model can have several top-level
+    /// `<default>` sections (one per included file), which all add to `main`, later ones
+    /// winning.
+    nodes: Vec<Node<'a, 'a>>,
 }
 
 struct Builder<'a, 'o> {
@@ -699,13 +702,44 @@ impl<'a> Builder<'a, '_> {
         for c in node.children().filter(|n| n.has_tag_name("default")) {
             self.collect_defaults(c, Some(&name));
         }
-        self.classes.insert(
-            name,
-            Class {
+        self.classes
+            .entry(name)
+            .or_insert_with(|| Class {
                 parent: parent.map(str::to_string),
-                node,
-            },
-        );
+                nodes: Vec::new(),
+            })
+            .nodes
+            .push(node);
+    }
+
+    /// The first of `keys` found the nearest to `el` (its own attributes, then its class
+    /// chain as `get`), with its value: for attributes that replace each other, like a
+    /// servo's `kv` and `dampratio`.
+    fn get_either(
+        &self,
+        el: Node<'a, 'a>,
+        class: &str,
+        keys: &[&'static str],
+    ) -> Option<(&'static str, &'a str)> {
+        let own = |n: Node<'a, 'a>| keys.iter().find_map(|&k| n.attribute(k).map(|v| (k, v)));
+        if let Some(r) = own(el) {
+            return Some(r);
+        }
+        let tag = el.tag_name().name();
+        let mut c = Some(el.attribute("class").unwrap_or(class).to_string());
+        while let Some(name) = c {
+            let cl = self.classes.get(&name)?;
+            let defs = cl.nodes.iter().rev();
+            for d in defs.flat_map(|n| n.children()).filter(|n| n.is_element()) {
+                if (d.has_tag_name(tag) || (d.has_tag_name("general") && is_actuator(tag)))
+                    && let Some(r) = own(d)
+                {
+                    return Some(r);
+                }
+            }
+            c = cl.parent.clone();
+        }
+        None
     }
 
     /// Attribute `key` of `el`: its own, else from its class (`class` attribute, else the
@@ -718,7 +752,8 @@ impl<'a> Builder<'a, '_> {
         let mut c = Some(el.attribute("class").unwrap_or(class).to_string());
         while let Some(name) = c {
             let cl = self.classes.get(&name)?;
-            for d in cl.node.children().filter(|n| n.is_element()) {
+            let defs = cl.nodes.iter().rev();
+            for d in defs.flat_map(|n| n.children()).filter(|n| n.is_element()) {
                 // Actuator shortcuts (motor, position) also take `general` defaults.
                 let tag_ok = d.has_tag_name(tag)
                     || (d.has_tag_name("general") && is_actuator(tag))
@@ -2000,7 +2035,13 @@ impl<'a> Builder<'a, '_> {
         match kind {
             ActuatorKind::Motor => {}
             ActuatorKind::Position | ActuatorKind::IntVelocity => {
-                let (kp, kv, dr) = (num("kp", 1.0)?, num("kv", 0.0)?, num("dampratio", 0.0)?);
+                // kv and dampratio replace each other: the nearest one counts.
+                let (kv, dr) = match self.get_either(a, class, &["kv", "dampratio"]) {
+                    Some(("kv", v)) => (parse_num(v)?, 0.0),
+                    Some((_, v)) => (0.0, parse_num(v)?),
+                    None => (0.0, 0.0),
+                };
+                let kp = num("kp", 1.0)?;
                 desc.gain = [kp, 0.0, 0.0];
                 desc.bias = [0.0, -kp, -kv];
                 if dr > 0.0 {

@@ -1,8 +1,18 @@
 <!-- A position-like <general> (gainprm = -biasprm[1]) with a positive biasprm[2]: a
-     damping ratio, as <position dampratio>; and one with a negative (plain kv).
+     damping ratio, as <position dampratio>; and one with a negative (plain kv). Then
+     <position> servos whose class gives dampratio (or kv) and which give the other: the
+     nearest of kv and dampratio counts.
      Checked against MuJoCo by tests/mujoco_match.rs. -->
 <mujoco model="general_dampratio">
   <option timestep="0.002" integrator="implicitfast"/>
+  <default>
+    <default class="dr">
+      <position dampratio="1"/>
+      <default class="kvsub">
+        <position kv="0.3"/>
+      </default>
+    </default>
+  </default>
   <worldbody>
     <body pos="0 0 1">
       <joint name="a" type="hinge" axis="0 1 0" armature="0.01"/>
@@ -10,11 +20,21 @@
       <body pos="0.3 0 0">
         <joint name="b" type="hinge" axis="0 1 0" armature="0.001"/>
         <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+        <body pos="0.2 0 0">
+          <joint name="c" type="hinge" axis="0 1 0" armature="0.001"/>
+          <geom type="capsule" fromto="0 0 0 0.15 0 0" size="0.02"/>
+          <body pos="0.15 0 0">
+            <joint name="d" type="hinge" axis="0 1 0" armature="0.001"/>
+            <geom type="capsule" fromto="0 0 0 0.1 0 0" size="0.02"/>
+          </body>
+        </body>
       </body>
     </body>
   </worldbody>
   <actuator>
     <general joint="a" ctrlrange="-1 1" gainprm="20" biastype="affine" biasprm="0 -20 0.9"/>
     <general joint="b" ctrlrange="-1 1" gainprm="5" biastype="affine" biasprm="0 -5 -0.1"/>
+    <position class="dr" joint="c" kp="10" kv="0.05" ctrlrange="-1 1"/>
+    <position class="kvsub" joint="d" kp="4" dampratio="0.7" ctrlrange="-1 1"/>
   </actuator>
 </mujoco>
