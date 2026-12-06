@@ -510,6 +510,28 @@ pub(crate) fn factor_ld(model: &Model, h: &mut [f64]) {
     });
 }
 
+/// `out = M x` over the mass matrix's nonzeros (a DOF couples only to its ancestors),
+/// along the cached ancestor lists; sums in the order of the walk up the tree.
+pub(crate) fn mul_mass_matrix(model: &Model, m: &[f64], x: &[f64], out: &mut [f64]) {
+    let nv = model.nv();
+    for i in 0..nv {
+        out[i] = m[i * nv + i] * x[i];
+    }
+    TREE_ROWS.with_borrow_mut(|t| {
+        t.make(&model.dof_parent);
+        for i in 0..nv {
+            let (xi, row) = (x[i], &m[i * nv..i * nv + i]);
+            let mut oi = out[i];
+            for &jj in t.col[t.adr[i]..t.adr[i + 1] - 1].iter().rev() {
+                let mij = row[jj];
+                oi += mij * x[jj];
+                out[jj] += mij * xi;
+            }
+            out[i] = oi;
+        }
+    });
+}
+
 /// Solve `M x = b` in place using the factor from `factor_mass_matrix`.
 pub fn solve_mass_matrix(model: &Model, qld: &[f64], x: &mut [f64]) {
     let nv = model.nv();

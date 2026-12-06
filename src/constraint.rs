@@ -1685,21 +1685,7 @@ fn solve_with(
     let nv = model.nv();
     let n = rows.len();
     let m = &data.qm;
-    // M x over M's nonzeros: a DOF couples only to the DOFs above it in the tree.
-    let mul_m = |x: &[f64], out: &mut [f64]| {
-        for i in 0..nv {
-            out[i] = m[i * nv + i] * x[i];
-        }
-        for i in 0..nv {
-            let mut j = model.dof_parent[i];
-            while let Some(jj) = j {
-                let mij = m[i * nv + jj];
-                out[i] += mij * x[jj];
-                out[jj] += mij * x[i];
-                j = model.dof_parent[jj];
-            }
-        }
-    };
+    let mul_m = |x: &[f64], out: &mut [f64]| crate::dynamics::mul_mass_matrix(model, m, x, out);
     let mut w = WORK.with_borrow_mut(std::mem::take);
     let mut ja = refill(std::mem::take(&mut w.ja), n, 0.0);
     let mut jar = refill(std::mem::take(&mut w.jar), n, 0.0);
