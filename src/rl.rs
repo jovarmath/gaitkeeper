@@ -351,6 +351,45 @@ impl Ppo {
         to_vec(policy.action_mean(to_tensor(obs, self.obs_size, &self.device)))
     }
 
+    /// The trained actor and normalizer as a deployable `Policy` (pure Rust, or ONNX):
+    /// `policy().act(obs)` is `act_deterministic(obs)` clamped to [-1, 1], as `VecEnv` does.
+    pub fn policy(&self) -> crate::policy::Policy {
+        let net = self.model.valid();
+        let floats = |d: TensorData| {
+            d.convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32 tensor")
+        };
+        let layers = net
+            .actor
+            .iter()
+            .map(|l| {
+                let w = l.weight.val();
+                let [inputs, outputs] = w.dims();
+                crate::policy::Layer {
+                    inputs,
+                    outputs,
+                    weight: floats(w.into_data()),
+                    bias: l
+                        .bias
+                        .as_ref()
+                        .map_or(vec![0.0; outputs], |b| floats(b.val().into_data())),
+                }
+            })
+            .collect();
+        crate::policy::Policy {
+            obs_mean: self.norm.mean.iter().map(|&m| m as f32).collect(),
+            obs_std: self
+                .norm
+                .var
+                .iter()
+                .map(|&v| (v + 1e-8).sqrt() as f32)
+                .collect(),
+            obs_clip: 5.0,
+            layers,
+        }
+    }
+
     /// Save the network (`<path>.bpk`) and the observation normalizer (`<path>.norm`).
     pub fn save(&self, path: &str) -> Result<(), String> {
         self.model
@@ -710,6 +749,29 @@ mod tests {
         let lp: f32 = gaussian_log_prob(a, mean, log_std).into_scalar();
         let expected = ACT as f64 * (-0.5 * 0.25 - 0.5 * (2.0 * std::f64::consts::PI).ln());
         assert!((lp as f64 - expected).abs() < 1e-4, "{lp} vs {expected}");
+    }
+
+    #[test]
+    fn exported_policy_acts_as_the_network() {
+        let mut ppo = Ppo::new(PpoConfig::default(), 5, 3, Device::flex());
+        // A normalizer that is not the identity.
+        ppo.norm
+            .update(&[0.0, 1.0, -2.0, 4.0, 3.0, 2.0, 3.0, 0.0, 8.0, -1.0]);
+        let p = ppo.policy();
+        p.validate().unwrap();
+        let mut rng = crate::envs::Rng::new(4);
+        for _ in 0..50 {
+            let obs: Vec<f32> = (0..5).map(|_| (3.0 * rng.normal()) as f32).collect();
+            let want: Vec<f32> = ppo
+                .act_deterministic(&obs)
+                .iter()
+                .map(|a| a.clamp(-1.0, 1.0))
+                .collect();
+            let got = p.act(&obs);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-5, "{got:?} vs {want:?}");
+            }
+        }
     }
 
     #[test]

@@ -55,6 +55,10 @@ required-features = ["viz"]
 name = "play"
 required-features = ["rl", "viz"]
 
+[[example]]
+name = "export"
+required-features = ["rl"]
+
 [profile.dev.package."*"]
 # Optimize dependencies (rerun) even in debug builds.
 opt-level = 2
