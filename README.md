@@ -3,6 +3,9 @@
 A small rigid-body physics simulator in Rust (MuJoCo-style `Model` / `Data`),
 with batched CPU and GPU backends for training, and Rerun visualization.
 
+**New here? Start with the [tutorial](docs/tutorial/README.md)**: first simulation, robots
+from files, worlds, tasks, training, and taking a policy to a real robot.
+
 ## Layout
 
 The code is in layers; each uses only the ones above it. Start with the
@@ -346,7 +349,7 @@ after 1.5 s, puts it back on its feet where it lies (`upright`, or 🙃 Stand up
 - subtree centre of mass, its velocity and angular momentum; potential and kinetic
   energy; clock.
 
-Readings are exact (add your own noise for sim-to-real) and CPU only. The robot example adds
+Readings are exact and CPU only; for training, `VecEnv::realism` adds noise, bias, delay and dropouts (tutorial chapter 6). The robot example adds
 an IMU on the base (`imu_quat`, `imu_gyro`, `imu_vel`).
 
 ## Scenes: describing an environment in text

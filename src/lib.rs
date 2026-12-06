@@ -58,3 +58,23 @@ pub mod prelude {
         forward, step,
     };
 }
+
+/// The tutorial chapters (`docs/tutorial/`): `cargo test` compiles and runs their code.
+#[cfg(doctest)]
+mod tutorial {
+    #[doc = include_str!("../docs/tutorial/README.md")]
+    struct Index;
+    #[doc = include_str!("../docs/tutorial/01-first-simulation.md")]
+    struct FirstSimulation;
+    #[doc = include_str!("../docs/tutorial/02-robots-from-files.md")]
+    struct RobotsFromFiles;
+    #[doc = include_str!("../docs/tutorial/03-worlds.md")]
+    struct Worlds;
+    #[doc = include_str!("../docs/tutorial/04-tasks.md")]
+    struct Tasks;
+    #[cfg(feature = "rl")]
+    #[doc = include_str!("../docs/tutorial/05-training.md")]
+    struct Training;
+    #[doc = include_str!("../docs/tutorial/06-sim-to-real.md")]
+    struct SimToReal;
+}
