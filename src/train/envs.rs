@@ -315,7 +315,6 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
         self.realism = Some(r);
         let all: Vec<usize> = (0..self.n_envs()).collect();
         self.reset(&all);
-        self.observe_all();
         Ok(())
     }
 
@@ -329,7 +328,6 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
         self.randomization = Some(r);
         let all: Vec<usize> = (0..self.n_envs()).collect();
         self.reset(&all);
-        self.observe_all();
         Ok(())
     }
 
@@ -500,13 +498,19 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
                 done.push(e);
             }
         }
-        self.reset(&done);
+        self.restart(&done);
         self.observe_all();
         &self.result
     }
 
-    /// Put the listed envs at the start of a new episode.
+    /// Put the listed envs at the start of a new episode (`obs` shows their new start).
     pub fn reset(&mut self, envs: &[usize]) {
+        self.restart(envs);
+        self.observe_all();
+    }
+
+    /// `reset` without observing (`step` observes everything afterwards anyway).
+    fn restart(&mut self, envs: &[usize]) {
         if envs.is_empty() {
             return;
         }
@@ -589,7 +593,8 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
 }
 
 /// Positions, velocities and sphere positions from `qpos` / `qvel`.
-fn kinematics(model: &Model, data: &mut Data) {
+/// Positions, velocities and collision spheres from `qpos`/`qvel`: what `Ctx` promises.
+pub(crate) fn kinematics(model: &Model, data: &mut Data) {
     fwd_position(model, data);
     fwd_velocity(model, data);
     for s in 0..model.spheres.body.len() {

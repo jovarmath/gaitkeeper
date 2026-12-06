@@ -1,11 +1,15 @@
 //! Run a robot: a four-legged robot trots with a trained policy, in pure Rust.
 //!
 //!   cargo run --release --example run_robot                    # numbers only
+//!   cargo run --release --example run_robot --features studio  # in the gaitkeeper app (egui)
 //!   cargo run --release --example run_robot --features viz     # + 3D, in Rerun
 //!   cargo run --release --example run_robot --features viz -- --save trot.rrd
 //!   cargo run --release --example run_robot -- --seconds 20 --push 1.0
 //!
-//! The whole loop of a real robot, printed as it goes. With the `viz` feature it is also
+//! With `studio`, the robot trots in the gaitkeeper app: shove it (Ctrl+drag a body),
+//! throw balls at it, add stairs, or take the motors over from the policy (Controls).
+//!
+//! Otherwise, the whole loop of a real robot, printed as it goes. With the `viz` feature it is also
 //! shown live in the Rerun viewer, in real time (install the viewer once:
 //! `cargo install rerun-cli --version 0.45.0 --locked`); `--save` records instead. Every 20 ms (50 Hz) the robot
 //!   1. senses: joint angles and speeds, body tilt and spin, the gait clock (`observe`),
@@ -30,6 +34,51 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // The robot and its task (what it senses, how its actions drive the motors).
+    let task = QuadrupedWalk {
+        max_episode_steps: u32::MAX, // no time limit
+        ..Default::default()
+    };
+    // The brain.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/policies/trot.policy");
+    let policy = Policy::load(path).map_err(|e| {
+        format!(
+            "{e}\n\nNo trained policy yet. Train one and export it:\n  \
+             cargo run --release --example train --features rl,gpu -- --out policies/trot\n  \
+             cargo run --release --example export --features rl -- --policy policies/trot --out policies/trot"
+        )
+    })?;
+    if cfg!(feature = "studio") {
+        in_the_app(task, policy)
+    } else {
+        printed(task, policy)
+    }
+}
+
+/// In the app: the policy drives the robot through the same task code, every 20 ms of
+/// simulated time, while you watch and poke at it.
+#[cfg(feature = "studio")]
+fn in_the_app(task: QuadrupedWalk, policy: Policy) -> Result<(), Box<dyn std::error::Error>> {
+    use gaitkeeper::train::policy::TaskPolicy;
+    use gaitkeeper::ui::studio::{self, Start};
+    use gaitkeeper::world::sandbox::Sandbox;
+    let mut sandbox = Sandbox::new(task.model());
+    sandbox.set_controller(Box::new(TaskPolicy::new(task, policy)?));
+    studio::run(Start {
+        sandbox,
+        title: "trot policy".into(),
+        ctrl0: None,
+    })?;
+    Ok(())
+}
+
+#[cfg(not(feature = "studio"))]
+fn in_the_app(_: QuadrupedWalk, _: Policy) -> Result<(), Box<dyn std::error::Error>> {
+    unreachable!()
+}
+
+/// The loop written out, printing what the robot does (and, with `viz`, showing it).
+fn printed(task: QuadrupedWalk, policy: Policy) -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let get = |name: &str, default: f64| {
         args.iter()
@@ -41,24 +90,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let seconds = get("--seconds", 12.0);
     let push = get("--push", 0.8); // m/s, sideways
 
-    // The robot and its task (what it senses, how its actions drive the motors).
-    let task = QuadrupedWalk {
-        max_episode_steps: u32::MAX, // no time limit
-        ..Default::default()
-    };
     let model = task.model();
     let mut env = VecEnv::new(CpuBatch::new(model.clone(), 1), task, 1);
-
-    // The brain.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/policies/trot.policy");
-    let policy = Policy::load(path).map_err(|e| {
-        format!(
-            "{e}\n\nNo trained policy yet. Train one and export it:\n  \
-             cargo run --release --example train --features rl,gpu -- --out policies/trot\n  \
-             cargo run --release --example export --features rl -- --policy policies/trot --out policies/trot"
-        )
-    })?;
+    env.reset(&[0]); // start the gait clock at 0
     assert_eq!(policy.obs_size(), env.obs.len(), "policy and task disagree");
+
     println!(
         "robot: {} bodies, {} joints, {} motors; policy: {} -> {} ({} layers)\n",
         model.nbody(),

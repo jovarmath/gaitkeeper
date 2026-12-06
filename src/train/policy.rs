@@ -37,6 +37,110 @@ pub struct Policy {
 
 const MAGIC: &[u8; 8] = b"GKPOLv1\n";
 
+/// A policy driving one robot through its task's own code, outside training: what the
+/// policy sees comes from `Task::observe` and its actions go through `Task::apply_action`,
+/// with the step clock, kinematics and order of calls as in `VecEnv`. It is a sandbox
+/// `Controller`, so the studio app (and the `robot` example) can run trained policies.
+pub struct TaskPolicy<T: crate::train::envs::Task> {
+    pub task: T,
+    pub policy: Policy,
+    state: T::State,
+    step: u32,
+    started: bool,
+    action: Vec<f32>,
+    prev_action: Vec<f32>,
+    obs: Vec<f32>,
+    info: Vec<f32>,
+}
+
+impl<T: crate::train::envs::Task> TaskPolicy<T> {
+    pub fn new(task: T, policy: Policy) -> Result<Self, String> {
+        policy.validate()?;
+        if (policy.obs_size(), policy.action_size()) != (task.obs_size(), task.action_size()) {
+            return Err(format!(
+                "the policy maps {} observations to {} actions; the task has {} and {}",
+                policy.obs_size(),
+                policy.action_size(),
+                task.obs_size(),
+                task.action_size()
+            ));
+        }
+        let (no, na, ni) = (task.obs_size(), task.action_size(), task.info_names().len());
+        Ok(Self {
+            task,
+            policy,
+            state: Default::default(),
+            step: 0,
+            started: false,
+            action: vec![0.0; na],
+            prev_action: vec![0.0; na],
+            obs: vec![0.0; no],
+            info: vec![0.0; ni],
+        })
+    }
+
+    /// One decision: observe `data`, act, write `data.ctrl`.
+    pub fn decide(&mut self, model: &crate::Model, data: &mut crate::Data) {
+        use crate::train::envs::Ctx;
+        crate::train::envs::kinematics(model, data);
+        let dt = model.timestep * self.task.substeps() as f64;
+        if self.started {
+            // As VecEnv after a control step: count it, score it (the task may keep
+            // memory in its state, e.g. how long each foot has been in the air).
+            self.step += 1;
+            let ctx = Ctx {
+                model,
+                data,
+                action: &self.action,
+                prev_action: &self.prev_action,
+                step: self.step,
+                control_dt: dt,
+            };
+            self.task.evaluate(&ctx, &mut self.state, &mut self.info);
+        }
+        let ctx = Ctx {
+            model,
+            data,
+            action: &self.action,
+            prev_action: &self.prev_action,
+            step: self.step,
+            control_dt: dt,
+        };
+        self.task.observe(&ctx, &self.state, &mut self.obs);
+        let a = self.policy.act(&self.obs);
+        std::mem::swap(&mut self.prev_action, &mut self.action);
+        self.action.copy_from_slice(&a);
+        self.task.apply_action(model, &self.action, &mut data.ctrl);
+        self.started = true;
+    }
+}
+
+impl<T: crate::train::envs::Task + Send> crate::world::sandbox::Controller for TaskPolicy<T>
+where
+    T::State: Send,
+{
+    fn period(&self, model: &crate::Model) -> f64 {
+        model.timestep * self.task.substeps() as f64
+    }
+    fn control(&mut self, model: &crate::Model, data: &mut crate::Data) {
+        self.decide(model, data);
+    }
+    fn reset(&mut self) {
+        self.state = Default::default();
+        self.step = 0;
+        self.started = false;
+        self.action.fill(0.0);
+        self.prev_action.fill(0.0);
+    }
+    fn name(&self) -> String {
+        format!(
+            "policy ({} -> {})",
+            self.policy.obs_size(),
+            self.policy.action_size()
+        )
+    }
+}
+
 impl Policy {
     pub fn obs_size(&self) -> usize {
         self.obs_mean.len()
@@ -386,6 +490,66 @@ mod tests {
         let big = p.act(&[1e9, -1e9]);
         assert!(big[0].abs() <= 1.0);
         assert_eq!(big, p.act(&[1.0 + 2.0 * 5.0, -2.0 - 0.5 * 5.0]));
+    }
+
+    #[test]
+    fn a_sandbox_runs_a_policy_exactly_as_training_does() {
+        use crate::train::envs::{Rng, VecEnv};
+        use crate::train::tasks::walk::QuadrupedWalk;
+        use crate::world::sandbox::Sandbox;
+        // A random 48 -> 32 -> 12 policy: actions that vary with the state.
+        let mut rng = Rng::new(5);
+        let mut w = |n: usize| (0..n).map(|_| (0.3 * rng.normal()) as f32).collect();
+        let policy = Policy {
+            obs_mean: vec![0.0; 48],
+            obs_std: vec![1.0; 48],
+            obs_clip: 5.0,
+            layers: vec![
+                Layer {
+                    inputs: 48,
+                    outputs: 32,
+                    weight: w(48 * 32),
+                    bias: w(32),
+                },
+                Layer {
+                    inputs: 32,
+                    outputs: 12,
+                    weight: w(32 * 12),
+                    bias: w(12),
+                },
+            ],
+        };
+        let task = || QuadrupedWalk {
+            max_episode_steps: 1000,
+            ..Default::default()
+        };
+        let model = task().model();
+
+        let mut env = VecEnv::new(crate::CpuBatch::new(model.clone(), 1), task(), 3);
+        env.reset(&[0]); // episode clock at 0 (VecEnv::new spreads them out)
+        let mut sb = Sandbox::new(model);
+        sb.data.qpos.copy_from_slice(&env.data(0).qpos); // the same (random) start
+        sb.data.qvel.copy_from_slice(&env.data(0).qvel);
+        sb.set_controller(Box::new(TaskPolicy::new(task(), policy.clone()).unwrap()));
+
+        for _ in 0..25 {
+            env.step(&policy.act(&env.obs));
+            for _ in 0..task().substeps {
+                sb.step();
+            }
+        }
+        let (mut q, mut v) = (vec![0.0; sb.model.nq()], vec![0.0; sb.model.nv()]);
+        crate::BatchSim::get_state(&mut env.sim, &mut q, &mut v);
+        let gap = q
+            .iter()
+            .zip(&sb.data.qpos)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(gap < 1e-9, "sandbox and VecEnv drift apart by {gap}");
+        assert!(
+            (q[0] - sb.model.qpos0[0]).abs() > 1e-3,
+            "it should have moved"
+        );
     }
 
     #[test]

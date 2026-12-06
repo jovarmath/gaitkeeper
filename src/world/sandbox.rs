@@ -89,6 +89,23 @@ impl Default for Drive {
     }
 }
 
+/// Something that drives the robot's actuators while the sandbox runs: a trained policy
+/// (`train::policy::TaskPolicy`), or your own controller. The sandbox calls `control` at
+/// time 0 and then every `period` seconds of simulated time.
+pub trait Controller: Send {
+    /// Seconds of simulated time between decisions.
+    fn period(&self, model: &Model) -> f64;
+    /// Set the robot's commands (`data.ctrl`) from its state. May update `data`'s derived
+    /// quantities (kinematics), not its state.
+    fn control(&mut self, model: &Model, data: &mut Data);
+    /// A new start (the sandbox was reset).
+    fn reset(&mut self) {}
+    /// What it is, for showing to the user.
+    fn name(&self) -> String {
+        "controller".into()
+    }
+}
+
 pub struct Sandbox {
     base: Model,
     /// The scene items on top of `base`. Crates and balls always carry their `name=`, so
@@ -98,6 +115,12 @@ pub struct Sandbox {
     pub data: Data,
     pub paused: bool,
     pub drive: Drive,
+    /// Drives the robot's actuators, if set (see `Controller`).
+    pub controller: Option<Box<dyn Controller>>,
+    /// Simulated time of the controller's next decision.
+    next_control: f64,
+    /// Whether the controller drives (off: the commands stay as they are, for a person).
+    control_on: bool,
     /// Goes up every time `model` is rebuilt (so a viewer knows to redraw the world).
     pub version: u64,
     throws: usize,
@@ -114,6 +137,9 @@ impl Sandbox {
             data,
             paused: false,
             drive: Drive::default(),
+            controller: None,
+            next_control: 0.0,
+            control_on: true,
             version: 0,
             throws: 0,
         }
@@ -157,9 +183,41 @@ impl Sandbox {
 
     /// One step of simulation (nothing while paused).
     pub fn step(&mut self) {
-        if !self.paused {
-            step(&self.model, &mut self.data);
+        if self.paused {
+            return;
         }
+        if let Some(c) = &mut self.controller
+            && self.control_on
+            && self.data.time >= self.next_control - 1e-9
+        {
+            c.control(&self.model, &mut self.data);
+            self.next_control += c.period(&self.model);
+        }
+        step(&self.model, &mut self.data);
+    }
+
+    /// Let `c` drive the robot from now on (restarting it from the current moment).
+    pub fn set_controller(&mut self, mut c: Box<dyn Controller>) {
+        c.reset();
+        self.next_control = self.data.time;
+        self.controller = Some(c);
+        self.control_on = true;
+    }
+
+    /// Whether the controller (if any) is driving.
+    pub fn controller_on(&self) -> bool {
+        self.controller.is_some() && self.control_on
+    }
+
+    /// Hand the actuators to the controller (restarting it from now) or take them back.
+    pub fn set_controller_on(&mut self, on: bool) {
+        if on && !self.control_on {
+            self.next_control = self.data.time;
+            if let Some(c) = &mut self.controller {
+                c.reset();
+            }
+        }
+        self.control_on = on;
     }
 
     /// Run one command (see `COMMANDS`); returns what happened, for showing to the user.
@@ -181,6 +239,10 @@ impl Sandbox {
             "throw" => self.throw(rest),
             "reset" => {
                 self.data = Data::new(&self.model);
+                self.next_control = 0.0;
+                if let Some(c) = &mut self.controller {
+                    c.reset();
+                }
                 self.version += 1;
                 Ok("back to the start".into())
             }

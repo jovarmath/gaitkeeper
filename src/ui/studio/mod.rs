@@ -96,6 +96,8 @@ struct Snapshot {
     stats: Stats,
     items: Vec<String>,
     ctrl: Vec<f64>,
+    /// The controller driving the actuators (its name), and whether it is on.
+    driver: Option<(String, bool)>,
     perturb: Option<Perturb>,
     version: u64,
 }
@@ -107,6 +109,7 @@ enum Action {
     StepOnce,
     Ctrl(usize, f64),
     ZeroCtrl,
+    Driver(bool),
     Timestep(f64),
     Gravity(bool),
     Iterations(usize),
@@ -245,6 +248,10 @@ impl Studio {
             stats: g.stats,
             items: sb.items().to_vec(),
             ctrl: d.ctrl.clone(),
+            driver: sb
+                .controller
+                .as_ref()
+                .map(|c| (c.name(), sb.controller_on())),
             perturb: g.perturb,
             version: sb.version,
         }
@@ -363,6 +370,7 @@ impl Studio {
                         }
                     }
                     Action::ZeroCtrl => g.sb.data.ctrl.fill(0.0),
+                    Action::Driver(on) => g.sb.set_controller_on(on),
                     Action::Timestep(dt) => g.sb.edit_model(|m| m.timestep = dt),
                     Action::Gravity(on) => {
                         let g0 = self.gravity0;
@@ -465,29 +473,47 @@ impl Studio {
                 egui::CollapsingHeader::new(format!("Controls ({})", self.info.actuators.len()))
                     .default_open(self.info.actuators.len() <= 12)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("all to 0").clicked() {
-                                act.push(Action::ZeroCtrl);
-                            }
-                            if let Some(c) = &self.ctrl0
-                                && ui.button("starting values").clicked()
-                            {
-                                for (i, &v) in c.iter().enumerate() {
-                                    act.push(Action::Ctrl(i, v));
+                        // A controller (a trained policy) may be driving: then the sliders
+                        // show what it commands, and the person can take over.
+                        let driven = match &snap.driver {
+                            Some((name, on)) => {
+                                let mut drive = *on;
+                                if ui
+                                    .checkbox(&mut drive, format!("driven by {name}"))
+                                    .on_hover_text("off: the sliders are yours")
+                                    .changed()
+                                {
+                                    act.push(Action::Driver(drive));
                                 }
+                                *on
                             }
-                        });
-                        egui::Grid::new("ctrl").num_columns(2).show(ui, |ui| {
-                            for (i, (name, range)) in self.info.actuators.iter().enumerate() {
-                                let mut v = snap.ctrl.get(i).copied().unwrap_or(0.0);
-                                ui.label(name);
-                                // Wide enough for the value it has (no clamping on display).
-                                let (lo, hi) = (range[0].min(v), range[1].max(v));
-                                if ui.add(egui::Slider::new(&mut v, lo..=hi)).changed() {
-                                    act.push(Action::Ctrl(i, v));
+                            None => false,
+                        };
+                        ui.add_enabled_ui(!driven, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.button("all to 0").clicked() {
+                                    act.push(Action::ZeroCtrl);
                                 }
-                                ui.end_row();
-                            }
+                                if let Some(c) = &self.ctrl0
+                                    && ui.button("starting values").clicked()
+                                {
+                                    for (i, &v) in c.iter().enumerate() {
+                                        act.push(Action::Ctrl(i, v));
+                                    }
+                                }
+                            });
+                            egui::Grid::new("ctrl").num_columns(2).show(ui, |ui| {
+                                for (i, (name, range)) in self.info.actuators.iter().enumerate() {
+                                    let mut v = snap.ctrl.get(i).copied().unwrap_or(0.0);
+                                    ui.label(name);
+                                    // Wide enough for the value it has (no clamping on display).
+                                    let (lo, hi) = (range[0].min(v), range[1].max(v));
+                                    if ui.add(egui::Slider::new(&mut v, lo..=hi)).changed() {
+                                        act.push(Action::Ctrl(i, v));
+                                    }
+                                    ui.end_row();
+                                }
+                            });
                         });
                     });
             }
