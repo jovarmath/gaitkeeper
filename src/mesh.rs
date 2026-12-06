@@ -667,7 +667,7 @@ pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
         let hull = [1e-12, 1e-10, 1e-8, 1e-6]
             .into_iter()
             .find_map(|tol| quickhull(&pts, tol).ok())?;
-        let Some(h) = hull else { return None };
+        let h = hull?;
         let flat = flat_vertices(&pts, &h);
         if flat.is_empty() {
             return Some(h.into_iter().map(|f| f.map(|k| unique[k])).collect());
