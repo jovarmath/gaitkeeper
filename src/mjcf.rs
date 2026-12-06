@@ -165,6 +165,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         eulerseq: *b"xyz",
         autolimits: true,
         fitaabb: false,
+        xf: ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
         meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
         classes: HashMap::new(),
         meshes: HashMap::new(),
@@ -332,17 +333,21 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         }
     }
     for wb in sections("worldbody") {
-        for node in wb.children().filter(|n| n.is_element()) {
+        let mut items = Vec::new();
+        b.items(wb, "main", ([0.0; 3], [1.0, 0.0, 0.0, 0.0]), &mut items)?;
+        for (node, class, xf) in items {
+            b.xf = xf;
             match node.tag_name().name() {
-                "body" => b.body(&mut model, node, WORLD, [0.0; 3], "main", false)?,
-                "geom" => b.world_geom(&mut model, node)?,
-                "site" => b.site(&mut model, WORLD, node, "main", [0.0; 3])?,
-                "frame" | "replicate" => {
+                "body" => b.body(&mut model, node, WORLD, [0.0; 3], &class, false)?,
+                "geom" => b.world_geom(&mut model, node, &class)?,
+                "site" => b.site(&mut model, WORLD, node, &class, [0.0; 3])?,
+                "replicate" | "attach" => {
                     b.warn(format!("<{}> is not supported", node.tag_name().name()))
                 }
                 _ => {}
             }
         }
+        b.xf = ([0.0; 3], [1.0, 0.0, 0.0, 0.0]);
     }
 
     // ---- Contact pairs and exclusions ----
@@ -480,6 +485,9 @@ struct Builder<'a, 'o> {
     /// Fit primitives to meshes by their bounding box instead of their inertia box
     /// (`<compiler fitaabb>`).
     fitaabb: bool,
+    /// Pose of the `<frame>`s around the element being read, in its body's frame
+    /// (identity outside frames): applied to the element's own pose.
+    xf: (Vec3, Quat),
     meshdir: PathBuf,
     classes: HashMap<String, Class<'a>>,
     meshes: HashMap<String, MeshAsset>,
@@ -796,8 +804,16 @@ impl<'a> Builder<'a, '_> {
         if node.attribute("mocap") == Some("true") {
             self.warn(format!("body '{name}': mocap bodies are treated as fixed"));
         }
-        let pos = sub(self.vec(node, class, "pos", [0.0; 3])?, parent_shift);
-        let quat = self.orientation(node, class)?;
+        let (pos, quat) = self.placed(
+            self.vec(node, class, "pos", [0.0; 3])?,
+            self.orientation(node, class)?,
+        );
+        let pos = sub(pos, parent_shift);
+        let identity = ([0.0; 3], [1.0, 0.0, 0.0, 0.0]);
+        self.xf = identity;
+        // Geoms, sites and child bodies, also those inside <frame>s.
+        let mut items = Vec::new();
+        self.items(node, class, identity, &mut items)?;
 
         // Joints. Ours turn about the body origin, so a joint `pos` moves the body frame to
         // the joint; everything in the body is then given relative to the new origin.
@@ -826,7 +842,7 @@ impl<'a> Builder<'a, '_> {
         let shift = shift.unwrap_or([0.0; 3]);
         // A free body with nothing attached (a box, a ball) is an object others can touch.
         let is_free = kinds.contains(&JointKind::Free);
-        let is_object = is_free && !node.children().any(|n| n.has_tag_name("body"));
+        let is_object = is_free && !items.iter().any(|(n, _, _)| n.has_tag_name("body"));
         let moves = parent_moves || !kinds.is_empty();
 
         let mut desc = BodyDesc {
@@ -854,11 +870,13 @@ impl<'a> Builder<'a, '_> {
         } else {
             // Like MuJoCo: mass and inertia from the geoms (density 1000 by default).
             let mut parts = Vec::new();
-            for g in node.children().filter(|n| n.has_tag_name("geom")) {
-                if let Some(p) = self.geom_mass(g, class, shift, &name)? {
+            for (g, cl, xf) in items.iter().filter(|(n, _, _)| n.has_tag_name("geom")) {
+                self.xf = *xf;
+                if let Some(p) = self.geom_mass(*g, cl, shift, &name)? {
                     parts.push(p);
                 }
             }
+            self.xf = identity;
             combine_inertia(&parts, &mut desc);
         }
         if desc.mass < 0.0 || desc.inertia.iter().any(|&i| i < 0.0) {
@@ -887,19 +905,22 @@ impl<'a> Builder<'a, '_> {
             model.bodies.quat[body] = [1.0, 0.0, 0.0, 0.0];
         }
 
-        for g in node.children().filter(|n| n.has_tag_name("geom")) {
-            self.geom(model, body, g, class, shift, moves, is_object)?;
+        for (g, cl, xf) in items.iter().filter(|(n, _, _)| n.has_tag_name("geom")) {
+            self.xf = *xf;
+            self.geom(model, body, *g, cl, shift, moves, is_object)?;
         }
-        for c in node.children().filter(|n| n.is_element()) {
+        for (c, cl, xf) in &items {
+            self.xf = *xf;
             match c.tag_name().name() {
-                "body" => self.body(model, c, body, shift, class, moves)?,
-                "site" => self.site(model, body, c, class, shift)?,
-                "frame" | "replicate" | "attach" => {
+                "body" => self.body(model, *c, body, shift, cl, moves)?,
+                "site" => self.site(model, body, *c, cl, shift)?,
+                "replicate" | "attach" => {
                     self.warn(format!("<{}> is not supported", c.tag_name().name()))
                 }
                 _ => {}
             }
         }
+        self.xf = identity;
         Ok(())
     }
 
@@ -916,10 +937,8 @@ impl<'a> Builder<'a, '_> {
             return err(format!("geom condim {} (must be 1, 3, 4 or 6)", s.condim));
         }
         s.priority = self.num(g, class, "priority", 0.0)? as i32;
-        if let Some(v) = self.get(g, class, "solref") {
-            s.solref = <[f64; 2]>::try_from(nums(v)?)
-                .map_err(|_| MjcfError("geom solref needs 2 numbers".into()))?;
-        }
+        // As MuJoCo, fewer numbers than the array holds fill its start.
+        s.solref = self.params(g, class, "solref", s.solref)?;
         if let Some(v) = self.get(g, class, "solimp") {
             let v = nums(v)?;
             for (k, x) in v.into_iter().take(5).enumerate() {
@@ -1067,13 +1086,45 @@ impl<'a> Builder<'a, '_> {
             } else {
                 [1.0, 0.0, 0.0, 0.0]
             };
-            return Ok((size, sub(scale(add(a, b), 0.5), shift), quat));
+            let (pos, quat) = self.placed(scale(add(a, b), 0.5), quat);
+            return Ok((size, sub(pos, shift), quat));
         }
-        Ok((
-            size,
-            sub(self.vec(g, class, "pos", [0.0; 3])?, shift),
+        let (pos, quat) = self.placed(
+            self.vec(g, class, "pos", [0.0; 3])?,
             self.orientation(g, class)?,
-        ))
+        );
+        Ok((size, sub(pos, shift), quat))
+    }
+
+    /// A pose given inside the current `<frame>`s, in the body's frame.
+    fn placed(&self, pos: Vec3, quat: Quat) -> (Vec3, Quat) {
+        let (fp, fq) = self.xf;
+        (add(fp, quat_rotate(fq, pos)), quat_mul(fq, quat))
+    }
+
+    /// The element children of a body (or the world), looking through `<frame>`s: each
+    /// with its class (`childclass` of frames included) and the frames' pose.
+    fn items(
+        &self,
+        node: Node<'a, 'a>,
+        class: &str,
+        xf: (Vec3, Quat),
+        out: &mut Vec<(Node<'a, 'a>, String, (Vec3, Quat))>,
+    ) -> Result<()> {
+        for c in node.children().filter(|n| n.is_element()) {
+            if c.has_tag_name("frame") {
+                let class = c.attribute("childclass").unwrap_or(class);
+                let (p, q) = (
+                    self.vec(c, class, "pos", [0.0; 3])?,
+                    self.orientation(c, class)?,
+                );
+                let inner = (add(xf.0, quat_rotate(xf.1, p)), quat_mul(xf.1, q));
+                self.items(c, class, inner, out)?;
+            } else {
+                out.push((c, class.to_string(), xf));
+            }
+        }
+        Ok(())
     }
 
     /// As `geom_frame`, with a primitive given a `mesh` fitted to it as MuJoCo does
@@ -1431,17 +1482,17 @@ impl<'a> Builder<'a, '_> {
     }
 
     /// A geom directly in `<worldbody>`: the ground plane, or terrain.
-    fn world_geom(&mut self, model: &mut Model, g: Node<'a, 'a>) -> Result<()> {
-        let ty = self.get(g, "main", "type").unwrap_or("sphere");
+    fn world_geom(&mut self, model: &mut Model, g: Node<'a, 'a>, class: &str) -> Result<()> {
+        let ty = self.get(g, class, "type").unwrap_or("sphere");
         if ty == "plane" {
-            let (_, pos, quat) = self.geom_frame(g, "main", [0.0; 3])?;
+            let (_, pos, quat) = self.geom_frame(g, class, [0.0; 3])?;
             if quat_rotate(quat, [0.0, 0.0, 1.0])[2] < 1.0 - 1e-9 {
                 self.warn("tilted ground planes are not supported: using a flat one".into());
             }
             let mut ground = self.opts.contact;
             ground.height = pos[2];
-            ground.surface = self.surface(g, "main")?;
-            if self.get(g, "main", "friction").is_some() {
+            ground.surface = self.surface(g, class)?;
+            if self.get(g, class, "friction").is_some() {
                 ground.friction = ground.surface.friction[0];
             }
             if let Some(n) = g.attribute("name") {
@@ -1451,7 +1502,7 @@ impl<'a> Builder<'a, '_> {
             model.ground = Some(ground);
             return Ok(());
         }
-        self.geom(model, WORLD, g, "main", [0.0; 3], false, false)
+        self.geom(model, WORLD, g, class, [0.0; 3], false, false)
     }
 
     /// A `<site>` on `body` (pose relative to the body frame moved by `shift`).
@@ -1468,8 +1519,11 @@ impl<'a> Builder<'a, '_> {
             .attribute("name")
             .map(str::to_string)
             .unwrap_or_else(|| format!("site{}", model.sites.name.len()));
-        let pos = sub(self.vec(el, class, "pos", [0.0; 3])?, shift);
-        let quat = self.orientation(el, class)?;
+        let (pos, quat) = self.placed(
+            self.vec(el, class, "pos", [0.0; 3])?,
+            self.orientation(el, class)?,
+        );
+        let pos = sub(pos, shift);
         let shape = match self.get(el, class, "type").unwrap_or("sphere") {
             "capsule" => SiteShape::Capsule,
             "cylinder" => SiteShape::Cylinder,
@@ -1680,10 +1734,7 @@ impl<'a> Builder<'a, '_> {
                         p.friction[k] = v;
                     }
                 }
-                if let Some(v) = self.get(el, class, "solref") {
-                    p.solref = <[f64; 2]>::try_from(nums(v)?)
-                        .map_err(|_| MjcfError("pair solref needs 2 numbers".into()))?;
-                }
+                p.solref = self.params(el, class, "solref", p.solref)?;
                 if let Some(v) = self.get(el, class, "solimp") {
                     for (k, x) in nums(v)?.into_iter().take(5).enumerate() {
                         p.solimp[k] = x;

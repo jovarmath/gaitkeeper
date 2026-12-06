@@ -1,0 +1,38 @@
+<!-- <frame>: nested and rotated frames, in bodies and in the world, with childclass;
+     geoms inside them (fromto, inertia from geoms), a body and a site.
+     Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="frames">
+  <option timestep="0.002"/>
+  <default>
+    <default class="red">
+      <geom type="box" size="0.03 0.02 0.01" density="2000" pos="0.01 0 0"/>
+    </default>
+  </default>
+  <worldbody>
+    <geom type="plane" size="2 2 0.1"/>
+    <frame pos="0.5 0 0.05" euler="0 0 30">
+      <geom type="box" size="0.1 0.05 0.05" pos="0.1 0 0"/>
+      <site name="anchor" pos="0.2 0.1 0.4"/>
+    </frame>
+    <body pos="0 0 0.12">
+      <freejoint/>
+      <geom type="box" size="0.08 0.05 0.03"/>
+      <frame pos="0.08 0 0" euler="0 20 10" childclass="red">
+        <geom/>
+        <frame pos="0 0.03 0" quat="0.9 0.1 0.3 0.2">
+          <geom class="main" type="capsule" fromto="0 0 0 0.1 0.02 -0.05" size="0.015"/>
+          <body pos="0.1 0.02 -0.05" euler="10 0 0">
+            <joint type="hinge" axis="0 1 0"/>
+            <geom type="sphere" size="0.03" pos="0 0 -0.03"/>
+            <frame euler="30 0 0">
+              <site name="tip" pos="0 0.05 -0.06"/>
+            </frame>
+          </body>
+        </frame>
+      </frame>
+    </body>
+  </worldbody>
+  <equality>
+    <connect site1="tip" site2="anchor" solref="0.2 1"/>
+  </equality>
+</mujoco>

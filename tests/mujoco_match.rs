@@ -295,6 +295,12 @@ fn solver_capped_matches_mujoco() {
     check_contact_until("solver_capped", 1e-10, 100);
 }
 
+/// `<frame>`: nested, rotated, with childclass, in bodies and in the world.
+#[test]
+fn frames_match_mujoco() {
+    check_contact("frames", 1e-8);
+}
+
 /// Connect and weld between sites (rotated and off-centre, and to a world site).
 #[test]
 fn equality_sites_match_mujoco() {
