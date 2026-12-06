@@ -56,12 +56,13 @@ pub fn fwd_position(model: &Model, data: &mut Data) {
                 JointKind::Hinge => {
                     let axis = quat_rotate(quat, j.axis[jnt]);
                     data.cdof[da] = motion_about_point(axis, pos);
-                    quat = quat_mul(quat, quat_from_axis_angle(j.axis[jnt], q[qa]));
+                    let angle = q[qa] - j.reference[jnt];
+                    quat = quat_mul(quat, quat_from_axis_angle(j.axis[jnt], angle));
                 }
                 JointKind::Slide => {
                     let axis = quat_rotate(quat, j.axis[jnt]);
                     data.cdof[da] = [0.0, 0.0, 0.0, axis[0], axis[1], axis[2]];
-                    pos = add(pos, scale(axis, q[qa]));
+                    pos = add(pos, scale(axis, q[qa] - j.reference[jnt]));
                 }
             }
         }

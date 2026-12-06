@@ -323,6 +323,12 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// Joint `ref`: bodies turn (or slide) by `qpos − ref`, and the model starts at `ref`.
+#[test]
+fn joint_ref_matches_mujoco() {
+    check_contact("joint_ref", 1e-8);
+}
+
 /// Several top-level `<default>` sections merge into the main class.
 #[test]
 fn default_merge_matches_mujoco() {

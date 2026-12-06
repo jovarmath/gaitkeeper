@@ -1057,9 +1057,10 @@ impl<'a> Builder<'a, '_> {
         );
         model.set_joint_damping(jnt, self.num(j, class, "damping", 0.0)?);
         model.set_joint_armature(jnt, self.num(j, class, "armature", 0.0)?);
-        if self.num(j, class, "ref", 0.0)? != 0.0 {
-            self.warn("joint ref is ignored".into());
-        }
+        // The joint's value in the pose as built; the model starts there.
+        let reference = unit * self.num(j, class, "ref", 0.0)?;
+        model.joints.reference[jnt] = reference;
+        model.qpos0[model.joints.qpos_adr[jnt]] = reference;
         let actfrcrange = match self.get(j, class, "actuatorfrcrange") {
             Some(r) => {
                 let limited = match self.get(j, class, "actuatorfrclimited") {

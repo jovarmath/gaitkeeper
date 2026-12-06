@@ -90,6 +90,9 @@ pub struct Joints {
     pub stiffness: Vec<f64>,
     /// Where a hinge's or slide's spring is relaxed (MuJoCo's `springref`).
     pub springref: Vec<f64>,
+    /// The value of a hinge or slide at which its body sits as built (MuJoCo's joint
+    /// `ref`): the body turns by `qpos − ref`. 0 by default.
+    pub reference: Vec<f64>,
 }
 
 /// MuJoCo's defaults for `solref` and `solimp`.
@@ -927,6 +930,7 @@ impl Model {
         self.joints.friction_solimp.push(SOLIMP);
         self.joints.stiffness.push(0.0);
         self.joints.springref.push(0.0);
+        self.joints.reference.push(0.0);
         self.joints.kind.push(kind);
         self.joints.body.push(body);
         // This joints value starts where the previous joint ended.
