@@ -6,6 +6,13 @@ controller and run it on hardware.
 
 Read in order; each chapter builds on the one before.
 
+To see the end result first, run a robot: a quadruped trotting with a trained policy, in
+pure Rust (`examples/run_robot.rs`):
+
+```text
+cargo run --release --example run_robot
+```
+
 | | Chapter | You learn |
 |---|---|---|
 | 1 | [Your first simulation](01-first-simulation.md) | `Model` and `Data`, bodies and joints, stepping, motors, sensors |
