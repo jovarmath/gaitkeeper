@@ -700,7 +700,14 @@ pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
 /// Hull vertices that are no corner: their faces' normals all lie in one or two planes
 /// (all at right angles to one direction), so the vertex sits inside a face or on an edge.
 fn flat_vertices(p: &[Vec3], hull: &[[usize; 3]]) -> HashSet<usize> {
-    let mut normals: HashMap<usize, Vec<Vec3>> = HashMap::new();
+    // Like qhull's roundoff merging: lengths are judged against the mesh's size.
+    let size = p
+        .iter()
+        .flatten()
+        .fold(0.0f64, |m, x| m.max(x.abs()))
+        .max(1e-300);
+    let eps = FLAT_REL * size;
+    let mut around: HashMap<usize, Vec<(Vec3, [usize; 3])>> = HashMap::new();
     for f in hull {
         let (a, b, c) = (p[f[0]], p[f[1]], p[f[2]]);
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -711,31 +718,38 @@ fn flat_vertices(p: &[Vec3], hull: &[[usize; 3]]) -> HashSet<usize> {
             continue;
         }
         for &v in f {
-            normals.entry(v).or_default().push(n.map(|x| x / l));
+            around.entry(v).or_default().push((n.map(|x| x / l), *f));
         }
     }
-    const TOL: f64 = 1e-6;
     let mut out = HashSet::new();
-    for (v, ns) in normals {
-        // The most different pair of normals spans the plane they would share.
-        let mut axis = [0.0; 3];
-        let mut best = 0.0;
-        for i in 0..ns.len() {
-            for j in i + 1..ns.len() {
-                let c = cross3(ns[i], ns[j]);
-                let l = dot3(c, c).sqrt();
+    for (v, fs) in around {
+        // Lies in one of two planes through `v`: those of the most different pair of
+        // facets. One plane: inside a flat face; two: on a straight edge between faces.
+        let off = |n: Vec3, u: usize| {
+            let d = [p[u][0] - p[v][0], p[u][1] - p[v][1], p[u][2] - p[v][2]];
+            dot3(n, d).abs()
+        };
+        let (mut n1, mut n2, mut best) = (fs[0].0, fs[0].0, -1.0);
+        for i in 0..fs.len() {
+            for j in i + 1..fs.len() {
+                let c = cross3(fs[i].0, fs[j].0);
+                let l = dot3(c, c);
                 if l > best {
-                    best = l;
-                    axis = c.map(|x| x / l);
+                    (n1, n2, best) = (fs[i].0, fs[j].0, l);
                 }
             }
         }
-        if best < TOL || ns.iter().all(|n| dot3(*n, axis).abs() < TOL) {
+        let on = |n: Vec3, f: &[usize; 3]| f.iter().all(|&u| off(n, u) <= eps);
+        if fs.iter().all(|(_, f)| on(n1, f) || on(n2, f)) {
             out.insert(v);
         }
     }
     out
 }
+
+/// Distance, relative to the mesh's largest coordinate, within which hull corners count
+/// as lying in one plane (qhull's merging of coplanar facets).
+const FLAT_REL: f64 = 1e-12;
 
 fn cross3(a: Vec3, b: Vec3) -> Vec3 {
     [
@@ -1141,6 +1155,33 @@ mod tests {
             [4, 0, 1],
         ];
         assert_eq!(flat_vertices(&p, &faces), HashSet::from([5]));
+    }
+
+    /// Flatness is a distance relative to the mesh's size, as qhull's: a pyramid's base
+    /// centre raised 1e-8 is a corner (its facets tilt by only 1e-8 rad), raised 1e-14 not.
+    #[test]
+    fn flatness_is_a_relative_distance() {
+        for (h, flat) in [(1e-8, false), (1e-14, true)] {
+            let p = [
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, h], // base centre, pushed out of the base
+            ];
+            let faces = [
+                [5, 1, 0],
+                [5, 2, 1],
+                [5, 3, 2],
+                [5, 0, 3],
+                [4, 0, 1],
+                [4, 1, 2],
+                [4, 2, 3],
+                [4, 3, 0],
+            ];
+            assert_eq!(flat_vertices(&p, &faces).contains(&5), flat, "raised {h}");
+        }
     }
 
     /// Points along edges and inside faces are no corners, and repeated points count once
