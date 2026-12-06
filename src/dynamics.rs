@@ -441,12 +441,13 @@ pub(crate) fn factor_ld(model: &Model, h: &mut [f64]) {
     let nv = model.nv();
     let parent = &model.dof_parent;
 
-    // Eliminate from the leaves upward: each DOF only touches its ancestors.
+    // Eliminate from the leaves upward: each DOF only touches its ancestors. A pivot
+    // below 1e-15 (not positive definite: a massless body on a joint, or damping that
+    // feeds energy in) is clamped there, as MuJoCo's `mj_factorI` does.
     for k in (0..nv).rev() {
-        assert!(
-            h[k * nv + k] > 0.0,
-            "mass matrix is not positive definite (a body with zero mass/inertia on a joint?)"
-        );
+        if h[k * nv + k] < 1e-15 || h[k * nv + k].is_nan() {
+            h[k * nv + k] = 1e-15;
+        }
         let mut i = parent[k];
         while let Some(ii) = i {
             let a = h[k * nv + ii] / h[k * nv + k];

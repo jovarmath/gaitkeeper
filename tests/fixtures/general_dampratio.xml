@@ -1,0 +1,20 @@
+<!-- A position-like <general> (gainprm = -biasprm[1]) with a positive biasprm[2]: a
+     damping ratio, as <position dampratio>; and one with a negative (plain kv).
+     Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="general_dampratio">
+  <option timestep="0.002" integrator="implicitfast"/>
+  <worldbody>
+    <body pos="0 0 1">
+      <joint name="a" type="hinge" axis="0 1 0" armature="0.01"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+      <body pos="0.3 0 0">
+        <joint name="b" type="hinge" axis="0 1 0" armature="0.001"/>
+        <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <general joint="a" ctrlrange="-1 1" gainprm="20" biastype="affine" biasprm="0 -20 0.9"/>
+    <general joint="b" ctrlrange="-1 1" gainprm="5" biastype="affine" biasprm="0 -5 -0.1"/>
+  </actuator>
+</mujoco>

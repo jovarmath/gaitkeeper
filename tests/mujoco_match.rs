@@ -46,7 +46,9 @@ fn rel_err(ours: &[f64], theirs: &[f64]) -> f64 {
     let size = theirs.iter().fold(1.0f64, |m, x| m.max(x.abs()));
     ours.iter()
         .zip(theirs)
+        // NaN (a blown-up state) is no match: f64::max would skip it.
         .map(|(a, b)| (a - b).abs())
+        .map(|d| if d.is_nan() { f64::INFINITY } else { d })
         .fold(0.0, f64::max)
         / size
 }
@@ -299,6 +301,12 @@ fn solver_capped_matches_mujoco() {
 #[test]
 fn frames_match_mujoco() {
     check_contact("frames", 1e-8);
+}
+
+/// A position-like `<general>` with a positive `biasprm[2]`: a damping ratio.
+#[test]
+fn general_dampratio_matches_mujoco() {
+    check_contact("general_dampratio", 1e-8);
 }
 
 /// Connect and weld between sites (rotated and off-centre, and to a world site).

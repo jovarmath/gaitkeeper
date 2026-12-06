@@ -649,9 +649,23 @@ fn eig3(mat: &[f64; 9], reltol: f64) -> (Vec3, [f64; 4]) {
 /// the points have no volume. Incremental (quickhull-style): points within a small
 /// tolerance of a face are inside.
 pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
+    // Rounding can make the faces a point sees inconsistent (nearly coplanar points, often
+    // from single-precision mesh files): then again, treating points closer to a face
+    // than a larger tolerance as on it.
+    for tol in [1e-12, 1e-10, 1e-8, 1e-6] {
+        if let Ok(hull) = quickhull(p, tol) {
+            return hull;
+        }
+    }
+    None
+}
+
+/// Quickhull, with points within `tol` (relative to the extent) of a face taken as on it;
+/// `Err` if rounding left the hull inconsistent.
+fn quickhull(p: &[Vec3], tol: f64) -> std::result::Result<Option<Vec<[usize; 3]>>, ()> {
     let n = p.len();
     if n < 4 {
-        return None;
+        return Ok(None);
     }
     let sub = |a: Vec3, b: Vec3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let cross = |a: Vec3, b: Vec3| {
@@ -667,34 +681,42 @@ pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
         .flat_map(|v| v.iter())
         .fold(0.0f64, |m, x| m.max(x.abs()))
         .max(MINVAL);
-    let eps = 1e-12 * extent;
+    let eps = tol * extent;
 
     // Starting tetrahedron: extreme along x, farthest from it, from that line, that plane.
-    let i0 = (0..n).min_by(|&a, &b| p[a][0].total_cmp(&p[b][0]))?;
-    let i1 = (0..n).max_by(|&a, &b| {
-        let (da, db) = (sub(p[a], p[i0]), sub(p[b], p[i0]));
-        dot(da, da).total_cmp(&dot(db, db))
-    })?;
+    let Some(i0) = (0..n).min_by(|&a, &b| p[a][0].total_cmp(&p[b][0])) else {
+        return Ok(None);
+    };
+    let i1 = (0..n)
+        .max_by(|&a, &b| {
+            let (da, db) = (sub(p[a], p[i0]), sub(p[b], p[i0]));
+            dot(da, da).total_cmp(&dot(db, db))
+        })
+        .unwrap_or(i0);
     let line = sub(p[i1], p[i0]);
     if dot(line, line).sqrt() <= eps {
-        return None;
+        return Ok(None);
     }
-    let i2 = (0..n).max_by(|&a, &b| {
-        let (ca, cb) = (cross(line, sub(p[a], p[i0])), cross(line, sub(p[b], p[i0])));
-        dot(ca, ca).total_cmp(&dot(cb, cb))
-    })?;
+    let i2 = (0..n)
+        .max_by(|&a, &b| {
+            let (ca, cb) = (cross(line, sub(p[a], p[i0])), cross(line, sub(p[b], p[i0])));
+            dot(ca, ca).total_cmp(&dot(cb, cb))
+        })
+        .unwrap_or(i0);
     let nrm = cross(line, sub(p[i2], p[i0]));
     if dot(nrm, nrm).sqrt() <= eps * dot(line, line).sqrt() {
-        return None;
+        return Ok(None);
     }
-    let i3 = (0..n).max_by(|&a, &b| {
-        dot(nrm, sub(p[a], p[i0]))
-            .abs()
-            .total_cmp(&dot(nrm, sub(p[b], p[i0])).abs())
-    })?;
+    let i3 = (0..n)
+        .max_by(|&a, &b| {
+            dot(nrm, sub(p[a], p[i0]))
+                .abs()
+                .total_cmp(&dot(nrm, sub(p[b], p[i0])).abs())
+        })
+        .unwrap_or(i0);
     let h3 = dot(nrm, sub(p[i3], p[i0]));
     if h3.abs() <= eps * dot(nrm, nrm).sqrt() {
-        return None;
+        return Ok(None);
     }
 
     struct Face {
@@ -771,7 +793,7 @@ pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
             let v = faces[visible[k]].v;
             for e in 0..3 {
                 let (a, b) = (v[e], v[(e + 1) % 3]);
-                let nb = edge_face[&(b, a)];
+                let nb = *edge_face.get(&(b, a)).ok_or(())?;
                 if seen.contains(&nb) {
                     continue;
                 }
@@ -785,7 +807,23 @@ pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
             k += 1;
         }
         // A horizon edge whose neighbour turned visible later is not on the horizon.
+        if horizon
+            .iter()
+            .any(|&(a, b)| !edge_face.contains_key(&(b, a)))
+        {
+            return Err(());
+        }
         horizon.retain(|&(a, b)| !seen.contains(&edge_face[&(b, a)]));
+        // The horizon must be one loop: each vertex starts one edge and ends one.
+        let mut starts: HashMap<usize, i32> = HashMap::new();
+        for &(a, b) in &horizon {
+            *starts.entry(a).or_default() += 1;
+            *starts.entry(b).or_default() -= 1;
+        }
+        let firsts: HashSet<usize> = horizon.iter().map(|e| e.0).collect();
+        if firsts.len() != horizon.len() || starts.values().any(|&c| c != 0) {
+            return Err(());
+        }
         let mut orphans = Vec::new();
         for &i in &visible {
             let v = faces[i].v;
@@ -819,7 +857,16 @@ pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
         }
         pending.extend(first_new..faces.len());
     }
-    Some(faces.into_iter().filter(|f| f.alive).map(|f| f.v).collect())
+    let hull: Vec<[usize; 3]> = faces.into_iter().filter(|f| f.alive).map(|f| f.v).collect();
+    // Closed: every edge has its twin.
+    let edges: HashSet<(usize, usize)> = hull
+        .iter()
+        .flat_map(|v| (0..3).map(move |k| (v[k], v[(k + 1) % 3])))
+        .collect();
+    if edges.len() != 3 * hull.len() || edges.iter().any(|&(a, b)| !edges.contains(&(b, a))) {
+        return Err(());
+    }
+    Ok(Some(hull))
 }
 
 // ---- Polygons: coplanar hull triangles merged (MuJoCo's MeshPolygon) ----
@@ -980,6 +1027,55 @@ mod tests {
             }
         }
         v
+    }
+
+    /// Grids on a rotated cube's faces, rounded to single precision as mesh files are:
+    /// thousands of nearly coplanar points. The hull must come out closed and holding them.
+    #[test]
+    fn hull_of_nearly_coplanar_points_is_closed() {
+        let q = crate::math::quat_normalize([0.9, 0.2, -0.3, 0.25]);
+        let mut pts = Vec::new();
+        let k = 25;
+        for face in 0..6 {
+            for i in 0..=k {
+                for j in 0..=k {
+                    let (u, v) = (i as f64 / k as f64 - 0.5, j as f64 / k as f64 - 0.5);
+                    let s = if face % 2 == 0 { 0.5 } else { -0.5 };
+                    let p = match face / 2 {
+                        0 => [s, u, v],
+                        1 => [u, s, v],
+                        _ => [u, v, s],
+                    };
+                    let r = crate::math::quat_rotate(q, p);
+                    pts.push(r.map(|x| x as f32 as f64));
+                }
+            }
+        }
+        let hull = convex_hull(&pts).expect("a hull");
+        let edges: HashSet<(usize, usize)> = hull
+            .iter()
+            .flat_map(|v| (0..3).map(move |k| (v[k], v[(k + 1) % 3])))
+            .collect();
+        assert_eq!(edges.len(), 3 * hull.len());
+        assert!(edges.iter().all(|&(a, b)| edges.contains(&(b, a))));
+        // The unit cube's volume.
+        let mut volume = 0.0;
+        for f in &hull {
+            let (a, b, c) = (pts[f[0]], pts[f[1]], pts[f[2]]);
+            volume += crate::math::dot(a, crate::math::cross(b, c)) / 6.0;
+            // Well-shaped faces hold every point behind them.
+            let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = crate::math::cross(e1, e2);
+            let l = crate::math::dot(n, n).sqrt();
+            if l > 1e-3 {
+                for p in &pts {
+                    let d = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+                    assert!(crate::math::dot(n, d) / l < 1e-6);
+                }
+            }
+        }
+        assert!((volume - 1.0).abs() < 1e-6, "volume {volume}");
     }
 
     #[test]

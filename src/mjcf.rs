@@ -2079,6 +2079,12 @@ impl<'a> Builder<'a, '_> {
                         };
                         if bt == "affine" {
                             desc.bias = [biasprm[0], biasprm[1], biasprm[2]];
+                            // A position-like actuator's positive biasprm[2] is a damping
+                            // ratio, as <position dampratio> (MuJoCo's setDampRatio).
+                            if gainprm[0] == -biasprm[1] && biasprm[2] > 0.0 {
+                                dampratio = Some(biasprm[2]);
+                                desc.bias[2] = 0.0;
+                            }
                         }
                     }
                     _ => {
