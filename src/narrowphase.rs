@@ -144,7 +144,7 @@ pub fn col(m: &Mat3, k: usize) -> Vec3 {
     [m[k], m[3 + k], m[6 + k]]
 }
 
-fn mat_vec(m: &Mat3, v: Vec3) -> Vec3 {
+pub(crate) fn mat_vec(m: &Mat3, v: Vec3) -> Vec3 {
     [
         m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
         m[3] * v[0] + m[4] * v[1] + m[5] * v[2],

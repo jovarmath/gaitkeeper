@@ -674,13 +674,29 @@ fn broadphase(shapes: &[Shape], filter: &PairFilter) -> Vec<(usize, usize)> {
     for (i, s) in shapes.iter().enumerate() {
         match &s.prim {
             Some(p) if !matches!(p.kind, Kind::Plane | Kind::HField) => {
-                boxes.push((i, p.pos, s.rb + s.surface.margin + s.surface.gap));
+                // World box around the shape's own box (else its bounding sphere), widened
+                // by its margin and gap.
+                let w = s.surface.margin + s.surface.gap;
+                let (c, h) = match p.obb() {
+                    Some((c, h)) => {
+                        let m = &p.mat;
+                        let c = add(p.pos, narrowphase::mat_vec(m, c));
+                        let h: Vec3 = std::array::from_fn(|r| {
+                            m[3 * r].abs() * h[0]
+                                + m[3 * r + 1].abs() * h[1]
+                                + m[3 * r + 2].abs() * h[2]
+                        });
+                        (c, h.map(|x| x * (1.0 + 1e-12) + w))
+                    }
+                    None => (p.pos, [s.rb + w; 3]),
+                };
+                boxes.push((i, c, h));
             }
             _ => unbounded.push(i),
         }
     }
-    // Sweep along the axis the shapes spread most along (the bounds are cubes, so any
-    // axis finds the same pairs), testing the other two.
+    // Sweep along the axis the shapes spread most along (any axis finds the same pairs),
+    // testing the other two.
     let spread = |k: usize| {
         let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for b in &boxes {
@@ -693,7 +709,7 @@ fn broadphase(shapes: &[Shape], filter: &PairFilter) -> Vec<(usize, usize)> {
         .max_by(|&a, &b| spread(a).total_cmp(&spread(b)))
         .unwrap_or(0);
     let (o1, o2) = ((ax + 1) % 3, (ax + 2) % 3);
-    boxes.sort_unstable_by(|a, b| (a.1[ax] - a.2).total_cmp(&(b.1[ax] - b.2)));
+    boxes.sort_unstable_by(|a, b| (a.1[ax] - a.2[ax]).total_cmp(&(b.1[ax] - b.2[ax])));
     // Found pairs as bits (row: the lower index), read back in the order of the all-pairs
     // loop, which MuJoCo's contact order follows.
     let n = shapes.len();
@@ -704,12 +720,14 @@ fn broadphase(shapes: &[Shape], filter: &PairFilter) -> Vec<(usize, usize)> {
         bits[lo * words + hi / 64] |= 1 << (hi % 64);
     };
     for (a, &(i, ci, ri)) in boxes.iter().enumerate() {
-        let hi = ci[ax] + ri;
+        let hi = ci[ax] + ri[ax];
         for &(j, cj, rj) in &boxes[a + 1..] {
-            if cj[ax] - rj > hi {
+            if cj[ax] - rj[ax] > hi {
                 break;
             }
-            if (ci[o1] - cj[o1]).abs() <= ri + rj && (ci[o2] - cj[o2]).abs() <= ri + rj {
+            if (ci[o1] - cj[o1]).abs() <= ri[o1] + rj[o1]
+                && (ci[o2] - cj[o2]).abs() <= ri[o2] + rj[o2]
+            {
                 set(i, j);
             }
         }
