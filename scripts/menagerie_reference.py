@@ -50,7 +50,18 @@ def reference(m):
         act=d.act.tolist(),
     )
     mujoco.mj_forward(m, d)
-    first = dict(qacc=d.qacc.tolist(), nefc=int(d.nefc), ncon=int(d.ncon))
+    first = dict(
+        qacc=d.qacc.tolist(),
+        nefc=int(d.nefc),
+        ncon=int(d.ncon),
+        # Each term, so a mismatch can be traced to one part of the physics.
+        qM_diag=[d.M[m.M_rowadr[i] + m.M_rownnz[i] - 1] for i in range(m.nv)],
+        qfrc_bias=d.qfrc_bias.tolist(),
+        qfrc_passive=d.qfrc_passive.tolist(),
+        qfrc_actuator=d.qfrc_actuator.tolist(),
+        qfrc_constraint=d.qfrc_constraint.tolist(),
+        efc_type=d.efc_type.tolist(),
+    )
     checkpoints = []
     for k in range(1, CHECKPOINTS[-1] + 1):
         mujoco.mj_step(m, d)

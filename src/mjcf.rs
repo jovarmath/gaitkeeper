@@ -842,6 +842,10 @@ impl<'a> Builder<'a, '_> {
             return err(format!("body '{name}': negative mass or inertia"));
         }
         let body = model.add_body(&name, parent, desc);
+        model.bodies.gravcomp[body] = match node.attribute("gravcomp") {
+            Some(v) => parse_num(v)?,
+            None => 0.0,
+        };
 
         for (&j, &kind) in joints.iter().zip(&kinds) {
             self.joint(model, body, j, kind, class, &name)?;
@@ -967,7 +971,22 @@ impl<'a> Builder<'a, '_> {
         if self.num(j, class, "ref", 0.0)? != 0.0 {
             self.warn("joint ref is ignored".into());
         }
+        let actfrcrange = match self.get(j, class, "actuatorfrcrange") {
+            Some(r) => {
+                let limited = match self.get(j, class, "actuatorfrclimited") {
+                    Some("true") => true,
+                    Some("false") => false,
+                    _ => self.autolimits,
+                };
+                let [lo, hi] = <[f64; 2]>::try_from(nums(r)?)
+                    .map_err(|_| MjcfError("joint actuatorfrcrange needs 2 numbers".into()))?;
+                (limited && lo < hi).then_some([lo, hi])
+            }
+            None => None,
+        };
         let jj = &mut model.joints;
+        jj.actfrcrange[jnt] = actfrcrange;
+        jj.actgravcomp[jnt] = self.get(j, class, "actuatorgravcomp") == Some("true");
         jj.frictionloss[jnt] = self.num(j, class, "frictionloss", 0.0)?;
         jj.limit_margin[jnt] = self.num(j, class, "margin", 0.0)?;
         jj.limit_solref[jnt] = self.params(j, class, "solreflimit", crate::model::SOLREF)?;

@@ -78,6 +78,19 @@ pub fn actuation(model: &Model, data: &mut Data) {
             }
         }
     }
+    // Gravity compensation through the actuators, then the joints' total force limits.
+    let j = &model.joints;
+    for jnt in 0..model.njoints() {
+        let d = j.dof_adr[jnt];
+        if j.actgravcomp[jnt] {
+            for k in d..d + j.kind[jnt].nv() {
+                data.qfrc_actuator[k] += data.qfrc_gravcomp[k];
+            }
+        }
+        if let Some([lo, hi]) = j.actfrcrange[jnt] {
+            data.qfrc_actuator[d] = data.qfrc_actuator[d].clamp(lo, hi);
+        }
+    }
 }
 
 /// `ctrl` clamped to each `ctrlrange`; all zero if any is NaN or infinite (as MuJoCo).

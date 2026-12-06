@@ -1,0 +1,29 @@
+<!-- Gravity compensation (body gravcomp, full and partial; through the actuators with
+     actuatorgravcomp) and joint actuatorfrcrange. Checked against MuJoCo by
+     tests/mujoco_match.rs. -->
+<mujoco model="gravcomp">
+  <option timestep="0.002" integrator="implicitfast"/>
+  <worldbody>
+    <body pos="0 0 1" gravcomp="1">
+      <joint name="j1" type="hinge" axis="0 1 0" damping="0.1"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03"/>
+      <body pos="0.3 0 0" gravcomp="0.5">
+        <joint name="j2" type="hinge" axis="0 1 0" actuatorgravcomp="true"
+               actuatorfrcrange="-0.3 0.3"/>
+        <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.025"/>
+        <body pos="0.25 0 0" gravcomp="1">
+          <joint name="j3" type="ball"/>
+          <geom type="box" size="0.03 0.04 0.05" pos="0.05 0 0"/>
+        </body>
+      </body>
+    </body>
+    <body pos="1 0 1" gravcomp="0.8">
+      <freejoint/>
+      <geom type="box" size="0.05 0.05 0.05"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="j1" gear="2"/>
+    <position joint="j2" kp="5"/>
+  </actuator>
+</mujoco>

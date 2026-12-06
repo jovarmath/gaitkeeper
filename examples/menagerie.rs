@@ -162,9 +162,44 @@ fn run(root: &str, rec: &Value, name: &str) -> Row {
     set(&mut data);
     forward(&model, &mut data);
     row.qacc = rel_err(&data.qacc, &vec(&rec["first"]["qacc"])); // for information
-    let nefc = rec["first"]["nefc"].as_u64().unwrap() as usize;
+    let first = &rec["first"];
+    let nefc = first["nefc"].as_u64().unwrap() as usize;
     if data.efc.len() != nefc {
         row.note = format!("{} constraint rows, MuJoCo {nefc}", data.efc.len());
+    }
+    // The first term that disagrees at the start, in the order they are computed.
+    let nv = model.nv();
+    let qm_diag: Vec<f64> = (0..nv).map(|i| data.qm[i * nv + i]).collect();
+    for (key, ours) in [
+        ("qM_diag", &qm_diag),
+        ("qfrc_bias", &data.qfrc_bias),
+        ("qfrc_passive", &data.qfrc_passive),
+        ("qfrc_actuator", &data.qfrc_actuator),
+        ("qfrc_constraint", &data.qfrc_contact),
+    ] {
+        if let Some(v) = first.get(key) {
+            let e = rel_err(ours, &vec(v));
+            if e > 1e-8 {
+                let worst = (0..nv)
+                    .max_by(|&a, &b| {
+                        let d = |i: usize| (ours[i] - v[i].as_f64().unwrap()).abs();
+                        d(a).total_cmp(&d(b))
+                    })
+                    .unwrap_or(0);
+                let dof_joint = (0..model.njoints())
+                    .find(|&j| {
+                        let a = model.joints.dof_adr[j];
+                        (a..a + model.joints.kind[j].nv()).contains(&worst)
+                    })
+                    .map(|j| model.joints.name[j].clone())
+                    .unwrap_or_default();
+                row.note = format!(
+                    "{key} differs by {e:.0e} (worst at DOF {worst}, joint '{dof_joint}') {}",
+                    row.note
+                );
+                break;
+            }
+        }
     }
     set(&mut data);
     let mut done = 0;

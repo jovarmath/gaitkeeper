@@ -68,6 +68,11 @@ impl GpuBatch {
         if matches!(model.solver, crate::Solver::Constraint(o) if o.noslip_iterations > 0) {
             return Err("noslip is CPU only".into());
         }
+        if model.bodies.gravcomp.iter().any(|&c| c != 0.0)
+            || model.joints.actfrcrange.iter().any(Option::is_some)
+        {
+            return Err("gravity compensation and joint actuator force limits are CPU only".into());
+        }
         if model.fluid.is_on() {
             return Err("fluid forces are CPU only".into());
         }

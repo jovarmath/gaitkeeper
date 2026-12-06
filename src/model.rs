@@ -46,6 +46,10 @@ pub struct Bodies {
     /// First DOF of each body; its DOFs are `dof_adr..dof_adr + dof_num`.
     pub dof_adr: Vec<usize>,
     pub dof_num: Vec<usize>,
+    /// Gravity compensation (MuJoCo's `gravcomp`): this fraction of the body's weight is
+    /// cancelled by a force at its centre of mass (1 = floats; 0 by default). Goes into
+    /// `qfrc_passive`, or `qfrc_actuator` for joints with `actgravcomp`.
+    pub gravcomp: Vec<f64>,
 }
 
 #[derive(Debug, PartialEq, Clone, Default)]
@@ -65,6 +69,12 @@ pub struct Joints {
     pub limit_solref: Vec<[f64; 2]>,
     pub limit_solimp: Vec<[f64; 5]>,
     pub limit_margin: Vec<f64>,
+    /// Gravity compensation reaches this joint through its actuators (MuJoCo's
+    /// `actuatorgravcomp`): in `qfrc_actuator`, within `actfrcrange`, not `qfrc_passive`.
+    pub actgravcomp: Vec<bool>,
+    /// Limit on the total actuator force at this joint (MuJoCo's `actuatorfrcrange`,
+    /// applied to its first DOF).
+    pub actfrcrange: Vec<Option<[f64; 2]>>,
     /// Constraint solver: dry friction in the joint (N·m), MuJoCo's `frictionloss`, and
     /// how it is enforced (`solreffriction`, `solimpfriction`).
     pub frictionloss: Vec<f64>,
@@ -848,6 +858,8 @@ impl Model {
         self.joints.limit_solref.push(SOLREF);
         self.joints.limit_solimp.push(SOLIMP);
         self.joints.limit_margin.push(0.0);
+        self.joints.actgravcomp.push(false);
+        self.joints.actfrcrange.push(None);
         self.joints.frictionloss.push(0.0);
         self.joints.friction_solref.push(SOLREF);
         self.joints.friction_solimp.push(SOLIMP);
@@ -1286,6 +1298,7 @@ impl Model {
         self.bodies.jnt_num.push(0);
         self.bodies.dof_adr.push(0);
         self.bodies.dof_num.push(0);
+        self.bodies.gravcomp.push(0.0);
     }
 }
 

@@ -271,6 +271,13 @@ fn mesh_fit_aabb_matches_mujoco() {
     check_contact("mesh_fit_aabb", 1e-8);
 }
 
+/// Gravity compensation (passive and through actuators, partial and on a free body) and
+/// joint actuator force limits.
+#[test]
+fn gravcomp_matches_mujoco() {
+    check_contact("gravcomp", 1e-8);
+}
+
 /// Ball joint limits: one row on the rotation angle, in a chain and on a free body.
 #[test]
 fn ball_limits_match_mujoco() {

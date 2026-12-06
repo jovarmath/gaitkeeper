@@ -499,6 +499,7 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
     joint_springs(model, data);
     crate::tendon::passive(model, data);
     crate::fluid::forces(model, data);
+    gravity_compensation(model, data);
     if matches!(model.solver, crate::model::Solver::Constraint(_)) {
         return; // limits are constraints there
     }
@@ -588,6 +589,40 @@ pub fn limit_rate(model: &Model) -> f64 {
 
 /// Actuators: `actuator_force`, `act_dot` and `qfrc_actuator` from `ctrl` and `act`
 /// (formula in `model::Actuators`; see `actuator`).
+/// `qfrc_gravcomp`: each body with `gravcomp` gets `−gravity · mass · gravcomp` at its
+/// centre of mass (MuJoCo's `mj_gravcomp`); added to `qfrc_passive` except at joints with
+/// `actgravcomp` (`actuation` adds those).
+fn gravity_compensation(model: &Model, data: &mut Data) {
+    data.qfrc_gravcomp.fill(0.0);
+    let g = model.gravity;
+    if !model.bodies.gravcomp.iter().any(|&c| c != 0.0) || dot(g, g) == 0.0 {
+        return;
+    }
+    for b in 1..model.nbody() {
+        let c = model.bodies.gravcomp[b];
+        if c == 0.0 {
+            continue;
+        }
+        let f = scale(g, -model.bodies.mass[b] * c);
+        let p = data.xipos[b];
+        let mut d = model.body_last_dof(b);
+        while let Some(i) = d {
+            let cd = data.cdof[i];
+            let ang = [cd[0], cd[1], cd[2]];
+            let lin = add([cd[3], cd[4], cd[5]], cross(ang, p));
+            data.qfrc_gravcomp[i] += dot(lin, f);
+            d = model.dof_parent[i];
+        }
+    }
+    let j = &model.joints;
+    for jnt in (0..model.njoints()).filter(|&jnt| !j.actgravcomp[jnt]) {
+        let a = j.dof_adr[jnt];
+        for d in a..a + j.kind[jnt].nv() {
+            data.qfrc_passive[d] += data.qfrc_gravcomp[d];
+        }
+    }
+}
+
 pub fn actuator_forces(model: &Model, data: &mut Data) {
     crate::actuator::actuation(model, data);
 }
