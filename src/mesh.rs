@@ -652,12 +652,90 @@ pub fn convex_hull(p: &[Vec3]) -> Option<Vec<[usize; 3]>> {
     // Rounding can make the faces a point sees inconsistent (nearly coplanar points, often
     // from single-precision mesh files): then again, treating points closer to a face
     // than a larger tolerance as on it.
-    for tol in [1e-12, 1e-10, 1e-8, 1e-6] {
-        if let Ok(hull) = quickhull(p, tol) {
-            return hull;
+    // Repeated points (common in mesh files) count once, by their first index, as in
+    // MuJoCo's hull: which copy a face names decides which faces a vertex belongs to.
+    let mut first: HashMap<[u64; 3], usize> = HashMap::new();
+    let unique: Vec<usize> = (0..p.len())
+        .filter(|&i| *first.entry(p[i].map(|x| (x + 0.0).to_bits())).or_insert(i) == i)
+        .collect();
+    let mut unique = unique;
+    // Rebuild without points that ended up inside a face or along an edge (quickhull keeps
+    // them if they were corners of an earlier, smaller hull); MuJoCo's hull (qhull) has only
+    // true corners.
+    for _ in 0..8 {
+        let pts: Vec<Vec3> = unique.iter().map(|&i| p[i]).collect();
+        let hull = [1e-12, 1e-10, 1e-8, 1e-6]
+            .into_iter()
+            .find_map(|tol| quickhull(&pts, tol).ok())?;
+        let Some(h) = hull else { return None };
+        let flat = flat_vertices(&pts, &h);
+        if flat.is_empty() {
+            return Some(h.into_iter().map(|f| f.map(|k| unique[k])).collect());
         }
+        let keep: HashSet<usize> = h
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|k| !flat.contains(k))
+            .collect();
+        unique = (0..pts.len())
+            .filter(|k| keep.contains(k))
+            .map(|k| unique[k])
+            .collect();
     }
     None
+}
+
+/// Hull vertices that are no corner: their faces' normals all lie in one or two planes
+/// (all at right angles to one direction), so the vertex sits inside a face or on an edge.
+fn flat_vertices(p: &[Vec3], hull: &[[usize; 3]]) -> HashSet<usize> {
+    let mut normals: HashMap<usize, Vec<Vec3>> = HashMap::new();
+    for f in hull {
+        let (a, b, c) = (p[f[0]], p[f[1]], p[f[2]]);
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = cross3(e1, e2);
+        let l = dot3(n, n).sqrt();
+        if l <= 0.0 {
+            continue;
+        }
+        for &v in f {
+            normals.entry(v).or_default().push(n.map(|x| x / l));
+        }
+    }
+    const TOL: f64 = 1e-6;
+    let mut out = HashSet::new();
+    for (v, ns) in normals {
+        // The most different pair of normals spans the plane they would share.
+        let mut axis = [0.0; 3];
+        let mut best = 0.0;
+        for i in 0..ns.len() {
+            for j in i + 1..ns.len() {
+                let c = cross3(ns[i], ns[j]);
+                let l = dot3(c, c).sqrt();
+                if l > best {
+                    best = l;
+                    axis = c.map(|x| x / l);
+                }
+            }
+        }
+        if best < TOL || ns.iter().all(|n| dot3(*n, axis).abs() < TOL) {
+            out.insert(v);
+        }
+    }
+    out
+}
+
+fn cross3(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn dot3(a: Vec3, b: Vec3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// Quickhull, with points within `tol` (relative to the extent) of a face taken as on it;
@@ -1027,6 +1105,61 @@ mod tests {
             }
         }
         v
+    }
+
+    /// A square pyramid with one base edge split at its midpoint: the midpoint (on an edge,
+    /// between two planes) is flagged, the corners and apex are not.
+    #[test]
+    fn edge_midpoint_is_no_corner() {
+        let p = [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0], // midpoint of edge 1-2
+        ];
+        let faces = [
+            [0, 5, 1],
+            [0, 3, 5],
+            [3, 2, 5],
+            [4, 1, 5],
+            [4, 5, 2],
+            [4, 2, 3],
+            [4, 3, 0],
+            [4, 0, 1],
+        ];
+        assert_eq!(flat_vertices(&p, &faces), HashSet::from([5]));
+    }
+
+    /// Points along edges and inside faces are no corners, and repeated points count once
+    /// (by their first copy): a cube's hull has its 8 corners and 6 square faces, as qhull's.
+    #[test]
+    fn hull_keeps_only_corners() {
+        let mut pts = Vec::new();
+        for g in [-1.0, 0.0, 1.0] {
+            for h in [-1.0, 0.0, 1.0] {
+                for k in [-1.0, 0.0, 1.0] {
+                    if (g, h, k) != (0.0, 0.0, 0.0) {
+                        pts.push([g, h, k]);
+                    }
+                }
+            }
+        }
+        let n = pts.len();
+        pts.extend_from_slice(&pts.clone()); // every point twice
+        let hull = convex_hull(&pts).unwrap();
+        let verts: HashSet<usize> = hull.iter().flatten().copied().collect();
+        assert_eq!(verts.len(), 8);
+        assert!(
+            verts
+                .iter()
+                .all(|&v| v < n && pts[v].iter().all(|x| x.abs() == 1.0))
+        );
+        let flat: Vec<f32> = pts.iter().flatten().map(|&x| x as f32).collect();
+        let m = ConvexMesh::compile("cube", &flat, &[], &MeshOptions::default()).unwrap();
+        assert_eq!(m.polygons.len(), 6);
+        assert!(m.polygons.iter().all(|p| p.len() == 4));
     }
 
     /// Grids on a rotated cube's faces, rounded to single precision as mesh files are:
