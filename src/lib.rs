@@ -24,6 +24,7 @@ pub mod noslip;
 pub mod panel;
 pub mod randomize;
 pub mod ray;
+pub mod realism;
 #[cfg(feature = "rl")]
 pub mod rl;
 pub mod sandbox;

@@ -17,6 +17,7 @@ use crate::batch::BatchSim;
 use crate::kinematics::{fwd_position, fwd_velocity};
 use crate::math::{Vec3, add, cross, quat_rotate};
 use crate::randomize::Randomization;
+use crate::realism::{EnvRealism, Realism};
 use crate::{Data, Model};
 use rayon::prelude::*;
 
@@ -144,6 +145,12 @@ pub trait Task: Sync {
     fn max_episode_steps(&self) -> u32 {
         1000
     }
+    /// How noisy each observation element is, relative to `Realism`'s sensing noise and
+    /// bias: 1 for a plain sensor reading, 0 for something exact (a command, a phase
+    /// clock), more for a poor sensor. Only used with `VecEnv::realism`.
+    fn obs_noise(&self) -> Vec<f32> {
+        vec![1.0; self.obs_size()]
+    }
     /// Names of extra numbers `evaluate` reports for logging (e.g. "speed").
     fn info_names(&self) -> Vec<String> {
         Vec::new()
@@ -197,6 +204,8 @@ struct Slot<St> {
     info: Vec<f32>,
     /// Seconds until the next random push.
     next_push: f64,
+    /// This episode's sensor and actuator imperfections.
+    real: EnvRealism,
 }
 
 /// Many copies of a task, stepped together. This is what the RL code trains on.
@@ -206,8 +215,12 @@ pub struct VecEnv<S: BatchSim, T: Task> {
     /// Current observation of every env, `n_envs * obs_size`. Ready after `new` and `step`.
     pub obs: Vec<f32>,
     /// For envs truncated in the last `step`: their observation *before* the reset, so the
-    /// learner can estimate what the rest of the episode would have been worth.
+    /// learner can estimate what the rest of the episode would have been worth (exact,
+    /// without `realism`'s imperfections).
     pub final_obs: Vec<f32>,
+    /// `obs` as the task computed it, before `realism`'s noise and delays (equal to `obs`
+    /// without them): for a critic that may see the truth (asymmetric actor-critic).
+    pub clean_obs: Vec<f32>,
     result: StepResult,
     slots: Vec<Slot<T::State>>,
     qpos: Vec<f64>,
@@ -215,6 +228,8 @@ pub struct VecEnv<S: BatchSim, T: Task> {
     ctrl: Vec<f64>,
     n_info: usize,
     randomization: Option<Randomization>,
+    realism: Option<Realism>,
+    noise_scale: Vec<f32>,
 }
 
 impl<S: BatchSim, T: Task> VecEnv<S, T> {
@@ -224,6 +239,7 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
         let n = sim.n_envs();
         let (nq, nv, nu) = (model.nq(), model.nv(), model.nu());
         let (no, na, n_info) = (task.obs_size(), task.action_size(), task.info_names().len());
+        let noise_scale = task.obs_noise();
         let mut root = Rng::new(seed);
         let slots = (0..n)
             .map(|e| Slot {
@@ -241,6 +257,7 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
                 truncated: false,
                 info: vec![0.0; n_info],
                 next_push: f64::INFINITY,
+                real: EnvRealism::default(),
             })
             .collect();
         sim.step(0);
@@ -248,6 +265,7 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
             sim,
             obs: vec![0.0; n * no],
             final_obs: vec![0.0; n * no],
+            clean_obs: vec![0.0; n * no],
             result: StepResult {
                 reward: vec![0.0; n],
                 terminated: vec![false; n],
@@ -261,6 +279,8 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
             task,
             n_info,
             randomization: None,
+            realism: None,
+            noise_scale,
         };
         let all: Vec<usize> = (0..n).collect();
         env.reset(&all);
@@ -275,6 +295,28 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
 
     pub fn n_envs(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Train with imperfect sensing and actuation (see `realism`): noise, bias, delays and
+    /// dropouts on observations, late and noisy commands. Restarts every episode.
+    pub fn realism(&mut self, r: Realism) -> Result<(), String> {
+        if self.noise_scale.len() != self.task.obs_size() {
+            return Err("Task::obs_noise must have obs_size entries".into());
+        }
+        if let Some(a) = r.actuation
+            && a.delay[0].max(a.delay[1]) > self.task.substeps()
+        {
+            return Err(format!(
+                "command delay up to {} physics steps: more than one control step ({})",
+                a.delay[0].max(a.delay[1]),
+                self.task.substeps()
+            ));
+        }
+        self.realism = Some(r);
+        let all: Vec<usize> = (0..self.n_envs()).collect();
+        self.reset(&all);
+        self.observe_all();
+        Ok(())
     }
 
     /// Train on varied robots and worlds (see `randomize`): from now on every episode
@@ -325,6 +367,7 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
 
         // 1. Actions → actuator commands → physics.
         let task = &self.task;
+        let act = self.realism.and_then(|r| r.actuation);
         self.slots.par_iter_mut().enumerate().for_each(|(e, s)| {
             std::mem::swap(&mut s.prev_action, &mut s.action);
             for (a, &x) in s.action.iter_mut().zip(&actions[e * na..(e + 1) * na]) {
@@ -334,13 +377,46 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
                     0.0
                 };
             }
-            task.apply_action(&model, &s.action, &mut s.data.ctrl);
+            s.real.prev_ctrl.clone_from(&s.data.ctrl);
+            match act.filter(|a| a.noise > 0.0) {
+                Some(a) => {
+                    let noisy: Vec<f32> = s
+                        .action
+                        .iter()
+                        .map(|&x| (x + (a.noise * s.rng.normal()) as f32).clamp(-1.0, 1.0))
+                        .collect();
+                    task.apply_action(&model, &noisy, &mut s.data.ctrl);
+                }
+                None => task.apply_action(&model, &s.action, &mut s.data.ctrl),
+            }
         });
-        for (e, s) in self.slots.iter().enumerate() {
-            self.ctrl[e * nu..(e + 1) * nu].copy_from_slice(&s.data.ctrl);
+        let sub = task.substeps();
+        // Late commands: each env's new command starts at its own physics step, so the
+        // batch runs in pieces between those moments.
+        let mut points: Vec<usize> = self
+            .slots
+            .iter()
+            .map(|s| s.real.act_delay)
+            .filter(|&d| d > 0 && d < sub)
+            .collect();
+        let late = self.slots.iter().any(|s| s.real.act_delay > 0);
+        points.push(sub);
+        points.sort_unstable();
+        points.dedup();
+        let mut t = 0;
+        for p in points {
+            for (e, s) in self.slots.iter().enumerate() {
+                let c = if late && t < s.real.act_delay {
+                    &s.real.prev_ctrl
+                } else {
+                    &s.data.ctrl
+                };
+                self.ctrl[e * nu..(e + 1) * nu].copy_from_slice(c);
+            }
+            self.sim.set_ctrl(&self.ctrl);
+            self.sim.step(p - t);
+            t = p;
         }
-        self.sim.set_ctrl(&self.ctrl);
-        self.sim.step(task.substeps());
         self.sim.get_state(&mut self.qpos, &mut self.qvel);
 
         // Random pushes: a sudden change of the base's velocity.
@@ -451,6 +527,15 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
                 &mut s.data.qvel,
                 &mut s.state,
             );
+            if let Some(r) = &self.realism {
+                s.real.reset(
+                    r,
+                    &self.noise_scale,
+                    self.task.substeps(),
+                    model.nu(),
+                    &mut s.rng,
+                );
+            }
             if let Some(r) = &self.randomization {
                 if r.changes_model() {
                     variants.push((e, r.sample(&model, &mut s.rng)));
@@ -479,10 +564,13 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
         let model = self.sim.model();
         let task = &self.task;
         let dt = model.timestep * task.substeps() as f64;
+        let sensing = self.realism.and_then(|r| r.sensing);
+        let scale = &self.noise_scale;
         self.obs
             .par_chunks_mut(no)
-            .zip(self.slots.par_iter())
-            .for_each(|(obs, s)| {
+            .zip(self.clean_obs.par_chunks_mut(no))
+            .zip(self.slots.par_iter_mut())
+            .for_each(|((obs, clean), s)| {
                 let ctx = Ctx {
                     model,
                     data: &s.data,
@@ -492,6 +580,10 @@ impl<S: BatchSim, T: Task> VecEnv<S, T> {
                     control_dt: dt,
                 };
                 task.observe(&ctx, &s.state, obs);
+                clean.copy_from_slice(obs);
+                if let Some(sn) = &sensing {
+                    s.real.sense(sn, scale, obs, &mut s.rng);
+                }
             });
     }
 }
@@ -643,6 +735,68 @@ mod tests {
             let h = v[e * 6].hypot(v[e * 6 + 1]);
             assert!(h > 0.0 && h <= 1.0, "env {e}: {h}");
             assert_eq!(v[e * 6 + 2], 0.0, "pushes are horizontal");
+        }
+    }
+
+    #[test]
+    fn late_commands_start_at_their_physics_step() {
+        use crate::realism::{Actuation, Realism};
+        let mut env = swing_env(2);
+        let model = env.model().clone();
+        env.realism(Realism {
+            sensing: None,
+            actuation: Some(Actuation {
+                delay: [7, 7],
+                noise: 0.0,
+            }),
+        })
+        .unwrap();
+        env.reset(&[0, 1]);
+        env.sim.set_state(&[0.2, 0.2], &[0.0, 0.0]);
+        env.sim.envs.iter_mut().for_each(|d| d.ctrl[0] = 0.0);
+        env.slots.iter_mut().for_each(|s| s.data.ctrl[0] = 0.0);
+        env.step(&[1.0, 1.0]);
+        // By hand: the old command (0) for 7 steps, then the new one (1) for 13.
+        let mut d = Data::new(&model);
+        d.qpos[0] = 0.2;
+        for k in 0..20 {
+            d.ctrl[0] = if k < 7 { 0.0 } else { 1.0 };
+            crate::step(&model, &mut d);
+        }
+        let (mut q, mut v) = ([0.0; 2], [0.0; 2]);
+        env.sim.get_state(&mut q, &mut v);
+        assert_eq!(q[0], d.qpos[0]);
+        assert_eq!(v[1], d.qvel[0]);
+        // And it differs from no delay.
+        let mut d0 = Data::new(&model);
+        d0.qpos[0] = 0.2;
+        d0.ctrl[0] = 1.0;
+        for _ in 0..20 {
+            crate::step(&model, &mut d0);
+        }
+        assert_ne!(q[0], d0.qpos[0]);
+    }
+
+    #[test]
+    fn late_readings_are_the_last_steps_truth() {
+        use crate::realism::{Realism, Sensing};
+        let mut env = swing_env(2);
+        env.realism(Realism {
+            sensing: Some(Sensing {
+                noise: 0.0,
+                bias: 0.0,
+                delay: [1, 1],
+                dropout: 0.0,
+            }),
+            actuation: None,
+        })
+        .unwrap();
+        let mut prev = env.clean_obs.clone();
+        for _ in 0..5 {
+            env.step(&[0.7, -0.7]);
+            assert_eq!(env.obs, prev);
+            assert_ne!(env.obs, env.clean_obs);
+            prev = env.clean_obs.clone();
         }
     }
 
