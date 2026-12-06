@@ -164,6 +164,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         angle: std::f64::consts::PI / 180.0, // MJCF angles are in degrees by default
         eulerseq: *b"xyz",
         autolimits: true,
+        fitaabb: false,
         meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
         classes: HashMap::new(),
         meshes: HashMap::new(),
@@ -192,6 +193,9 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
                 return err("compiler eulerseq must be 3 of x, y, z, X, Y, Z");
             }
             b.eulerseq = [s[0], s[1], s[2]];
+        }
+        if let Some(a) = c.attribute("fitaabb") {
+            b.fitaabb = a == "true";
         }
         if let Some(a) = c.attribute("autolimits") {
             b.autolimits = a == "true";
@@ -450,6 +454,9 @@ struct Builder<'a, 'o> {
     angle: f64,
     eulerseq: [u8; 3],
     autolimits: bool,
+    /// Fit primitives to meshes by their bounding box instead of their inertia box
+    /// (`<compiler fitaabb>`).
+    fitaabb: bool,
     meshdir: PathBuf,
     classes: HashMap<String, Class<'a>>,
     meshes: HashMap<String, MeshAsset>,
@@ -1027,6 +1034,63 @@ impl<'a> Builder<'a, '_> {
         ))
     }
 
+    /// As `geom_frame`, with a primitive given a `mesh` fitted to it as MuJoCo does
+    /// (`mjCMesh::FitGeom`): sized from the mesh's equivalent inertia box (or its bounding
+    /// box with `<compiler fitaabb="true">`), times `fitscale`, in the mesh's frame.
+    fn fitted_frame(
+        &mut self,
+        g: Node<'a, 'a>,
+        class: &str,
+        shift: Vec3,
+    ) -> Result<(Vec<f64>, Vec3, Quat)> {
+        let (size, pos, quat) = self.geom_frame(g, class, shift)?;
+        let ty = self.get(g, class, "type").unwrap_or("sphere");
+        let Some(name) = self.get(g, class, "mesh").filter(|_| ty != "mesh") else {
+            return Ok((size, pos, quat));
+        };
+        let Some(m) = self.convex_mesh(name) else {
+            return Ok((size, pos, quat));
+        };
+        let (mut center, mut out) = ([0.0; 3], [0.0; 3]);
+        if !self.fitaabb {
+            let b = m.box_half;
+            match ty {
+                "sphere" => out[0] = (b[0] + b[1] + b[2]) / 3.0,
+                "capsule" => {
+                    out[0] = (b[0] + b[1]) / 2.0;
+                    out[1] = (b[2] - out[0] / 2.0).max(0.0);
+                }
+                "cylinder" => {
+                    out[0] = (b[0] + b[1]) / 2.0;
+                    out[1] = b[2];
+                }
+                "box" | "ellipsoid" => out = b,
+                other => return err(format!("cannot fit a {other} geom to mesh '{name}'")),
+            }
+        } else {
+            let a = m.aamm;
+            center = [0, 1, 2].map(|k| (a[k] + a[3 + k]) / 2.0);
+            let h = [0, 1, 2].map(|k| a[3 + k] - center[k]);
+            match ty {
+                "sphere" => out[0] = h[0].max(h[1]).max(h[2]),
+                "capsule" | "cylinder" => {
+                    out[0] = h[0].max(h[1]);
+                    out[1] = h[2];
+                    if ty == "capsule" {
+                        out[1] -= out[0];
+                    }
+                }
+                "box" | "ellipsoid" => out = h,
+                other => return err(format!("cannot fit a {other} geom to mesh '{name}'")),
+            }
+        }
+        let fs = self.num(g, class, "fitscale", 1.0)?;
+        let size = out.iter().map(|x| x * fs).collect();
+        let meshpos = add(quat_rotate(m.quat, center), m.pos);
+        let (pos, quat) = frame_accum(pos, quat, meshpos, m.quat);
+        Ok((size, pos, quat))
+    }
+
     /// Mass properties of a geom, the way MuJoCo computes them (`None` for massless ones).
     fn geom_mass(
         &mut self,
@@ -1039,7 +1103,7 @@ impl<'a> Builder<'a, '_> {
         if !(0.0..=5.0).contains(&group) {
             return Ok(None);
         }
-        let (size, mut pos, mut quat) = self.geom_frame(g, class, shift)?;
+        let (size, mut pos, mut quat) = self.fitted_frame(g, class, shift)?;
         let s = |k: usize| size.get(k).copied().unwrap_or(0.0);
         let pi = std::f64::consts::PI;
         let ty = self.get(g, class, "type").unwrap_or("sphere");
@@ -1123,11 +1187,8 @@ impl<'a> Builder<'a, '_> {
         is_object: bool,
     ) -> Result<()> {
         let ty = self.get(g, class, "type").unwrap_or("sphere");
-        let (size, pos, quat) = self.geom_frame(g, class, shift)?;
+        let (size, pos, quat) = self.fitted_frame(g, class, shift)?;
         let s = |k: usize| size.get(k).copied().unwrap_or(0.0);
-        if ty != "mesh" && self.get(g, class, "mesh").is_some() {
-            self.warn("fitting a primitive geom to a mesh is not supported".into());
-        }
         let collides = self.num(g, class, "contype", 1.0)? != 0.0
             || self.num(g, class, "conaffinity", 1.0)? != 0.0
             || g.attribute("name")
