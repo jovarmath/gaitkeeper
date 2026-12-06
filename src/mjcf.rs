@@ -780,6 +780,7 @@ impl<'a> Builder<'a, '_> {
             "exact" => MeshInertia::Exact,
             "convex" => MeshInertia::Convex,
             "legacy" => MeshInertia::Legacy,
+            "shell" => MeshInertia::Shell,
             other => {
                 self.warn(format!(
                     "mesh inertia=\"{other}\" is not supported: using legacy"

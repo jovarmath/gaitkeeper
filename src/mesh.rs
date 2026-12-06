@@ -69,6 +69,8 @@ pub enum MeshInertia {
     Exact,
     /// From the convex hull.
     Convex,
+    /// A thin shell: mass on the surface (density per area; `volume` is the area).
+    Shell,
 }
 
 /// How the file's vertices are placed before compiling (MuJoCo's `refpos`, `refquat`,
@@ -303,6 +305,7 @@ impl ConvexMesh {
         } else {
             &faces
         };
+        let shell = opts.inertia == MeshInertia::Shell;
         let (mut com, mut volume) = ([0.0; 3], 0.0);
         for f in solid {
             let (a, n, c) = tri(f);
@@ -310,6 +313,9 @@ impl ConvexMesh {
             let mut vol = (vec[0] * n[0] + vec[1] * n[1] + vec[2] * n[2]) * a / 3.0;
             if legacy {
                 vol = vol.abs();
+            }
+            if shell {
+                vol = a;
             }
             volume += vol;
             for k in 0..3 {
@@ -341,10 +347,15 @@ impl ConvexMesh {
             if legacy {
                 vol = vol.abs();
             }
+            if shell {
+                vol = a;
+            }
             total += vol;
+            // Triangle (shell) or pyramid (solid) second moments.
+            let cdiv = if shell { 12.0 } else { 20.0 };
             for j in 0..6 {
                 let [x, y] = K[j];
-                p[j] += vol / 20.0
+                p[j] += vol / cdiv
                     * (2.0 * (d[x] * d[y] + e[x] * e[y] + ff[x] * ff[y])
                         + d[x] * e[y]
                         + d[y] * e[x]

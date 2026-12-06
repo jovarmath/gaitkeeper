@@ -323,6 +323,12 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// Mesh `inertia="shell"`: mass on the surface, also for a flat mesh.
+#[test]
+fn mesh_shell_matches_mujoco() {
+    check_contact("mesh_shell", 1e-8);
+}
+
 /// A `<pair>` that sets nothing takes MuJoCo's fixed defaults, not its geoms' values.
 #[test]
 fn pair_defaults_match_mujoco() {
