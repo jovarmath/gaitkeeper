@@ -1,0 +1,36 @@
+<!-- Site transmissions: thrusters on a free body (force and torque in the site frame, no
+     reference site), and an arm driven relative to a reference site (translational
+     position servo, rotational motor). Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="site_actuators">
+  <option timestep="0.002" integrator="implicitfast"/>
+  <worldbody>
+    <body name="drone" pos="0 0 1">
+      <freejoint/>
+      <geom type="box" size="0.1 0.1 0.02" mass="0.5"/>
+      <site name="r1" pos="0.1 0.1 0" euler="10 0 0"/>
+      <site name="r2" pos="-0.1 -0.1 0" euler="0 -15 20"/>
+    </body>
+    <site name="base" pos="1 0 0.5" euler="0 0 30"/>
+    <body pos="1 0 0.5">
+      <joint name="j1" type="hinge" axis="0 0 1"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+      <site name="mid" pos="0.15 0 0.02" euler="15 0 0"/>
+      <body pos="0.3 0 0">
+        <joint name="j2" type="hinge" axis="0 1 0"/>
+        <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.02"/>
+        <site name="tip" pos="0.25 0 0" euler="0 20 0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor site="r1" gear="0 0 1 0 0 0.02" ctrlrange="0 5"/>
+    <motor site="r2" gear="0 0 1 0.01 0 -0.02" ctrlrange="0 5"/>
+    <position name="act2" site="tip" refsite="base" gear="1 0.5 0 0 0 0" kp="20" kv="1"/>
+    <motor name="act3" site="tip" refsite="mid" gear="0.2 0 0.1 0 0.3 0.2"/>
+  </actuator>
+  <sensor>
+    <actuatorpos actuator="act2"/>
+    <actuatorpos actuator="act3"/>
+    <actuatorvel actuator="act3"/>
+  </sensor>
+</mujoco>

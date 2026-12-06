@@ -212,7 +212,8 @@ impl Data {
         if servos.is_empty() {
             return self;
         }
-        if !model.tendons.is_empty() {
+        let sites = servos.iter().any(|&i| a.site[i].is_some());
+        if !model.tendons.is_empty() || sites {
             crate::kinematics::fwd_position(model, &mut self);
             crate::tendon::lengths(model, &mut self);
         }
@@ -220,6 +221,9 @@ impl Data {
             let q = match a.transmission(i) {
                 crate::model::Transmission::Joint(j) => model.qpos0[model.joints.qpos_adr[j]],
                 crate::model::Transmission::Tendon(t) => self.ten_length[t],
+                crate::model::Transmission::Site(s) => {
+                    crate::actuator::site_transmission(model, &self, &s).0
+                }
             };
             let len = a.gear[i] * q;
             match a.act_adr(i) {

@@ -65,6 +65,9 @@ impl GpuBatch {
         if model.integrator == crate::model::Integrator::RK4 {
             return Err("RK4 is not supported on the GPU (use Euler or ImplicitFast)".into());
         }
+        if model.actuators.site.iter().any(Option::is_some) {
+            return Err("site actuators are CPU only".into());
+        }
         if !model.euler_damping {
             return Err("eulerdamp off (explicit damping) is CPU only".into());
         }

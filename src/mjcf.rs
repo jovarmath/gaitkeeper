@@ -1904,7 +1904,26 @@ impl<'a> Builder<'a, '_> {
             }
         };
         // What it drives.
-        let target = if let Some(tn) = a.attribute("tendon") {
+        let target = if let Some(sn) = a.attribute("site") {
+            let site = |n: &str| {
+                model
+                    .site_id(n)
+                    .ok_or_else(|| MjcfError(format!("actuator '{name}': unknown site '{n}'")))
+            };
+            let mut gear = [0.0; 6];
+            gear[0] = 1.0;
+            if let Some(g) = self.get(a, class, "gear") {
+                for (k, x) in nums(g)?.into_iter().take(6).enumerate() {
+                    gear[k] = x;
+                }
+            }
+            let refsite = a.attribute("refsite").map(site).transpose()?;
+            Transmission::Site(crate::model::SiteTrn {
+                site: site(sn)?,
+                refsite,
+                gear,
+            })
+        } else if let Some(tn) = a.attribute("tendon") {
             match model.tendon_id(tn) {
                 Some(t) => Transmission::Tendon(t),
                 None => return err(format!("actuator '{name}': unknown tendon '{tn}'")),
@@ -1927,10 +1946,20 @@ impl<'a> Builder<'a, '_> {
             }
             Transmission::Joint(jnt)
         };
+        if let Transmission::Site(s) = target
+            && s.refsite.is_some()
+            && s.gear[..3] == [0.0; 3]
+            && matches!(kind, ActuatorKind::Position)
+        {
+            self.warn(format!(
+                "actuator '{name}': a rotational position servo between sites does not wrap its setpoint (MuJoCo does)"
+            ));
+        }
         // The joint's or tendon's own range (for inheritrange and muscle lengths).
         let target_range = match target {
             Transmission::Joint(j) => model.joints.range[j],
             Transmission::Tendon(t) => model.tendons.range[t],
+            Transmission::Site(_) => None,
         };
         let gear = match self.get(a, class, "gear") {
             Some(g) => nums(g)?.first().copied().unwrap_or(1.0),
@@ -2119,6 +2148,13 @@ impl<'a> Builder<'a, '_> {
                 let d = model.joints.dof_adr[j];
                 model.dof_damping[d] += gear * gear * damping;
                 model.dof_armature[d] += gear * gear * armature;
+            }
+            Transmission::Site(_) => {
+                if damping != 0.0 || armature != 0.0 {
+                    self.warn(format!(
+                        "actuator '{name}': damping and armature on a site are ignored"
+                    ));
+                }
             }
             Transmission::Tendon(t) => {
                 model.tendons.damping[t] += gear * gear * damping;

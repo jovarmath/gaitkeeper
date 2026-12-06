@@ -7,7 +7,8 @@
 use crate::Data;
 use crate::dynamics::{factor_mass_matrix, mass_matrix, solve_mass_matrix};
 use crate::kinematics::fwd_position;
-use crate::model::{ActuatorDyn, Model, Muscle, Transmission};
+use crate::math::{Vec3, add, cross, dot, quat_rotate};
+use crate::model::{ActuatorDyn, Model, Muscle, SiteTrn, Transmission};
 
 const MINVAL: f64 = 1e-15;
 
@@ -23,6 +24,8 @@ pub fn actuation(model: &Model, data: &mut Data) {
     if a.muscle.iter().any(Option::is_some) && data.actuator_acc0.len() != nu {
         data.actuator_acc0 = actuator_acc0(model);
     }
+    // Moments of site transmissions (they change with the pose).
+    let mut site_moment: Vec<Option<Vec<f64>>> = vec![None; nu];
     for i in 0..nu {
         let (q, v) = match a.transmission(i) {
             Transmission::Joint(j) => (
@@ -30,6 +33,12 @@ pub fn actuation(model: &Model, data: &mut Data) {
                 data.qvel[model.joints.dof_adr[j]],
             ),
             Transmission::Tendon(t) => (data.ten_length[t], data.ten_velocity[t]),
+            Transmission::Site(s) => {
+                let (len, m) = site_transmission(model, data, &s);
+                let vel = m.iter().zip(&data.qvel).map(|(a, b)| a * b).sum();
+                site_moment[i] = Some(m);
+                (len, vel)
+            }
         };
         data.actuator_length[i] = a.gear[i] * q;
         data.actuator_velocity[i] = a.gear[i] * v;
@@ -74,6 +83,15 @@ pub fn actuation(model: &Model, data: &mut Data) {
             Transmission::Tendon(t) => {
                 for (d, jt) in data.ten_j[t].iter().enumerate() {
                     data.qfrc_actuator[d] += gear * jt * force;
+                }
+            }
+            Transmission::Site(_) => {
+                for (q, m) in data
+                    .qfrc_actuator
+                    .iter_mut()
+                    .zip(site_moment[i].as_ref().unwrap())
+                {
+                    *q += m * force;
                 }
             }
         }
@@ -182,8 +200,73 @@ pub fn moment(model: &Model, data: &Data, i: usize) -> Vec<f64> {
                 *x = a.gear[i] * jt;
             }
         }
+        Transmission::Site(s) => m = site_transmission(model, data, &s).1,
     }
     m
+}
+
+/// Length and moment (`nv`) of a site transmission (MuJoCo's `mj_transmission`, site
+/// case). Needs positions (`fwd_position`).
+pub fn site_transmission(model: &Model, data: &Data, t: &SiteTrn) -> (f64, Vec<f64>) {
+    use crate::sensor::{Frame, frame_pose};
+    let nv = model.nv();
+    let g = t.gear;
+    let (gt, gr) = ([g[0], g[1], g[2]], [g[3], g[4], g[5]]);
+    let rot = |q, v: Vec3| quat_rotate(q, v);
+    // Translation and rotation Jacobian columns of a site, by DOF.
+    let jac = |s: usize| -> (Vec<Vec3>, Vec<Vec3>, Vec<bool>, Vec3, crate::math::Quat) {
+        let (b, p, q) = frame_pose(model, data, Frame::Site(s));
+        let (mut jp, mut jr, mut on) = (vec![[0.0; 3]; nv], vec![[0.0; 3]; nv], vec![false; nv]);
+        let mut dof = model.body_last_dof(b);
+        while let Some(k) = dof {
+            let c = &data.cdof[k];
+            jp[k] = add([c[3], c[4], c[5]], cross([c[0], c[1], c[2]], p));
+            jr[k] = [c[0], c[1], c[2]];
+            on[k] = true;
+            dof = model.dof_parent[k];
+        }
+        (jp, jr, on, p, q)
+    };
+    let (mut jp, mut jr, on, p, q) = jac(t.site);
+    let mut moment = vec![0.0; nv];
+    let Some(rs) = t.refsite else {
+        // Force and torque in the site's frame.
+        let (wt, wr) = (rot(q, gt), rot(q, gr));
+        for k in 0..nv {
+            moment[k] = dot(jp[k], wt) + dot(jr[k], wr);
+        }
+        return (0.0, moment);
+    };
+    // Relative to the reference site: the two Jacobians' difference, without the DOFs
+    // both hang from (which move them together).
+    let (rjp, rjr, ron, rp, rq) = jac(rs);
+    for k in 0..nv {
+        if on[k] && ron[k] {
+            jp[k] = [0.0; 3];
+            jr[k] = [0.0; 3];
+        } else {
+            jp[k] = [0, 1, 2].map(|x| jp[k][x] - rjp[k][x]);
+            jr[k] = [0, 1, 2].map(|x| jr[k][x] - rjr[k][x]);
+        }
+    }
+    let mut length = 0.0;
+    if gt != [0.0; 3] {
+        let d = [p[0] - rp[0], p[1] - rp[1], p[2] - rp[2]];
+        let local = quat_rotate([rq[0], -rq[1], -rq[2], -rq[3]], d);
+        length += dot(local, gt);
+        let w = rot(rq, gt);
+        for k in 0..nv {
+            moment[k] += dot(jp[k], w);
+        }
+    }
+    if gr != [0.0; 3] {
+        length += dot(crate::dynamics::sub_quat(q, rq), gr);
+        let w = rot(rq, gr);
+        for k in 0..nv {
+            moment[k] += dot(jr[k], w);
+        }
+    }
+    (length, moment)
 }
 
 /// `M⁻¹` and each actuator's moment at `qpos0`.

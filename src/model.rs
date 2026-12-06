@@ -235,12 +235,26 @@ pub enum ActuatorKind {
 }
 
 /// What an actuator drives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Transmission {
     /// A hinge or slide joint.
     Joint(usize),
     /// A tendon (`tendon`).
     Tendon(usize),
+    /// A force and torque at a site (see `SiteTrn`).
+    Site(SiteTrn),
+}
+
+/// A site transmission (MuJoCo's `mjTRN_SITE`): the actuator pushes with force `gear[..3]`
+/// and torque `gear[3..]`, in the site's frame, per unit of force. With a `refsite`, its
+/// length is the site's position and rotation relative to the reference site (in that
+/// frame, dotted with the gear) and the push acts between the two; without one, the
+/// length is 0 (thrusters, propellers).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiteTrn {
+    pub site: usize,
+    pub refsite: Option<usize>,
+    pub gear: [f64; 6],
 }
 
 /// How an actuator's internal state, its activation `act`, evolves (MuJoCo's `dyntype`).
@@ -341,6 +355,8 @@ pub struct Actuators {
     pub joint: Vec<usize>,
     /// `Some(t)`: the actuator pulls on tendon `t` instead.
     pub tendon: Vec<Option<usize>>,
+    /// Site transmissions (their gear is there; `gear` is then 1).
+    pub site: Vec<Option<SiteTrn>>,
     pub gear: Vec<f64>,
     pub gain: Vec<[f64; 3]>,
     pub bias: Vec<[f64; 3]>,
@@ -375,6 +391,9 @@ impl Actuators {
 
     /// What actuator `i` drives.
     pub fn transmission(&self, i: usize) -> Transmission {
+        if let Some(s) = self.site[i] {
+            return Transmission::Site(s);
+        }
         match self.tendon[i] {
             Some(t) => Transmission::Tendon(t),
             None => Transmission::Joint(self.joint[i]),
@@ -951,6 +970,14 @@ impl Model {
                 assert!(t < self.tendons.len(), "no tendon {t}");
                 usize::MAX
             }
+            Transmission::Site(s) => {
+                let ns = self.sites.name.len();
+                assert!(
+                    s.site < ns && s.refsite.is_none_or(|r| r < ns),
+                    "no such site"
+                );
+                usize::MAX
+            }
         };
         for r in [desc.ctrlrange, desc.forcerange, desc.actrange]
             .into_iter()
@@ -963,9 +990,16 @@ impl Model {
         a.joint.push(joint);
         a.tendon.push(match target {
             Transmission::Tendon(t) => Some(t),
-            Transmission::Joint(_) => None,
+            _ => None,
         });
-        a.gear.push(desc.gear);
+        a.site.push(match target {
+            Transmission::Site(s) => Some(s),
+            _ => None,
+        });
+        a.gear.push(match target {
+            Transmission::Site(_) => 1.0,
+            _ => desc.gear,
+        });
         a.gain.push(desc.gain);
         a.bias.push(desc.bias);
         a.muscle.push(desc.muscle);
