@@ -418,14 +418,14 @@ pub fn solve_step_matrix(model: &Model, qld: &[f64], x: &mut [f64]) {
 /// its ancestors) into `dst`, both `nv × nv` row-major: O(nv · depth), not O(nv²).
 pub(crate) fn copy_tree(model: &Model, dst: &mut [f64], src: &[f64]) {
     let nv = model.nv();
-    for i in 0..nv {
-        dst[i * nv + i] = src[i * nv + i];
-        let mut j = model.dof_parent[i];
-        while let Some(jj) = j {
-            dst[i * nv + jj] = src[i * nv + jj];
-            j = model.dof_parent[jj];
+    TREE_ROWS.with_borrow_mut(|t| {
+        t.make(&model.dof_parent);
+        for k in 0..nv {
+            for &c in &t.col[t.adr[k]..t.adr[k + 1]] {
+                dst[k * nv + c] = src[k * nv + c];
+            }
         }
-    }
+    });
 }
 
 /// Factor `data.qld` in place as `Lᵀ D L`, following the tree's sparsity
@@ -436,56 +436,107 @@ pub fn factor_mass_matrix(model: &Model, data: &mut Data) {
     factor_ld(model, &mut data.qld);
 }
 
+/// The tree's rows (MuJoCo's `M_rowadr`/`M_colind`): row `k` holds its ancestors
+/// ascending, then itself, at `col[adr[k]..adr[k + 1]]`.
+#[derive(Default)]
+struct TreeRows {
+    /// The `dof_parent` the structure was made for.
+    parent: Vec<Option<usize>>,
+    adr: Vec<usize>,
+    col: Vec<usize>,
+}
+
+impl TreeRows {
+    /// The structure for the tree `parent`, if not already.
+    fn make(&mut self, parent: &[Option<usize>]) {
+        if self.parent.as_slice() == parent {
+            return;
+        }
+        self.parent = parent.to_vec();
+        self.adr.clear();
+        self.col.clear();
+        for k in 0..parent.len() {
+            let start = self.col.len();
+            self.adr.push(start);
+            let mut j = parent[k];
+            while let Some(jj) = j {
+                self.col.push(jj);
+                j = parent[jj];
+            }
+            self.col[start..].reverse();
+            self.col.push(k);
+        }
+        self.adr.push(self.col.len());
+    }
+}
+
+thread_local! {
+    static TREE_ROWS: std::cell::RefCell<TreeRows> = std::cell::RefCell::new(TreeRows::default());
+}
+
 /// Factor a matrix with the mass matrix's sparsity (`nv × nv`, row-major) in place.
+///
+/// As MuJoCo's `mj_factorI`: along each row's list of ancestors (kept per thread), where
+/// the ancestor at position `p` of row `k` has exactly row `k`'s first `p + 1` columns, so
+/// an elimination needs no walk up the tree; scaled by the pivot's inverse.
 pub(crate) fn factor_ld(model: &Model, h: &mut [f64]) {
     let nv = model.nv();
     let parent = &model.dof_parent;
-
-    // Eliminate from the leaves upward: each DOF only touches its ancestors. A pivot
-    // below 1e-15 (not positive definite: a massless body on a joint, or damping that
-    // feeds energy in) is clamped there, as MuJoCo's `mj_factorI` does.
-    for k in (0..nv).rev() {
-        if h[k * nv + k] < 1e-15 || h[k * nv + k].is_nan() {
-            h[k * nv + k] = 1e-15;
-        }
-        let mut i = parent[k];
-        while let Some(ii) = i {
-            let a = h[k * nv + ii] / h[k * nv + k];
-            let mut j = Some(ii);
-            while let Some(jj) = j {
-                h[ii * nv + jj] -= a * h[k * nv + jj];
-                j = parent[jj];
+    TREE_ROWS.with_borrow_mut(|t| {
+        t.make(parent);
+        let TreeRows { adr, col, .. } = t;
+        // Eliminate from the leaves upward: each DOF only touches its ancestors. A pivot
+        // below 1e-15 (not positive definite: a massless body on a joint, or damping that
+        // feeds energy in) is clamped there, as MuJoCo's `mj_factorI` does.
+        for k in (0..nv).rev() {
+            let cols = &col[adr[k]..adr[k + 1]];
+            let diag = cols.len() - 1;
+            let d = &mut h[k * nv + k];
+            if *d < 1e-15 || d.is_nan() {
+                *d = 1e-15;
             }
-            h[k * nv + ii] = a;
-            i = parent[ii];
+            let inv = 1.0 / *d;
+            let (head, row_k) = h.split_at_mut(k * nv);
+            for p in (0..diag).rev() {
+                let ii = cols[p];
+                let tp = row_k[ii] * inv;
+                let row_i = &mut head[ii * nv..ii * nv + ii + 1];
+                for &c in &cols[..=p] {
+                    row_i[c] -= tp * row_k[c];
+                }
+                row_k[ii] = tp;
+            }
         }
-    }
+    });
 }
 
 /// Solve `M x = b` in place using the factor from `factor_mass_matrix`.
 pub fn solve_mass_matrix(model: &Model, qld: &[f64], x: &mut [f64]) {
     let nv = model.nv();
-    let parent = &model.dof_parent;
-    // x ← L⁻ᵀ x
-    for i in (0..nv).rev() {
-        let mut j = parent[i];
-        while let Some(jj) = j {
-            x[jj] -= qld[i * nv + jj] * x[i];
-            j = parent[jj];
+    TREE_ROWS.with_borrow_mut(|t| {
+        t.make(&model.dof_parent);
+        // Each row's ancestors, nearest first (the order of the walk up the tree).
+        let anc = |i: usize| t.col[t.adr[i]..t.adr[i + 1] - 1].iter().rev();
+        // x ← L⁻ᵀ x
+        for i in (0..nv).rev() {
+            let xi = x[i];
+            for &jj in anc(i) {
+                x[jj] -= qld[i * nv + jj] * xi;
+            }
         }
-    }
-    // x ← D⁻¹ x
-    for i in 0..nv {
-        x[i] /= qld[i * nv + i];
-    }
-    // x ← L⁻¹ x
-    for i in 0..nv {
-        let mut j = parent[i];
-        while let Some(jj) = j {
-            x[i] -= qld[i * nv + jj] * x[jj];
-            j = parent[jj];
+        // x ← D⁻¹ x
+        for i in 0..nv {
+            x[i] /= qld[i * nv + i];
         }
-    }
+        // x ← L⁻¹ x
+        for i in 0..nv {
+            let mut xi = x[i];
+            for &jj in anc(i) {
+                xi -= qld[i * nv + jj] * x[jj];
+            }
+            x[i] = xi;
+        }
+    });
 }
 
 /// Joint damping (`-damping · qvel`), plus joint limits. Requires `mass_matrix`.
