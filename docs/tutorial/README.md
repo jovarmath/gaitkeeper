@@ -11,7 +11,7 @@ pure Rust (`examples/run_robot.rs`):
 
 ```text
 cargo run --release --example run_robot                  # prints what it does
-cargo run --release --example run_robot --features viz   # and shows it in 3D (Rerun)
+cargo run --release --example run_robot --features studio   # and shows it in the app
 ```
 
 | | Chapter | You learn |

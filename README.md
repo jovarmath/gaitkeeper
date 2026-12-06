@@ -32,7 +32,7 @@ cargo test                                     # physics tests
 cargo test --features gpu                      # + GPU vs CPU agreement tests
 cargo run --release --example bench -- --phases
 cargo run --release --example run_robot             # a quadruped trots with its trained policy (numbers)
-cargo run --release --example run_robot --features viz   # ... and in 3D, live in Rerun
+cargo run --release --example run_robot --features studio   # ... and in the gaitkeeper app
 cargo run --release --example bench --features gpu
 
 # Visualization (install the viewer once: cargo install rerun-cli --version 0.45.0 --locked)

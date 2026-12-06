@@ -2,22 +2,19 @@
 //!
 //!   cargo run --release --example run_robot                    # numbers only
 //!   cargo run --release --example run_robot --features studio  # in the gaitkeeper app (egui)
-//!   cargo run --release --example run_robot --features viz     # + 3D, in Rerun
-//!   cargo run --release --example run_robot --features viz -- --save trot.rrd
 //!   cargo run --release --example run_robot -- --seconds 20 --push 1.0
 //!
 //! With `studio`, the robot trots in the gaitkeeper app: shove it (Ctrl+drag a body),
 //! throw balls at it, add stairs, or take the motors over from the policy (Controls).
 //!
-//! Otherwise, the whole loop of a real robot, printed as it goes. With the `viz` feature it is also
-//! shown live in the Rerun viewer, in real time (install the viewer once:
-//! `cargo install rerun-cli --version 0.45.0 --locked`); `--save` records instead. Every 20 ms (50 Hz) the robot
+//! Otherwise, the whole loop of a real robot, printed as it goes. Every 20 ms (50 Hz) the
+//! robot
 //!   1. senses: joint angles and speeds, body tilt and spin, the gait clock (`observe`),
 //!   2. decides: the policy turns that into 12 numbers in [-1, 1] (`Policy::act`),
 //!   3. acts: those become joint-angle targets for its 12 servos (`apply_action`),
 //!
 //! Then the physics runs 20 steps of 1 ms. Halfway through, the robot gets a sideways
-//! shove: it takes 1.5 m/s and keeps going; at 2.5 m/s it falls and restarts.
+//! shove: it takes 1.2 m/s and keeps going; from 1.4 m/s it falls and restarts.
 //!
 //! The policy (`policies/trot.policy`, not in git: `policies/` is ignored) comes from
 //! `examples/train.rs`, exported with `examples/export.rs`; without it, this says how
@@ -77,7 +74,7 @@ fn in_the_app(_: QuadrupedWalk, _: Policy) -> Result<(), Box<dyn std::error::Err
     unreachable!()
 }
 
-/// The loop written out, printing what the robot does (and, with `viz`, showing it).
+/// The loop written out, printing what the robot does.
 fn printed(task: QuadrupedWalk, policy: Policy) -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let get = |name: &str, default: f64| {
@@ -104,24 +101,6 @@ fn printed(task: QuadrupedWalk, policy: Policy) -> Result<(), Box<dyn std::error
         policy.action_size(),
         policy.layers.len()
     );
-    // The 3D view (feature `viz`).
-    #[cfg(feature = "viz")]
-    let viewer = {
-        use gaitkeeper::ui::viz::Viewer;
-        let save = args
-            .iter()
-            .position(|a| a == "--save")
-            .and_then(|i| args.get(i + 1));
-        match save {
-            Some(path) => Viewer::save(&model, path)?,
-            None => Viewer::spawn(&model)?,
-        }
-    };
-    #[cfg(feature = "viz")]
-    let realtime = !args.iter().any(|a| a == "--save");
-    #[cfg(not(feature = "viz"))]
-    println!("(numbers only; for the 3D view add `--features viz`)\n");
-    let start = std::time::Instant::now();
 
     println!("  time   x (m)   y (m)  height  speed (m/s)  tilt");
 
@@ -154,19 +133,6 @@ fn printed(task: QuadrupedWalk, policy: Policy) -> Result<(), Box<dyn std::error
             println!("  {t:5.2}  -- shoved sideways at {push} m/s --");
         }
 
-        // Show it, at the pace of the simulated clock.
-        #[cfg(feature = "viz")]
-        {
-            let mut data = env.data(0).clone();
-            gaitkeeper::forward(&model, &mut data); // contact forces too, for the arrows
-            data.time = t;
-            viewer.log(&model, &data)?;
-            let ahead = t - start.elapsed().as_secs_f64();
-            if realtime && ahead > 0.0 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(ahead));
-            }
-        }
-
         // Report twice a second.
         if i % 25 == 0 {
             let d = env.data(0);
@@ -184,7 +150,6 @@ fn printed(task: QuadrupedWalk, policy: Policy) -> Result<(), Box<dyn std::error
             );
         }
     }
-    let _ = start;
     println!(
         "\nwalked {walked:.1} m in {seconds} s ({:.2} m/s){}",
         walked / seconds,
