@@ -1285,12 +1285,12 @@ fn evaluate(
     rows: &Rows,
     jar: &[f64],
     force: &mut [f64],
-    mut block: impl FnMut(usize, usize, &[f64]),
+    mut block: impl FnMut(usize, usize, &Block),
 ) -> f64 {
     let mut cost = 0.0;
     force.fill(0.0);
     #[inline(always)]
-    fn quad<F: FnMut(usize, usize, &[f64])>(
+    fn quad<F: FnMut(usize, usize, &Block)>(
         rows: &Rows,
         jar: &[f64],
         i: usize,
@@ -1300,7 +1300,7 @@ fn evaluate(
     ) {
         force[i] = -rows.d[i] * jar[i];
         *cost += 0.5 * rows.d[i] * jar[i] * jar[i];
-        block(i, 1, &[rows.d[i]]);
+        block(i, 1, &Block::Diag(rows.d[i]));
     }
     for g in &rows.groups {
         match g.kind {
@@ -1345,22 +1345,20 @@ fn evaluate(
                         force[i + k] = -fnorm * (u[k - 1] / t) * f[k - 1];
                         gw[k] = -mu * f[k - 1] * u[k - 1] / t;
                     }
-                    let mut hb = [0.0; 36];
-                    for a in 0..dim {
-                        for b in 0..dim {
-                            let mut v = gw[a] * gw[b];
-                            if a > 0 && b > 0 {
-                                let delta = if a == b { 1.0 / t } else { 0.0 };
-                                let h2 = -mu
-                                    * f[a - 1]
-                                    * f[b - 1]
-                                    * (delta - u[a - 1] * u[b - 1] / (t * t * t));
-                                v += w * h2;
-                            }
-                            hb[a * dim + b] = dm * v;
-                        }
-                    }
-                    block(i, dim, &hb[..dim * dim]);
+                    block(
+                        i,
+                        dim,
+                        &Block::Cone {
+                            dim,
+                            dm,
+                            w,
+                            mu,
+                            t,
+                            gw,
+                            u,
+                            f,
+                        },
+                    );
                 }
             }
             RowKind::Equality => {
@@ -1379,6 +1377,86 @@ fn evaluate(
         }
     }
     cost
+}
+
+/// A group's block of the cost's Hessian in its rows, as `evaluate` reports it.
+pub(crate) enum Block {
+    /// One quadratic row: its `D`.
+    Diag(f64),
+    /// An elliptic cone on its surface, cost ½ dm w² with w = N − μT: the Hessian is
+    /// dm (∇w ∇wᵀ + w ∇²w).
+    Cone {
+        dim: usize,
+        dm: f64,
+        w: f64,
+        mu: f64,
+        t: f64,
+        gw: [f64; 6],
+        u: [f64; 5],
+        f: [f64; 5],
+    },
+}
+
+impl Block {
+    /// The block, dense (`dim × dim`, row-major) into `out`.
+    fn dense(&self, out: &mut Vec<f64>) {
+        match *self {
+            Block::Diag(d) => out.push(d),
+            Block::Cone {
+                dim,
+                dm,
+                w,
+                mu,
+                t,
+                gw,
+                u,
+                f,
+            } => {
+                for a in 0..dim {
+                    for b in 0..dim {
+                        let mut v = gw[a] * gw[b];
+                        if a > 0 && b > 0 {
+                            let delta = if a == b { 1.0 / t } else { 0.0 };
+                            let h2 = -mu
+                                * f[a - 1]
+                                * f[b - 1]
+                                * (delta - u[a - 1] * u[b - 1] / (t * t * t));
+                            v += w * h2;
+                        }
+                        out.push(dm * v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `vᵀ B v`, without forming the block.
+    fn quad_form(&self, v: &[f64]) -> f64 {
+        match *self {
+            Block::Diag(d) => v[0] * d * v[0],
+            Block::Cone {
+                dim,
+                dm,
+                w,
+                mu,
+                t,
+                gw,
+                u,
+                f,
+            } => {
+                let (mut g, mut ff, mut fu) = (0.0, 0.0, 0.0);
+                for a in 0..dim {
+                    g += gw[a] * v[a];
+                }
+                for a in 1..dim {
+                    let fv = f[a - 1] * v[a];
+                    ff += fv * fv;
+                    fu += fv * u[a - 1];
+                }
+                dm * (g * g - w * mu * (ff / t - fu * fu / (t * t * t)))
+            }
+        }
+    }
 }
 
 /// `cost(jar + α·jp) − cost(jar)` of the constraint rows, row by row without cancellation
@@ -1416,9 +1494,12 @@ fn cost_change(rows: &Rows, jar: &[f64], jp: &[f64], alpha: f64) -> f64 {
             }
             RowKind::Elliptic if g.len > 1 => {
                 let (i, dim) = (g.start, g.len);
-                let x: Vec<f64> = (i..i + dim).map(|k| jar[k] + alpha * jp[k]).collect();
+                let mut x = [0.0; 6];
+                for k in 0..dim {
+                    x[k] = jar[i + k] + alpha * jp[i + k];
+                }
                 let (zs, cs) = cone_cost(rows, g, &jar[i..i + dim]);
-                let (zx, cx) = cone_cost(rows, g, &x);
+                let (zx, cx) = cone_cost(rows, g, &x[..dim]);
                 dc += match (zs, zx) {
                     (0, 0) => 0.0,
                     (2, 2) => (i..i + dim).map(quad).sum(),
@@ -1584,7 +1665,7 @@ fn solve_with(
             let cost = 0.5 * dot_n(&diff, &mdiff)
                 + evaluate(rows, &jar, &mut force, |s, len, hb| {
                     blocks.push((s, len, bval.len()));
-                    bval.extend_from_slice(hb);
+                    hb.dense(&mut bval);
                     state[s..s + len].fill(if len == 1 { 1 } else { 2 });
                 });
             let mut g = mdiff.clone();
@@ -1645,59 +1726,7 @@ fn solve_with(
                     } else {
                         hess.copy_from_slice(m);
                     }
-                    for &(s, len, off) in &blocks {
-                        // A cone's rows share their columns: Jᵀ H J as Jᵀ (H J).
-                        let (c0, _) = rows.row(s);
-                        if len > 1 && (1..len).all(|x| rows.row(s + x).0 == c0) {
-                            let k = c0.len();
-                            tmp.clear();
-                            tmp.resize(len * k, 0.0);
-                            for x in 0..len {
-                                for y in 0..len {
-                                    let hxy = bval[off + x * len + y];
-                                    if hxy == 0.0 {
-                                        continue;
-                                    }
-                                    let vy = rows.row(s + y).1;
-                                    let t = &mut tmp[x * k..(x + 1) * k];
-                                    for (t, v) in t.iter_mut().zip(vy) {
-                                        *t += hxy * v;
-                                    }
-                                }
-                            }
-                            for x in 0..len {
-                                let vx = rows.row(s + x).1;
-                                let t = &tmp[x * k..(x + 1) * k];
-                                for (ia, (&r, jr)) in c0.iter().zip(vx).enumerate() {
-                                    let row = &mut hess[r * nv..=r * nv + r];
-                                    for (&c, tc) in c0[..=ia].iter().zip(t) {
-                                        row[c] += jr * tc;
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        for x in 0..len {
-                            let (cx, vx) = rows.row(s + x);
-                            for y in 0..len {
-                                let hxy = bval[off + x * len + y];
-                                if hxy == 0.0 {
-                                    continue;
-                                }
-                                let (cy, vy) = rows.row(s + y);
-                                for (&r, jr) in cx.iter().zip(vx) {
-                                    let row = &mut hess[r * nv..=r * nv + r];
-                                    let jh = jr * hxy;
-                                    for (&c, jc) in cy.iter().zip(vy) {
-                                        if c > r {
-                                            break;
-                                        }
-                                        row[c] += jh * jc;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    add_blocks(rows, &blocks, &bval, &mut hess, nv, &mut tmp);
                     if sparse {
                         factor.factor(&hess);
                     } else {
@@ -1756,6 +1785,71 @@ fn solve_with(
     qfrc
 }
 
+/// Add `Jᵀ H J` of each block `(first row, rows, offset in bval)` to the lower triangle of
+/// the dense `hess` (`nv × nv`).
+fn add_blocks(
+    rows: &Rows,
+    blocks: &[(usize, usize, usize)],
+    bval: &[f64],
+    hess: &mut [f64],
+    nv: usize,
+    tmp: &mut Vec<f64>,
+) {
+    for &(s, len, off) in blocks {
+        // A cone's rows share their columns: Jᵀ H J as Jᵀ (H J).
+        let (c0, _) = rows.row(s);
+        if len > 1 && (1..len).all(|x| rows.row(s + x).0 == c0) {
+            let k = c0.len();
+            tmp.clear();
+            tmp.resize(len * k, 0.0);
+            for x in 0..len {
+                for y in 0..len {
+                    let hxy = bval[off + x * len + y];
+                    if hxy == 0.0 {
+                        continue;
+                    }
+                    let vy = rows.row(s + y).1;
+                    let t = &mut tmp[x * k..(x + 1) * k];
+                    for (t, v) in t.iter_mut().zip(vy) {
+                        *t += hxy * v;
+                    }
+                }
+            }
+            for x in 0..len {
+                let vx = rows.row(s + x).1;
+                let t = &tmp[x * k..(x + 1) * k];
+                for (ia, (&r, jr)) in c0.iter().zip(vx).enumerate() {
+                    let row = &mut hess[r * nv..=r * nv + r];
+                    for (&c, tc) in c0[..=ia].iter().zip(t) {
+                        row[c] += jr * tc;
+                    }
+                }
+            }
+            continue;
+        }
+        for x in 0..len {
+            let (cx, vx) = rows.row(s + x);
+            for y in 0..len {
+                let hxy = bval[off + x * len + y];
+                if hxy == 0.0 {
+                    continue;
+                }
+                let (cy, vy) = rows.row(s + y);
+                for (&r, jr) in cx.iter().zip(vx) {
+                    let row = &mut hess[r * nv..=r * nv + r];
+                    let jh = jr * hxy;
+                    for (&c, jc) in cy.iter().zip(vy) {
+                        if c > r {
+                            break;
+                        }
+                        row[c] += jh * jc;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A point of the line search: the step, the cost there relative to the start, and the
 /// cost's first and second derivatives along the search direction.
 #[derive(Clone, Copy)]
@@ -1812,11 +1906,7 @@ impl<'a> LineSearch<'a> {
         let jp = self.jp;
         let mut d2 = self.pmp;
         evaluate(self.rows, &self.ja, &mut self.force, |s, len, hb| {
-            for x in 0..len {
-                for y in 0..len {
-                    d2 += jp[s + x] * hb[x * len + y] * jp[s + y];
-                }
-            }
+            d2 += hb.quad_form(&jp[s..s + len]);
         });
         let mut d1 = alpha * self.pmp + self.pmd;
         for (f, p) in self.force.iter().zip(jp) {
