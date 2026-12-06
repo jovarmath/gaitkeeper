@@ -1,0 +1,5 @@
+# Builds inside this repository use AVX/AVX2 (as MuJoCo's own builds do), for the solver's
+# short dot products; FMA stays off so results round exactly as before. Crates that depend
+# on gaitkeeper are unaffected. Remove for CPUs without AVX2 (before 2013).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-feature=+avx,+avx2"]
