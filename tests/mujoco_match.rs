@@ -323,6 +323,12 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// A `<pair>` that sets nothing takes MuJoCo's fixed defaults, not its geoms' values.
+#[test]
+fn pair_defaults_match_mujoco() {
+    check_contact("pair_defaults", 1e-8);
+}
+
 /// `<attach>`: a body of another model file, with its defaults, compiler settings,
 /// tendons, equalities and actuators, under a name prefix.
 #[test]

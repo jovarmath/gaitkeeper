@@ -141,9 +141,24 @@ pub struct ContactPair {
 }
 
 impl ContactPair {
-    /// A pair with the parameters MuJoCo gives an unspecified `<pair>`: those of the
-    /// higher-priority surface, else mixed (`max` friction and condim, averaged solref and
-    /// solimp); the larger margin and gap.
+    /// A pair with MuJoCo's defaults for `<pair>` (they do not depend on the geoms):
+    /// condim 3, friction `1 1 0.005 0.0001 0.0001`, the default solref and solimp, no
+    /// margin or gap.
+    pub fn with_defaults(pair: [crate::collision::Collider; 2]) -> Self {
+        Self {
+            pair,
+            condim: 3,
+            friction: [1.0, 1.0, 0.005, 0.0001, 0.0001],
+            solref: SOLREF,
+            solimp: SOLIMP,
+            margin: 0.0,
+            gap: 0.0,
+        }
+    }
+
+    /// A pair with the parameters of its two surfaces as a contact between them would
+    /// have: those of the higher-priority surface, else mixed (`max` friction and condim,
+    /// averaged solref and solimp); the larger margin and gap.
     pub fn new(pair: [crate::collision::Collider; 2], a: &Surface, b: &Surface) -> Self {
         let m = crate::constraint::mix(a, b);
         let f = m.friction;

@@ -1,0 +1,20 @@
+<!-- A <pair> that sets nothing: MuJoCo gives it fixed defaults (condim 3, friction
+     1 1 0.005, default solref/solimp, no margin or gap), not the geoms' own values, which
+     here all differ. Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="pair_defaults">
+  <option timestep="0.002"/>
+  <default>
+    <geom contype="0" conaffinity="0" margin="0.004" gap="0.001" friction="0.3 0.02 0.001"
+          solref="0.05 2" condim="6"/>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 1" priority="1"/>
+    <body pos="0 0 0.08" euler="10 20 0">
+      <freejoint/>
+      <geom name="box" type="box" size="0.1 0.06 0.04"/>
+    </body>
+  </worldbody>
+  <contact>
+    <pair geom1="floor" geom2="box"/>
+  </contact>
+</mujoco>

@@ -1997,7 +1997,8 @@ impl<'a> Builder<'a, '_> {
                         return Ok(());
                     }
                 };
-                let mut p = crate::model::ContactPair::new([a.0, b.0], &a.1, &b.1);
+                // Unset attributes take MuJoCo's pair defaults, not the geoms' values.
+                let mut p = crate::model::ContactPair::with_defaults([a.0, b.0]);
                 if let Some(c) = self.get(el, class, "condim") {
                     p.condim = parse_num(c)? as usize;
                     if ![1, 3, 4, 6].contains(&p.condim) {
