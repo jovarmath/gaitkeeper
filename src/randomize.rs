@@ -138,6 +138,9 @@ impl Randomization {
             if let Some(s) = draw(self.strength, rng) {
                 a.gain[i] = a.gain[i].map(|x| x * s);
                 a.bias[i] = a.bias[i].map(|x| x * s);
+                if let Some(ts) = &mut a.torque_speed[i] {
+                    ts.peak *= s;
+                }
             }
         }
         // ---- Joints ----

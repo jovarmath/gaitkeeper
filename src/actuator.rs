@@ -82,6 +82,10 @@ pub fn actuation(model: &Model, data: &mut Data) {
         if let Some([lo, hi]) = a.forcerange[i] {
             force = force.clamp(lo, hi);
         }
+        if let Some(ts) = a.torque_speed[i] {
+            let cap = ts.cap(force, vel);
+            force = force.clamp(-cap, cap);
+        }
         data.actuator_force[i] = force;
         let gear = a.gear[i];
         match a.transmission(i) {
@@ -170,6 +174,18 @@ pub(crate) fn velocity_derivative(model: &Model, data: &Data, i: usize) -> f64 {
         let f = data.actuator_force[i];
         if f <= lo || f >= hi {
             return 0.0;
+        }
+    }
+    if let Some(ts) = a.torque_speed[i] {
+        // On the back-EMF line the force falls with speed: that slope (a damping).
+        let (f, v) = (data.actuator_force[i], data.actuator_velocity[i]);
+        let cap = ts.cap(f, v);
+        if f.abs() >= cap {
+            return if f * v > 0.0 && cap > 0.0 {
+                -ts.peak / ts.speed
+            } else {
+                0.0
+            };
         }
     }
     let (bias_vel, gain_vel) = match &a.muscle[i] {
@@ -462,6 +478,71 @@ mod tests {
         Transmission, WORLD,
     };
     use crate::{Data, forward, step};
+
+    /// A flywheel on a hinge (no gravity) with a motor: `I dv/dt = force`.
+    fn flywheel(peak: f64, speed: f64, integrator: Integrator) -> (Model, f64) {
+        let inertia = 0.02;
+        let mut m = Model::new(1e-3);
+        m.gravity = [0.0; 3];
+        let b = m.add_body(
+            "wheel",
+            WORLD,
+            BodyDesc {
+                mass: 1.0,
+                inertia: [inertia; 3],
+                ..Default::default()
+            },
+        );
+        let j = m.add_joint(b, JointKind::Hinge, [0.0, 0.0, 1.0]);
+        let a = m.add_motor(j, 1.0, 1e9);
+        m.set_torque_speed(a, peak, speed);
+        m.integrator = integrator;
+        (m, inertia)
+    }
+
+    #[test]
+    fn a_motor_fades_along_its_torque_speed_line() {
+        let (peak, speed) = (2.0, 30.0);
+        for integ in [Integrator::Euler, Integrator::ImplicitFast] {
+            let (m, inertia) = flywheel(peak, speed, integ);
+            let mut d = Data::new(&m);
+            d.ctrl[0] = 100.0; // far more than it can give: on the line all the way
+            let t = 0.5;
+            for _ in 0..(t / m.timestep).round() as usize {
+                step(&m, &mut d);
+            }
+            // I dv/dt = peak (1 − v/speed)  ⇒  v = speed (1 − exp(−t peak / (I speed)))
+            let exact = speed * (1.0 - (-t * peak / (inertia * speed)).exp());
+            let v = d.qvel[0];
+            assert!(
+                (v - exact).abs() < 0.01 * exact,
+                "{integ:?}: {v} vs {exact}"
+            );
+            // Never faster than the no-load speed.
+            for _ in 0..3000 {
+                step(&m, &mut d);
+            }
+            assert!(
+                d.qvel[0] < speed && d.qvel[0] > 0.99 * speed,
+                "{}",
+                d.qvel[0]
+            );
+        }
+    }
+
+    #[test]
+    fn braking_gets_the_full_peak() {
+        let (m, _) = flywheel(2.0, 30.0, Integrator::Euler);
+        let mut d = Data::new(&m);
+        d.qvel[0] = 25.0;
+        d.ctrl[0] = -100.0;
+        forward(&m, &mut d);
+        assert_eq!(d.actuator_force[0], -2.0);
+        // Pushing along the motion at 25 of 30 rad/s: a sixth of the peak.
+        d.ctrl[0] = 100.0;
+        forward(&m, &mut d);
+        assert!((d.actuator_force[0] - 2.0 / 6.0).abs() < 1e-12);
+    }
 
     /// A point-mass pendulum (1 kg, 1 m) on a hinge about y.
     fn pendulum(integrator: Integrator) -> Model {

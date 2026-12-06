@@ -330,6 +330,29 @@ impl Default for Muscle {
     }
 }
 
+/// An electric motor's torque–speed limit (its back-EMF line), in actuator units: turning
+/// at speed `v` it can push along the motion with at most `peak · (1 − |v| / speed)`, and
+/// against it (braking) with `peak`. Real motors fade this way; `forcerange` alone does
+/// not (MuJoCo has no such limit built in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TorqueSpeed {
+    /// Most force at standstill (stall torque, or the driver's current limit).
+    pub peak: f64,
+    /// Speed at which no force is left (no-load speed).
+    pub speed: f64,
+}
+
+impl TorqueSpeed {
+    /// The most force available along `force`'s direction at velocity `v`.
+    pub fn cap(&self, force: f64, v: f64) -> f64 {
+        if force * v > 0.0 {
+            self.peak * (1.0 - v.abs() / self.speed).max(0.0)
+        } else {
+            self.peak
+        }
+    }
+}
+
 /// One actuator, for `Model::add_actuator` (fields as in `Actuators`). The default is a
 /// motor with gain 1 and no limits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -344,6 +367,7 @@ pub struct ActuatorDesc {
     pub forcerange: Option<[f64; 2]>,
     pub actrange: Option<[f64; 2]>,
     pub actearly: bool,
+    pub torque_speed: Option<TorqueSpeed>,
 }
 
 impl Default for ActuatorDesc {
@@ -359,6 +383,7 @@ impl Default for ActuatorDesc {
             forcerange: None,
             actrange: None,
             actearly: false,
+            torque_speed: None,
         }
     }
 }
@@ -394,6 +419,8 @@ pub struct Actuators {
     pub actrange: Vec<Option<[f64; 2]>>,
     /// Use the activation after this step's update (no one-step delay).
     pub actearly: Vec<bool>,
+    /// Motor torque–speed limits (`TorqueSpeed`), after `forcerange`.
+    pub torque_speed: Vec<Option<TorqueSpeed>>,
 }
 
 impl Actuators {
@@ -1047,7 +1074,19 @@ impl Model {
         a.forcerange.push(desc.forcerange);
         a.actrange.push(desc.actrange);
         a.actearly.push(desc.actearly);
+        a.torque_speed.push(desc.torque_speed);
         a.kind.len() - 1
+    }
+
+    /// Give actuator `i` a motor's torque–speed limit (see `TorqueSpeed`): `peak` force at
+    /// standstill, none left at `speed` (both in actuator units: N·m and rad/s for a hinge
+    /// with gear 1).
+    pub fn set_torque_speed(&mut self, i: usize, peak: f64, speed: f64) {
+        assert!(
+            peak > 0.0 && speed > 0.0,
+            "a torque-speed limit needs peak > 0 and speed > 0"
+        );
+        self.actuators.torque_speed[i] = Some(TorqueSpeed { peak, speed });
     }
 
     /// Add a position servo on hinge/slide joint `jnt`: `ctrl` is the target position,
