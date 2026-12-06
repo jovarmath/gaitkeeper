@@ -185,6 +185,28 @@ impl Rows {
         self.kind.len()
     }
 
+    /// No rows, keeping the storage (the next step's rows reuse it).
+    fn recycle(mut self) -> Self {
+        self.kind.clear();
+        self.id.clear();
+        self.pos.clear();
+        self.margin.clear();
+        self.diag_a.clear();
+        self.r.clear();
+        self.d.clear();
+        self.aref.clear();
+        self.floss.clear();
+        self.force.clear();
+        self.contacts.clear();
+        self.iterations = 0;
+        self.qacc.clear();
+        self.groups.clear();
+        self.sp_adr.clear();
+        self.sp_col.clear();
+        self.sp_val.clear();
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.kind.is_empty()
     }
@@ -559,44 +581,42 @@ pub(crate) fn mix(a: &Surface, b: &Surface) -> Surface {
 }
 
 /// Contacts found by the collision pass (`data.contacts`), in MuJoCo's form.
-fn mujoco_contacts(model: &Model, data: &Data) -> Vec<ConContact> {
+fn mujoco_contacts(model: &Model, data: &Data, out: &mut Vec<ConContact>) {
     use crate::collision::Collider;
     let surface = |c: Collider| match c {
         Collider::Ground => model.ground.map(|g| g.surface).unwrap_or_default(),
         Collider::Sphere(s) => model.spheres.surface[s],
         Collider::Geom(g) => model.geoms.surface[g],
     };
-    data.contacts
-        .iter()
-        .map(|cf| {
-            let c = &cf.contact;
-            // An explicit `<pair>`'s own parameters, else the two surfaces mixed.
-            let (friction, dim, solref, solimp) = match c.explicit {
-                Some(p) => {
-                    let p = &model.contact_pairs[p];
-                    (p.friction, p.condim, p.solref, p.solimp)
-                }
-                None => {
-                    let m = mix(&surface(c.pair[0]), &surface(c.pair[1]));
-                    let f = m.friction;
-                    ([f[0], f[0], f[1], f[2], f[2]], m.condim, m.solref, m.solimp)
-                }
-            };
-            let friction = friction.map(|x| x.max(MINMU));
-            ConContact {
-                body: c.body,
-                pos: c.pos,
-                frame: make_frame(c.normal, c.tangent),
-                dist: c.margin - c.depth,
-                margin: c.margin,
-                friction,
-                dim,
-                solref,
-                solimp,
-                mu: friction[0],
+    out.clear();
+    out.extend(data.contacts.iter().map(|cf| {
+        let c = &cf.contact;
+        // An explicit `<pair>`'s own parameters, else the two surfaces mixed.
+        let (friction, dim, solref, solimp) = match c.explicit {
+            Some(p) => {
+                let p = &model.contact_pairs[p];
+                (p.friction, p.condim, p.solref, p.solimp)
             }
-        })
-        .collect()
+            None => {
+                let m = mix(&surface(c.pair[0]), &surface(c.pair[1]));
+                let f = m.friction;
+                ([f[0], f[0], f[1], f[2], f[2]], m.condim, m.solref, m.solimp)
+            }
+        };
+        let friction = friction.map(|x| x.max(MINMU));
+        ConContact {
+            body: c.body,
+            pos: c.pos,
+            frame: make_frame(c.normal, c.tangent),
+            dist: c.margin - c.depth,
+            margin: c.margin,
+            friction,
+            dim,
+            solref,
+            solimp,
+            mu: friction[0],
+        }
+    }));
 }
 
 /// Build every constraint row for the current state (needs `fwd_position`,
@@ -606,8 +626,9 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
         data.invweight = invweight0(model);
     }
     let nv = model.nv();
+    // The last step's rows, emptied: their storage is reused.
+    let mut rows = std::mem::take(&mut data.efc).recycle();
     let (body_w, dof_w) = &data.invweight;
-    let mut rows = Rows::default();
     let j = &model.joints;
     let unit = |d: usize| {
         let mut jac = vec![0.0; nv];
@@ -892,11 +913,26 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             if dist < margin {
                 let d = j.dof_adr[jnt];
                 let start = rows.len();
-                let mut jac = vec![0.0; nv];
-                for k in 0..3 {
-                    jac[d + k] = -axis[k];
+                let (cols, vals) = ([d, d + 1, d + 2], axis.map(|a| -a));
+                let n = vals.iter().filter(|v| **v != 0.0).count();
+                let (mut c, mut v) = ([0; 3], [0.0; 3]);
+                for (k, (&ck, &vk)) in cols
+                    .iter()
+                    .zip(&vals)
+                    .filter(|(_, v)| **v != 0.0)
+                    .enumerate()
+                {
+                    (c[k], v[k]) = (ck, vk);
                 }
-                rows.push(RowKind::Limit, jnt, &jac, dist, margin, dof_w[d]);
+                rows.push_sparse(
+                    RowKind::Limit,
+                    jnt,
+                    &c[..n],
+                    &v[..n],
+                    dist,
+                    margin,
+                    dof_w[d],
+                );
                 group(
                     &mut rows,
                     start,
@@ -920,9 +956,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             let dist = side * (range[if side < 0.0 { 0 } else { 1 }] - q);
             if dist < margin {
                 let start = rows.len();
-                let mut jac = vec![0.0; nv];
-                jac[d] = -side;
-                rows.push(RowKind::Limit, jnt, &jac, dist, margin, dof_w[d]);
+                rows.push_sparse(RowKind::Limit, jnt, &[d], &[-side], dist, margin, dof_w[d]);
                 group(
                     &mut rows,
                     start,
@@ -965,7 +999,8 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     }
 
     // ---- Contacts ----
-    let contacts = mujoco_contacts(model, data);
+    let mut contacts = std::mem::take(&mut rows.contacts);
+    mujoco_contacts(model, data, &mut contacts);
     let more: usize = contacts.iter().map(|c| 2 * c.dim.max(1) - 1).sum();
     rows.reserve(more, more * 12);
     let (mut chain, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
@@ -1079,9 +1114,10 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     // ---- Softness of each row (MuJoCo's mj_makeImpedance, classic integrators) ----
     let n = rows.len();
     let h = model.timestep;
-    rows.r = vec![0.0; n];
-    rows.d = vec![0.0; n];
-    rows.aref = vec![0.0; n];
+    rows.r.resize(n, 0.0);
+    rows.d.resize(n, 0.0);
+    rows.aref.resize(n, 0.0);
+    let mut rk = Vec::new();
     for gi in 0..rows.groups.len() {
         let g = rows.groups[gi];
         let mut sr = g.solref;
@@ -1109,17 +1145,18 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
         let imp = impedance(&si, g.imp_pos.unwrap_or(rows.pos[i] - rows.margin[i]));
         let r_base = ((1.0 - imp) * rows.diag_a[i] / imp).max(MINVAL);
         // Per-row R and spring stiffness (friction directions have no spring).
-        let mut rk = vec![
+        rk.clear();
+        rk.resize(
+            g.len,
             (
                 r_base,
                 if matches!(g.kind, RowKind::Friction | RowKind::TendonFriction) {
                     0.0
                 } else {
                     k_spring
-                }
-            );
-            g.len
-        ];
+                },
+            ),
+        );
         let ratio = opts.impratio;
         match g.kind {
             RowKind::Equality => {
@@ -1558,7 +1595,37 @@ fn cone_cost(rows: &Rows, g: &Group, jar: &[f64]) -> (u8, f64) {
     }
 }
 
+/// The solver's working vectors, kept per thread between calls (no allocation per step).
+#[derive(Default)]
+struct Work {
+    ja: Vec<f64>,
+    jar: Vec<f64>,
+    jp: Vec<f64>,
+    force: Vec<f64>,
+    diff: Vec<f64>,
+    mdiff: Vec<f64>,
+    a: Vec<f64>,
+    g: Vec<f64>,
+    p: Vec<f64>,
+    mp: Vec<f64>,
+    minv: Vec<f64>,
+    v: Vec<f64>,
+    tmp: Vec<f64>,
+    state: Vec<u8>,
+    fstate: Vec<u8>,
+    blocks: Vec<(usize, Block)>,
+    base: Vec<(i8, f64)>,
+}
+
+/// `v` emptied and refilled with `n` copies of `x`.
+fn refill<T: Clone>(mut v: Vec<T>, n: usize, x: T) -> Vec<T> {
+    v.clear();
+    v.resize(n, x);
+    v
+}
+
 thread_local! {
+    static WORK: std::cell::RefCell<Work> = std::cell::RefCell::new(Work::default());
     static HESS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The sparse factor, whose analysis carries over to the next step on this thread.
     static FACTOR: std::cell::RefCell<Cholesky> = std::cell::RefCell::new(Cholesky::default());
@@ -1615,27 +1682,37 @@ fn solve_with(
             }
         }
     };
-    let (mut ja, mut jar, mut jp) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-    let mut force = vec![0.0; n];
-    let (mut diff, mut mdiff) = (vec![0.0; nv], vec![0.0; nv]);
-    let mut a = a0.to_vec();
+    let mut w = WORK.with_borrow_mut(std::mem::take);
+    let mut ja = refill(std::mem::take(&mut w.ja), n, 0.0);
+    let mut jar = refill(std::mem::take(&mut w.jar), n, 0.0);
+    let mut jp = refill(std::mem::take(&mut w.jp), n, 0.0);
+    let mut force = refill(std::mem::take(&mut w.force), n, 0.0);
+    let mut diff = refill(std::mem::take(&mut w.diff), nv, 0.0);
+    let mut mdiff = refill(std::mem::take(&mut w.mdiff), nv, 0.0);
+    let mut a = std::mem::take(&mut w.a);
+    a.clear();
+    a.extend_from_slice(a0);
     rows.iterations = 0;
     if n > 0 {
         // Start from the last step's answer if it is better (cost relative to a0's).
-        if let Some(w) = warm.filter(|w| w.len() == nv) {
-            rows.mul(w, &mut ja);
-            let jarw: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
-            let mut cw = evaluate(rows, &jarw, &mut force, |_, _, _| {});
+        if let Some(warm) = warm.filter(|w| w.len() == nv) {
+            rows.mul(warm, &mut ja);
+            for i in 0..n {
+                jar[i] = ja[i] - rows.aref[i];
+            }
+            let mut cw = evaluate(rows, &jar, &mut force, |_, _, _| {});
             for k in 0..nv {
-                diff[k] = w[k] - a0[k];
+                diff[k] = warm[k] - a0[k];
             }
             mul_m(&diff, &mut mdiff);
             cw += 0.5 * dot_n(&diff, &mdiff);
             rows.mul(a0, &mut ja);
-            let jar0: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
-            let c0 = evaluate(rows, &jar0, &mut force, |_, _, _| {});
+            for i in 0..n {
+                jar[i] = ja[i] - rows.aref[i];
+            }
+            let c0 = evaluate(rows, &jar, &mut force, |_, _, _| {});
             if cw <= c0 {
-                a.copy_from_slice(w);
+                a.copy_from_slice(warm);
             }
         }
         let trace: f64 = (0..nv).map(|i| m[i * nv + i]).sum();
@@ -1653,11 +1730,18 @@ fn solve_with(
         // Each row's part in the Hessian (0 none, 1 its own `D`, 2 a cone block), now and
         // when it was last factored: the factor is kept, or updated row by row, while
         // few rows change (MuJoCo's `HessianIncremental`).
-        let (mut state, mut fstate) = (vec![0u8; n], vec![0u8; n]);
+        let mut state = refill(std::mem::take(&mut w.state), n, 0u8);
+        let mut fstate = refill(std::mem::take(&mut w.fstate), n, 0u8);
         let mut factored = false;
-        let mut blocks = Vec::new();
-        let mut v = vec![0.0; nv];
-        let mut tmp = Vec::new();
+        let mut blocks = std::mem::take(&mut w.blocks);
+        blocks.clear();
+        let mut v = refill(std::mem::take(&mut w.v), nv, 0.0);
+        let mut tmp = std::mem::take(&mut w.tmp);
+        let mut g = std::mem::take(&mut w.g);
+        let mut p = std::mem::take(&mut w.p);
+        let mut mp = refill(std::mem::take(&mut w.mp), nv, 0.0);
+        let mut minv_g = std::mem::take(&mut w.minv);
+        let mut base = std::mem::take(&mut w.base);
         loop {
             // Cost, gradient M(a − a0) − Jᵀf and Hessian M + Jᵀ H J at `a`.
             rows.mul(&a, &mut ja);
@@ -1675,10 +1759,8 @@ fn solve_with(
                     blocks.push((s, *hb));
                     state[s..s + len].fill(if len == 1 { 1 } else { 2 });
                 });
-            let mut g = mdiff.clone();
-            for v in g.iter_mut() {
-                *v = -*v;
-            }
+            g.clear();
+            g.extend(mdiff.iter().map(|x| -x));
             rows.mul_t_add(&force, &mut g);
             // `g` is now minus the gradient; the Newton direction p = H⁻¹ (−gradient).
             let gradient = scale * g.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -1687,7 +1769,8 @@ fn solve_with(
             let done = match last_cost {
                 None => {
                     gradient < tol && {
-                        let mut minv_g = g.clone();
+                        minv_g.clear();
+                        minv_g.extend_from_slice(&g);
                         solve_mass_matrix(model, &data.qld, &mut minv_g);
                         (0.5 * scale * dot_n(&g, &minv_g)).max(0.0) < tol
                     }
@@ -1743,7 +1826,8 @@ fn solve_with(
                 fstate.copy_from_slice(&state);
                 factored = true;
             }
-            let mut p = g.clone();
+            p.clear();
+            p.extend_from_slice(&g);
             if sparse {
                 factor.solve(&mut p);
             } else {
@@ -1761,13 +1845,20 @@ fn solve_with(
                 break;
             }
             rows.mul(&p, &mut jp);
-            let mut mp = vec![0.0; nv];
             mul_m(&p, &mut mp);
             // MuJoCo's line search tolerance: `tolerance · ls_tolerance · |p| / scale`.
             let pnorm = p.iter().map(|x| x * x).sum::<f64>().sqrt();
             let gtol = tol * opts.ls_tolerance * pnorm / scale;
-            let search = LineSearch::new(rows, dot_n(&p, &mp), dot_n(&mp, &diff), &jar, &jp);
+            let mut search = LineSearch::new(
+                rows,
+                dot_n(&p, &mp),
+                dot_n(&mp, &diff),
+                &jar,
+                &jp,
+                std::mem::take(&mut base),
+            );
             let alpha = search.run(gtol, opts.ls_iterations);
+            base = search.base;
             rows.iterations += 1;
             for k in 0..nv {
                 a[k] += alpha * p[k];
@@ -1779,16 +1870,22 @@ fn solve_with(
         }
         HESS.with_borrow_mut(|h| *h = hess);
         FACTOR.with_borrow_mut(|f| *f = factor);
+        (w.state, w.fstate, w.blocks, w.v, w.tmp) = (state, fstate, blocks, v, tmp);
+        (w.g, w.p, w.mp, w.minv, w.base) = (g, p, mp, minv_g, base);
     }
     rows.mul(&a, &mut ja);
     for i in 0..n {
         jar[i] = ja[i] - rows.aref[i];
     }
     evaluate(rows, &jar, &mut force, |_, _, _| {});
-    rows.force = force;
-    rows.qacc = a;
+    rows.force.clear();
+    rows.force.extend_from_slice(&force);
+    rows.qacc.clear();
+    rows.qacc.extend_from_slice(&a);
     let mut qfrc = vec![0.0; nv];
     rows.mul_t_add(&rows.force, &mut qfrc);
+    (w.ja, w.jar, w.jp, w.force, w.diff, w.mdiff, w.a) = (ja, jar, jp, force, diff, mdiff, a);
+    WORK.with_borrow_mut(|x| *x = w);
     qfrc
 }
 
@@ -1982,22 +2079,26 @@ struct LineSearch<'a> {
 }
 
 impl<'a> LineSearch<'a> {
-    fn new(rows: &'a Rows, pmp: f64, pmd: f64, jar: &'a [f64], jp: &'a [f64]) -> Self {
-        let base = rows
-            .groups
-            .iter()
-            .map(|g| match g.kind {
-                RowKind::Friction | RowKind::TendonFriction => {
-                    let i = g.start;
-                    friction_zone(jar[i], rows.r[i], rows.floss[i], rows.d[i])
-                }
-                RowKind::Elliptic if g.len > 1 => {
-                    let (z, c) = cone_cost(rows, g, &jar[g.start..g.start + g.len]);
-                    (z as i8, c)
-                }
-                _ => (0, 0.0),
-            })
-            .collect();
+    fn new(
+        rows: &'a Rows,
+        pmp: f64,
+        pmd: f64,
+        jar: &'a [f64],
+        jp: &'a [f64],
+        mut base: Vec<(i8, f64)>,
+    ) -> Self {
+        base.clear();
+        base.extend(rows.groups.iter().map(|g| match g.kind {
+            RowKind::Friction | RowKind::TendonFriction => {
+                let i = g.start;
+                friction_zone(jar[i], rows.r[i], rows.floss[i], rows.d[i])
+            }
+            RowKind::Elliptic if g.len > 1 => {
+                let (z, c) = cone_cost(rows, g, &jar[g.start..g.start + g.len]);
+                (z as i8, c)
+            }
+            _ => (0, 0.0),
+        }));
         Self {
             rows,
             pmp,
@@ -2096,7 +2197,7 @@ impl<'a> LineSearch<'a> {
     /// The step: Newton steps from 0 until the minimum is bracketed, then a bracketed
     /// Newton / Illinois secant / bisection search; done once |φ'| < `gtol` with the cost
     /// lowered, or out of evaluations (the best point found; 0 if none lowers the cost).
-    fn run(mut self, gtol: f64, max: usize) -> f64 {
+    fn run(&mut self, gtol: f64, max: usize) -> f64 {
         let max = max.max(1);
         let p0 = self.eval(0.0);
         let mut p1 = self.eval(-p0.d1 / p0.d2);
