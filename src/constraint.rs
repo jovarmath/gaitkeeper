@@ -1380,6 +1380,7 @@ fn evaluate(
 }
 
 /// A group's block of the cost's Hessian in its rows, as `evaluate` reports it.
+#[derive(Clone, Copy)]
 pub(crate) enum Block {
     /// One quadratic row: its `D`.
     Diag(f64),
@@ -1430,100 +1431,108 @@ impl Block {
         }
     }
 
-    /// `vᵀ B v`, without forming the block.
-    fn quad_form(&self, v: &[f64]) -> f64 {
-        match *self {
-            Block::Diag(d) => v[0] * d * v[0],
-            Block::Cone {
-                dim,
-                dm,
-                w,
-                mu,
-                t,
-                gw,
-                u,
-                f,
-            } => {
-                let (mut g, mut ff, mut fu) = (0.0, 0.0, 0.0);
-                for a in 0..dim {
-                    g += gw[a] * v[a];
-                }
-                for a in 1..dim {
-                    let fv = f[a - 1] * v[a];
-                    ff += fv * fv;
-                    fu += fv * u[a - 1];
-                }
-                dm * (g * g - w * mu * (ff / t - fu * fu / (t * t * t)))
+    /// A cone block as `Vᵀ V`, V of rank `dim − 1` (row-major `dim` wide into `v`); returns
+    /// V's rows (MuJoCo's `primalConeFactor`). Row 0 is √dm ∇w; the tangential curvature
+    /// dm·s·F (I − ûûᵀ) F, s = −wμ/t > 0 on the surface, takes an orthonormal basis of û's
+    /// complement (a Householder reflector's rows past the first).
+    fn cone_factor(&self, v: &mut [f64; 30]) -> usize {
+        let Block::Cone {
+            dim,
+            dm,
+            w,
+            mu,
+            t,
+            gw,
+            u,
+            f,
+        } = *self
+        else {
+            unreachable!("only a cone has a factor")
+        };
+        let m = dim - 1;
+        let sd = dm.sqrt();
+        for k in 0..dim {
+            v[k] = sd * gw[k];
+        }
+        let s = -w * mu / t;
+        if s <= 0.0 || m < 2 {
+            return 1;
+        }
+        let wt = (dm * s).sqrt();
+        let mut h = [0.0; 5];
+        for j in 0..m {
+            h[j] = u[j] / t;
+        }
+        if m == 2 {
+            v[3] = 0.0;
+            v[4] = -wt * h[1] * f[0];
+            v[5] = wt * h[0] * f[1];
+            return 2;
+        }
+        h[0] += if h[0] >= 0.0 { 1.0 } else { -1.0 };
+        let inv = 2.0 / h[..m].iter().map(|x| x * x).sum::<f64>();
+        for k in 1..m {
+            let sc = inv * h[k];
+            let row = &mut v[k * dim..(k + 1) * dim];
+            row[0] = 0.0;
+            for j in 0..m {
+                let e = if j == k { 1.0 } else { 0.0 };
+                row[j + 1] = wt * (e - sc * h[j]) * f[j];
             }
         }
+        m
     }
 }
 
-/// `cost(jar + α·jp) − cost(jar)` of the constraint rows, row by row without cancellation
-/// (MuJoCo's `PrimalEval`): near convergence the change is far below the cost's rounding.
-fn cost_change(rows: &Rows, jar: &[f64], jp: &[f64], alpha: f64) -> f64 {
-    // A quadratic row's change, ½ D (x² − s²) = ½ D·step·(s + x).
-    let quad = |i: usize| {
-        let step = alpha * jp[i];
-        0.5 * rows.d[i] * step * (2.0 * jar[i] + step)
-    };
-    let mut dc = 0.0;
-    for g in &rows.groups {
-        match g.kind {
-            RowKind::Friction | RowKind::TendonFriction => {
-                let i = g.start;
-                let (r, fl) = (rows.r[i], rows.floss[i]);
-                let (s, x) = (jar[i], jar[i] + alpha * jp[i]);
-                // Zone (−1 linear below, 0 quadratic, 1 linear above) and cost.
-                let zone = |v: f64| {
-                    if v <= -r * fl {
-                        (-1, -0.5 * r * fl * fl - fl * v)
-                    } else if v >= r * fl {
-                        (1, -0.5 * r * fl * fl + fl * v)
-                    } else {
-                        (0, 0.5 * rows.d[i] * v * v)
-                    }
-                };
-                let ((zs, cs), (zx, cx)) = (zone(s), zone(x));
-                dc += match (zs, zx) {
-                    (0, 0) => quad(i),
-                    (-1, -1) => -fl * (x - s),
-                    (1, 1) => fl * (x - s),
-                    _ => cx - cs,
-                };
-            }
-            RowKind::Elliptic if g.len > 1 => {
-                let (i, dim) = (g.start, g.len);
-                let mut x = [0.0; 6];
-                for k in 0..dim {
-                    x[k] = jar[i + k] + alpha * jp[i + k];
-                }
-                let (zs, cs) = cone_cost(rows, g, &jar[i..i + dim]);
-                let (zx, cx) = cone_cost(rows, g, &x[..dim]);
-                dc += match (zs, zx) {
-                    (0, 0) => 0.0,
-                    (2, 2) => (i..i + dim).map(quad).sum(),
-                    _ => cx - cs,
-                };
-            }
-            RowKind::Equality => dc += (g.start..g.start + g.len).map(quad).sum::<f64>(),
-            _ => {
-                for k in g.start..g.start + g.len {
-                    let (s, x) = (jar[k], jar[k] + alpha * jp[k]);
-                    if x < 0.0 {
-                        dc += if s < 0.0 {
-                            quad(k)
-                        } else {
-                            0.5 * rows.d[k] * x * x
-                        };
-                    } else if s < 0.0 {
-                        dc -= 0.5 * rows.d[k] * s * s;
-                    }
-                }
-            }
-        }
+/// A friction row's zone at `v` (−1 linear below, 0 quadratic, 1 linear above) and cost.
+#[inline(always)]
+fn friction_zone(v: f64, r: f64, fl: f64, d: f64) -> (i8, f64) {
+    if v <= -r * fl {
+        (-1, -0.5 * r * fl * fl - fl * v)
+    } else if v >= r * fl {
+        (1, -0.5 * r * fl * fl + fl * v)
+    } else {
+        (0, 0.5 * d * v * v)
     }
-    dc
+}
+
+/// An elliptic cone at `x` along `p`: its zone (as `cone_cost`), cost, and the cost's first
+/// and second derivatives along `p`.
+#[inline(always)]
+fn cone_point(rows: &Rows, g: &Group, x: &[f64], p: &[f64]) -> (u8, f64, f64, f64) {
+    let con = &rows.contacts[g.contact.unwrap()];
+    let (dim, mu, f) = (g.len, con.mu, con.friction);
+    let n = x[0] * mu;
+    let mut u = [0.0; 5];
+    for k in 1..dim {
+        u[k - 1] = x[k] * f[k - 1];
+    }
+    let t = u[..dim - 1].iter().map(|v| v * v).sum::<f64>().sqrt();
+    if n >= mu * t || (t <= 0.0 && n >= 0.0) {
+        (0, 0.0, 0.0, 0.0)
+    } else if mu * n + t <= 0.0 || (t <= 0.0 && n < 0.0) {
+        let (mut c, mut d1, mut d2) = (0.0, 0.0, 0.0);
+        for k in 0..dim {
+            let d = rows.d[g.start + k];
+            c += 0.5 * d * x[k] * x[k];
+            d1 += d * x[k] * p[k];
+            d2 += d * p[k] * p[k];
+        }
+        (2, c, d1, d2)
+    } else {
+        // Cost ½ dm w², w = N − μT: slope dm w (∇w·p), curvature pᵀ dm (∇w∇wᵀ + w∇²w) p.
+        let dm = rows.d[g.start] / (mu * mu * (1.0 + mu * mu));
+        let w = n - mu * t;
+        let (mut fu, mut ff) = (0.0, 0.0);
+        for k in 1..dim {
+            let fp = f[k - 1] * p[k];
+            fu += fp * u[k - 1];
+            ff += fp * fp;
+        }
+        let gp = mu * p[0] - mu * fu / t;
+        let d2 = dm * (gp * gp - w * mu * (ff / t - fu * fu / (t * t * t)));
+        (1, 0.5 * dm * w * w, dm * w * gp, d2)
+    }
 }
 
 /// An elliptic cone's zone (0 no force, 1 on the surface, 2 all rows quadratic) and cost.
@@ -1646,7 +1655,7 @@ fn solve_with(
         // few rows change (MuJoCo's `HessianIncremental`).
         let (mut state, mut fstate) = (vec![0u8; n], vec![0u8; n]);
         let mut factored = false;
-        let (mut blocks, mut bval) = (Vec::new(), Vec::new());
+        let mut blocks = Vec::new();
         let mut v = vec![0.0; nv];
         let mut tmp = Vec::new();
         loop {
@@ -1660,12 +1669,10 @@ fn solve_with(
             }
             mul_m(&diff, &mut mdiff);
             blocks.clear();
-            bval.clear();
             state.fill(0);
             let cost = 0.5 * dot_n(&diff, &mdiff)
                 + evaluate(rows, &jar, &mut force, |s, len, hb| {
-                    blocks.push((s, len, bval.len()));
-                    hb.dense(&mut bval);
+                    blocks.push((s, *hb));
                     state[s..s + len].fill(if len == 1 { 1 } else { 2 });
                 });
             let mut g = mdiff.clone();
@@ -1726,7 +1733,7 @@ fn solve_with(
                     } else {
                         hess.copy_from_slice(m);
                     }
-                    add_blocks(rows, &blocks, &bval, &mut hess, nv, &mut tmp);
+                    add_blocks(rows, &blocks, &mut hess, nv, &mut tmp);
                     if sparse {
                         factor.factor(&hess);
                     } else {
@@ -1785,65 +1792,156 @@ fn solve_with(
     qfrc
 }
 
-/// Add `Jᵀ H J` of each block `(first row, rows, offset in bval)` to the lower triangle of
-/// the dense `hess` (`nv × nv`).
+/// Add `Jᵀ H J` of each block `(first row, block)` to the lower triangle of the dense
+/// `hess` (`nv × nv`).
 fn add_blocks(
     rows: &Rows,
-    blocks: &[(usize, usize, usize)],
-    bval: &[f64],
+    blocks: &[(usize, Block)],
     hess: &mut [f64],
     nv: usize,
     tmp: &mut Vec<f64>,
 ) {
-    for &(s, len, off) in blocks {
-        // A cone's rows share their columns: Jᵀ H J as Jᵀ (H J).
-        let (c0, _) = rows.row(s);
-        if len > 1 && (1..len).all(|x| rows.row(s + x).0 == c0) {
-            let k = c0.len();
-            tmp.clear();
-            tmp.resize(len * k, 0.0);
-            for x in 0..len {
-                for y in 0..len {
-                    let hxy = bval[off + x * len + y];
-                    if hxy == 0.0 {
-                        continue;
+    for &(s, b) in blocks {
+        match b {
+            Block::Diag(d) => {
+                let (c, v) = rows.row(s);
+                add_outer(hess, nv, c, &[v], d);
+            }
+            Block::Cone { dim, .. } => {
+                let (c0, _) = rows.row(s);
+                if (1..dim).all(|x| rows.row(s + x).0 == c0) {
+                    // A cone's rows share their columns: Jᵀ VᵀV J = (VJ)ᵀ(VJ).
+                    let mut vf = [0.0; 30];
+                    let nrow = b.cone_factor(&mut vf);
+                    match dim {
+                        3 => add_cone::<3, 2>(rows, s, &vf, nrow, hess, nv, tmp),
+                        4 => add_cone::<4, 3>(rows, s, &vf, nrow, hess, nv, tmp),
+                        _ => add_cone::<6, 5>(rows, s, &vf, nrow, hess, nv, tmp),
                     }
-                    let vy = rows.row(s + y).1;
-                    let t = &mut tmp[x * k..(x + 1) * k];
-                    for (t, v) in t.iter_mut().zip(vy) {
-                        *t += hxy * v;
-                    }
+                } else {
+                    let mut bval = Vec::new();
+                    b.dense(&mut bval);
+                    add_dense_block(rows, s, dim, &bval, hess, nv);
                 }
             }
-            for x in 0..len {
-                let vx = rows.row(s + x).1;
-                let t = &tmp[x * k..(x + 1) * k];
-                for (ia, (&r, jr)) in c0.iter().zip(vx).enumerate() {
-                    let row = &mut hess[r * nv..=r * nv + r];
-                    for (&c, tc) in c0[..=ia].iter().zip(t) {
-                        row[c] += jr * tc;
-                    }
-                }
-            }
-            continue;
         }
-        for x in 0..len {
-            let (cx, vx) = rows.row(s + x);
-            for y in 0..len {
-                let hxy = bval[off + x * len + y];
-                if hxy == 0.0 {
-                    continue;
+    }
+}
+
+/// Add a cone's `(VJ)ᵀ(VJ)` (`V`: its first `nrow` of `R` rows, `D` wide; the cone's
+/// rows `s..s + D` share their columns) to the lower triangle of `hess`, in one pass
+/// over the columns for `VJ` (kept column by column) and one over the triangle.
+#[allow(clippy::too_many_arguments)]
+fn add_cone<const D: usize, const R: usize>(
+    rows: &Rows,
+    s: usize,
+    vf: &[f64; 30],
+    nrow: usize,
+    hess: &mut [f64],
+    nv: usize,
+    tmp: &mut Vec<f64>,
+) {
+    let cols = rows.row(s).0;
+    let k = cols.len();
+    if k == 0 {
+        return;
+    }
+    let mut js: [&[f64]; D] = [&[]; D];
+    for (c, j) in js.iter_mut().enumerate() {
+        *j = &rows.row(s + c).1[..k];
+    }
+    let mut v = [[0.0; D]; R];
+    for (r, vr) in v.iter_mut().enumerate().take(nrow) {
+        vr.copy_from_slice(&vf[r * D..(r + 1) * D]);
+    }
+    tmp.clear();
+    tmp.resize(k * R, 0.0);
+    for (kk, out) in tmp.as_chunks_mut::<R>().0.iter_mut().enumerate() {
+        let mut x = [0.0; D];
+        for c in 0..D {
+            x[c] = js[c][kk];
+        }
+        for r in 0..R {
+            let mut acc = 0.0;
+            for c in 0..D {
+                acc += v[r][c] * x[c];
+            }
+            out[r] = acc;
+        }
+    }
+    let lt: &[[f64; R]] = tmp.as_chunks::<R>().0;
+    let lo = cols[0];
+    let contiguous = cols[k - 1] - lo + 1 == k;
+    for (a, &r) in cols.iter().enumerate() {
+        let la = lt[a];
+        let row = &mut hess[r * nv..=r * nv + r];
+        let dot = |lb: &[f64; R]| {
+            let mut acc = 0.0;
+            for q in 0..R {
+                acc += la[q] * lb[q];
+            }
+            acc
+        };
+        if contiguous {
+            for (h, lb) in row[lo..].iter_mut().zip(&lt[..=a]) {
+                *h += dot(lb);
+            }
+        } else {
+            for (&c, lb) in cols[..=a].iter().zip(&lt[..=a]) {
+                row[c] += dot(lb);
+            }
+        }
+    }
+}
+
+/// Add `scale Σ_q l_qᵀ l_q` to the lower triangle of `hess`, each `l_q` a row over the
+/// ascending columns `cols`: along contiguous slices when the columns are a range.
+fn add_outer(hess: &mut [f64], nv: usize, cols: &[usize], parts: &[&[f64]], scale: f64) {
+    let k = cols.len();
+    if k == 0 {
+        return;
+    }
+    let lo = cols[0];
+    let contiguous = cols[k - 1] - lo + 1 == k;
+    for (a, &r) in cols.iter().enumerate() {
+        let row = &mut hess[r * nv..=r * nv + r];
+        for l in parts {
+            let la = scale * l[a];
+            if la == 0.0 {
+                continue;
+            }
+            if contiguous {
+                for (h, x) in row[lo..].iter_mut().zip(&l[..=a]) {
+                    *h += la * x;
                 }
-                let (cy, vy) = rows.row(s + y);
-                for (&r, jr) in cx.iter().zip(vx) {
-                    let row = &mut hess[r * nv..=r * nv + r];
-                    let jh = jr * hxy;
-                    for (&c, jc) in cy.iter().zip(vy) {
-                        if c > r {
-                            break;
-                        }
-                        row[c] += jh * jc;
+            } else {
+                for (&c, x) in cols[..=a].iter().zip(&l[..=a]) {
+                    row[c] += la * x;
+                }
+            }
+        }
+    }
+}
+
+/// Add `Jᵀ B J` for a dense block `B` (`len × len`) over rows `s..s + len` that may not
+/// share their columns.
+fn add_dense_block(rows: &Rows, s: usize, len: usize, bval: &[f64], hess: &mut [f64], nv: usize) {
+    for x in 0..len {
+        let (cx, vx) = rows.row(s + x);
+        for y in 0..len {
+            let hxy = bval[x * len + y];
+            if hxy == 0.0 {
+                continue;
+            }
+            let (cy, vy) = rows.row(s + y);
+            for (&r, jr) in cx.iter().zip(vx) {
+                let row = &mut hess[r * nv..=r * nv + r];
+                let jh = jr * hxy;
+                for (&c, jc) in cy.iter().zip(vy) {
+                    if c > r {
+                        break;
                     }
+                    row[c] += jh * jc;
                 }
             }
         }
@@ -1877,46 +1975,119 @@ struct LineSearch<'a> {
     pmd: f64,
     jar: &'a [f64],
     jp: &'a [f64],
-    ja: Vec<f64>,
-    force: Vec<f64>,
+    /// Each friction row's and cone's zone and cost at α = 0, by group.
+    base: Vec<(i8, f64)>,
     /// Evaluations made.
     evals: usize,
 }
 
 impl<'a> LineSearch<'a> {
     fn new(rows: &'a Rows, pmp: f64, pmd: f64, jar: &'a [f64], jp: &'a [f64]) -> Self {
-        let n = jar.len();
+        let base = rows
+            .groups
+            .iter()
+            .map(|g| match g.kind {
+                RowKind::Friction | RowKind::TendonFriction => {
+                    let i = g.start;
+                    friction_zone(jar[i], rows.r[i], rows.floss[i], rows.d[i])
+                }
+                RowKind::Elliptic if g.len > 1 => {
+                    let (z, c) = cone_cost(rows, g, &jar[g.start..g.start + g.len]);
+                    (z as i8, c)
+                }
+                _ => (0, 0.0),
+            })
+            .collect();
         Self {
             rows,
             pmp,
             pmd,
             jar,
             jp,
-            ja: vec![0.0; n],
-            force: vec![0.0; n],
+            base,
             evals: 0,
         }
     }
 
+    /// The point at `alpha`, in one pass over the rows: the cost's change from α = 0
+    /// (each row's own, so no large costs cancel) and its derivatives along `jp`.
     fn eval(&mut self, alpha: f64) -> Pnt {
         self.evals += 1;
-        for i in 0..self.jar.len() {
-            self.ja[i] = self.jar[i] + alpha * self.jp[i];
-        }
-        let jp = self.jp;
-        let mut d2 = self.pmp;
-        evaluate(self.rows, &self.ja, &mut self.force, |s, len, hb| {
-            d2 += hb.quad_form(&jp[s..s + len]);
-        });
-        let mut d1 = alpha * self.pmp + self.pmd;
-        for (f, p) in self.force.iter().zip(jp) {
-            d1 -= f * p;
+        let (rows, jar, jp) = (self.rows, self.jar, self.jp);
+        let (mut dc, mut d1, mut d2) = (0.0, alpha * self.pmp + self.pmd, self.pmp);
+        // A quadratic row's change, ½ D (x² − s²) = ½ D·step·(s + x).
+        let quad = |k: usize| {
+            let step = alpha * jp[k];
+            0.5 * rows.d[k] * step * (2.0 * jar[k] + step)
+        };
+        for (g, &(zs, cs)) in rows.groups.iter().zip(&self.base) {
+            match g.kind {
+                RowKind::Friction | RowKind::TendonFriction => {
+                    let i = g.start;
+                    let (s, p) = (jar[i], jp[i]);
+                    let x = s + alpha * p;
+                    let (r, fl, d) = (rows.r[i], rows.floss[i], rows.d[i]);
+                    let (zx, cx) = friction_zone(x, r, fl, d);
+                    match zx {
+                        -1 => d1 -= fl * p,
+                        1 => d1 += fl * p,
+                        _ => {
+                            d1 += d * x * p;
+                            d2 += d * p * p;
+                        }
+                    }
+                    dc += match (zs, zx) {
+                        (0, 0) => quad(i),
+                        (-1, -1) => -fl * (x - s),
+                        (1, 1) => fl * (x - s),
+                        _ => cx - cs,
+                    };
+                }
+                RowKind::Elliptic if g.len > 1 => {
+                    let (i, dim) = (g.start, g.len);
+                    let mut x = [0.0; 6];
+                    for k in 0..dim {
+                        x[k] = jar[i + k] + alpha * jp[i + k];
+                    }
+                    let (zx, cx, e1, e2) = cone_point(rows, g, &x[..dim], &jp[i..i + dim]);
+                    d1 += e1;
+                    d2 += e2;
+                    dc += match (zs, zx) {
+                        (0, 0) => 0.0,
+                        (2, 2) => (i..i + dim).map(quad).sum(),
+                        _ => cx - cs,
+                    };
+                }
+                RowKind::Equality => {
+                    for k in g.start..g.start + g.len {
+                        let x = jar[k] + alpha * jp[k];
+                        d1 += rows.d[k] * x * jp[k];
+                        d2 += rows.d[k] * jp[k] * jp[k];
+                        dc += quad(k);
+                    }
+                }
+                _ => {
+                    for k in g.start..g.start + g.len {
+                        let (s, p) = (jar[k], jp[k]);
+                        let x = s + alpha * p;
+                        if x < 0.0 {
+                            d1 += rows.d[k] * x * p;
+                            d2 += rows.d[k] * p * p;
+                            dc += if s < 0.0 {
+                                quad(k)
+                            } else {
+                                0.5 * rows.d[k] * x * x
+                            };
+                        } else if s < 0.0 {
+                            dc -= 0.5 * rows.d[k] * s * s;
+                        }
+                    }
+                }
+            }
         }
         Pnt {
             alpha,
-            cost: 0.5 * alpha * alpha * self.pmp
-                + alpha * self.pmd
-                + cost_change(self.rows, self.jar, jp, alpha),
+            cost: 0.5 * alpha * alpha * self.pmp + alpha * self.pmd + dc,
             d1,
             d2: if d2 > 0.0 { d2 } else { MINVAL },
         }
@@ -2640,6 +2811,62 @@ mod tests {
             (qb + 2.0 * qa).abs() < 1e-2 * qa.abs(),
             "b = -2 a: {qb} vs {qa}"
         );
+    }
+
+    #[test]
+    fn cone_factor_reproduces_the_cone_block() {
+        // Surface points of cones of every dimension: Vᵀ V must be the dense block.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for dim in [3, 4, 6] {
+            for _ in 0..200 {
+                let (mu, dm) = (0.1 + 2.0 * rnd(), 0.1 + 10.0 * rnd());
+                let mut f = [0.0; 5];
+                let mut u = [0.0; 5];
+                for k in 0..dim - 1 {
+                    f[k] = 0.1 + 2.0 * rnd();
+                    u[k] = rnd() - 0.5;
+                }
+                let t = u[..dim - 1].iter().map(|x| x * x).sum::<f64>().sqrt();
+                // A normal coordinate between the cone's two surfaces: −t/μ < n < μt.
+                let n = -t / mu + (mu * t + t / mu) * rnd();
+                let w = n - mu * t;
+                let mut gw = [mu; 6];
+                for k in 1..dim {
+                    gw[k] = -mu * f[k - 1] * u[k - 1] / t;
+                }
+                let b = super::Block::Cone {
+                    dim,
+                    dm,
+                    w,
+                    mu,
+                    t,
+                    gw,
+                    u,
+                    f,
+                };
+                let mut dense = Vec::new();
+                b.dense(&mut dense);
+                let mut v = [0.0; 30];
+                let nrow = b.cone_factor(&mut v);
+                assert_eq!(nrow, dim - 1);
+                for x in 0..dim {
+                    for y in 0..dim {
+                        let vtv: f64 = (0..nrow).map(|r| v[r * dim + x] * v[r * dim + y]).sum();
+                        let want = dense[x * dim + y];
+                        assert!(
+                            (vtv - want).abs() <= 1e-10 * (1.0 + want.abs()),
+                            "dim {dim} ({x},{y}): {vtv} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
