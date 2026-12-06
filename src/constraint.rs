@@ -68,6 +68,12 @@ pub struct ConstraintOptions {
     /// Stop once a Newton step would improve the cost, or the gradient is, below this,
     /// relative to the mass matrix's trace (MuJoCo's `tolerance`). 0: run to convergence.
     pub tolerance: f64,
+    /// Sweeps of the noslip post-pass, which removes friction's softness so held objects
+    /// don't creep (MuJoCo's `noslip_iterations`; 0 = off). See `noslip`.
+    pub noslip_iterations: usize,
+    /// Noslip stops once a sweep improves the cost by less than this (relative to the
+    /// mass matrix's trace).
+    pub noslip_tolerance: f64,
 }
 
 impl Default for ConstraintOptions {
@@ -77,6 +83,8 @@ impl Default for ConstraintOptions {
             impratio: 1.0,
             iterations: 100,
             tolerance: 1e-8,
+            noslip_iterations: 0,
+            noslip_tolerance: 1e-6,
         }
     }
 }

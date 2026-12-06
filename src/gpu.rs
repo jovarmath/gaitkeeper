@@ -65,6 +65,9 @@ impl GpuBatch {
         if model.integrator == crate::model::Integrator::RK4 {
             return Err("RK4 is not supported on the GPU (use Euler or ImplicitFast)".into());
         }
+        if matches!(model.solver, crate::Solver::Constraint(o) if o.noslip_iterations > 0) {
+            return Err("noslip is CPU only".into());
+        }
         if model.fluid.is_on() {
             return Err("fluid forces are CPU only".into());
         }

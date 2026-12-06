@@ -17,6 +17,7 @@ pub mod mjcf;
 pub mod model;
 pub mod models;
 pub mod narrowphase;
+pub mod noslip;
 #[cfg(feature = "gui")]
 pub mod panel;
 pub mod ray;

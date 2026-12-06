@@ -249,6 +249,18 @@ fn go2_on_the_floor_matches_mujoco() {
 
 /// `traj_tol`: how far 400 steps may drift. Stiff contact (elliptic cones, impratio 100)
 /// amplifies rounding at every stick/slip switch; the forces themselves must agree to 1e-9.
+/// The noslip post-pass: boxes, a capsule (condim 4) and a ball (condim 6) on a ramp and the
+/// floor, a hinge chain with joint and tendon dry friction, each its own island.
+#[test]
+fn noslip_matches_mujoco_pyramidal() {
+    check_contact("noslip", 1e-8);
+}
+
+#[test]
+fn noslip_matches_mujoco_elliptic() {
+    check_contact("noslip_elliptic", 1e-8);
+}
+
 /// The full `implicit` integrator (Coriolis and centrifugal forces taken implicitly,
 /// unsymmetric LU): actuators with a spinning free body and ball joint, fluid forces, and
 /// contacts with joint friction on elliptic cones.

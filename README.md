@@ -14,6 +14,7 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/actuator.rs` | MuJoCo's actuators: gain and bias, ranges, activation dynamics (filters, integrators), muscles. |
 | `src/tendon.rs` | Fixed and spatial tendons: lengths, wrapping, Jacobians, springs and damping. |
 | `src/fluid.rs` | Fluid forces (air, water, wind): MuJoCo's inertia-box and ellipsoid models. |
+| `src/noslip.rs` | MuJoCo's noslip post-pass: friction without softness, so held objects don't creep. |
 | `src/collision.rs` | Where things touch: spheres against the ground, boxes and heightfields (penalty solver, GPU); any two shapes, with MuJoCo's pair rules (constraint solver). |
 | `src/narrowphase.rs` | MuJoCo's collision functions for planes, spheres, capsules, cylinders and boxes. |
 | `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs, ellipsoids, meshes and heightfield prisms. |
@@ -403,6 +404,11 @@ Fluid forces (`<option density viscosity wind>`, geom `fluidshape="ellipsoid"` a
 ellipsoid geom gets blunt and slender drag, angular drag, Kutta and Magnus lift and added
 mass, with their velocity derivatives in the implicitfast integrator (`src/fluid.rs`;
 `tests/fixtures/fluid*.xml` match MuJoCo to 1e-13 with every integrator).
+`<option noslip_iterations noslip_tolerance>` runs MuJoCo's noslip pass after the solve:
+a few sweeps over the friction forces alone (dry joint and tendon friction, pyramidal and
+elliptic contact friction) with the constraint softness removed, so objects resting on a
+slope or held in a grasp stop creeping (`src/noslip.rs`; `tests/fixtures/noslip*.xml`
+match MuJoCo to 1e-10).
 
 `tests/mujoco_match.rs` loads two models (Menagerie's Go2, and `tests/fixtures/features.xml`,
 which uses every supported feature) and compares with numbers from MuJoCo 4.1 itself, with

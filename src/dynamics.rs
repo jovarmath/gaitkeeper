@@ -962,6 +962,16 @@ fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::C
         Some(&data.qacc_warmstart),
         opts,
     );
+    if opts.noslip_iterations > 0 {
+        data.qfrc_contact = crate::noslip::solve(
+            model,
+            data,
+            &mut rows,
+            &a0,
+            opts.noslip_iterations,
+            opts.noslip_tolerance,
+        );
+    }
     data.qacc_smooth = a0;
     data.sphere_force.fill([0.0; 3]);
     for k in 0..data.contacts.len() {

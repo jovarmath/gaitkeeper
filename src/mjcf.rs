@@ -235,10 +235,11 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         if let Some(n) = o.attribute("iterations") {
             copts.iterations = parse_num(n)? as usize;
         }
-        if o.attribute("noslip_iterations")
-            .is_some_and(|v| nums(v).is_ok_and(|v| v.iter().any(|&x| x != 0.0)))
-        {
-            option_warnings.push("option noslip is ignored".into());
+        if let Some(n) = o.attribute("noslip_iterations") {
+            copts.noslip_iterations = parse_num(n)? as usize;
+        }
+        if let Some(t) = o.attribute("noslip_tolerance") {
+            copts.noslip_tolerance = parse_num(t)?;
         }
         match o.attribute("integrator") {
             None | Some("Euler") => {}
