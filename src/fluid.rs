@@ -33,7 +33,7 @@
 //! model.fluid.ellipsoids.push(FluidEllipsoid::new(fish, [0.0; 3], one, [0.15, 0.04, 0.025], FLUIDCOEF));
 //! ```
 
-use crate::math::{Vec3, add, cross, dot, quat_mul, quat_rotate, scale};
+use crate::math::{Vec3, add, cross, dot, quat_mul, quat_rotate, scale, sub};
 use crate::model::GeomShape;
 use crate::{Data, Model};
 use std::f64::consts::PI;
@@ -278,17 +278,27 @@ impl Site {
         [v[0], v[1], v[2], v[3] - w[0], v[4] - w[1], v[5] - w[2]]
     }
 
-    /// `qfrc += Jᵀ [torque; force]` for a local-frame wrench at the site.
-    fn apply(&self, model: &Model, data: &mut Data, local: [f64; 6]) {
+    /// Velocity relative to the medium in the local frame, [angular, linear], from the
+    /// body's `cvel` (as MuJoCo's `mj_objectVelocity`).
+    fn local_velocity(&self, model: &Model, data: &Data) -> [f64; 6] {
+        let c = &data.cvel[self.body];
+        let ang = [c[0], c[1], c[2]];
+        let lin = sub(
+            add([c[3], c[4], c[5]], cross(ang, self.pos)),
+            model.fluid.wind,
+        );
+        let (a, l) = (mul_t(&self.rot, ang), mul_t(&self.rot, lin));
+        [a[0], a[1], a[2], l[0], l[1], l[2]]
+    }
+
+    /// Add a local-frame wrench at the site to `w`, a world wrench about the origin.
+    fn add_to(&self, w: &mut [f64; 6], local: [f64; 6]) {
         let t = mul(&self.rot, [local[0], local[1], local[2]]);
         let f = mul(&self.rot, [local[3], local[4], local[5]]);
-        let mut d = model.body_last_dof(self.body);
-        while let Some(i) = d {
-            let c = data.cdof[i];
-            let ang = [c[0], c[1], c[2]];
-            let lin = add([c[3], c[4], c[5]], cross(ang, self.pos));
-            data.qfrc_fluid[i] += dot(lin, f) + dot(ang, t);
-            d = model.dof_parent[i];
+        let t = add(t, cross(self.pos, f));
+        for k in 0..3 {
+            w[k] += t[k];
+            w[3 + k] += f[k];
         }
     }
 }
@@ -327,50 +337,66 @@ pub fn forces(model: &Model, data: &mut Data) {
     if !fl.is_on() {
         return;
     }
-    for b in 1..model.nbody() {
-        let Some(ells) = body_model(model, b) else {
-            continue;
-        };
-        if ells.is_empty() {
-            // ---- Inertia box ----
-            let bx = inertia_box(model, b);
-            let site = Site::inertial(model, data, b);
-            let (dofs, cols) = site.jacobian(model, data);
-            let v = site.velocity(model, &cols, &dofs, &data.qvel);
-            let mut f = [0.0; 6];
-            if fl.viscosity > 0.0 {
-                let diam = (bx[0] + bx[1] + bx[2]) / 3.0;
-                for k in 0..3 {
-                    f[k] = -PI * diam * diam * diam * fl.viscosity * v[k];
-                    f[3 + k] = -3.0 * PI * diam * fl.viscosity * v[3 + k];
-                }
-            }
-            if fl.density > 0.0 {
-                let rho = fl.density;
-                f[3] -= 0.5 * rho * bx[1] * bx[2] * v[3].abs() * v[3];
-                f[4] -= 0.5 * rho * bx[0] * bx[2] * v[4].abs() * v[4];
-                f[5] -= 0.5 * rho * bx[0] * bx[1] * v[5].abs() * v[5];
-                let p4 = |x: f64| (x * x) * (x * x);
-                f[0] -= rho * bx[0] * (p4(bx[1]) + p4(bx[2])) * v[0].abs() * v[0] / 64.0;
-                f[1] -= rho * bx[1] * (p4(bx[0]) + p4(bx[2])) * v[1].abs() * v[1] / 64.0;
-                f[2] -= rho * bx[2] * (p4(bx[0]) + p4(bx[1])) * v[2].abs() * v[2] / 64.0;
-            }
-            site.apply(model, data, f);
-        } else {
-            // ---- Ellipsoids ----
-            for e in ells {
-                let site = Site::ellipsoid(data, e);
-                let (dofs, cols) = site.jacobian(model, data);
-                let v = site.velocity(model, &cols, &dofs, &data.qvel);
-                let mut f = [0.0; 6];
-                added_mass_forces(&v, fl.density, e, &mut f);
-                viscous_forces(&v, fl.density, fl.viscosity, e, &mut f);
-                for x in &mut f {
-                    *x *= e.interaction;
-                }
-                site.apply(model, data, f);
+    let nb = model.nbody();
+    // Each body's wrench from the fluid, world frame, about the world origin: [torque;
+    // force]. Bodies with ellipsoids use those, the others their inertia box.
+    let mut wrench = vec![[0.0; 6]; nb];
+    let mut has_ell = vec![false; nb];
+    for e in fl.ellipsoids.iter().filter(|e| e.interaction != 0.0) {
+        has_ell[e.body] = true;
+    }
+    let massive = |b: usize| model.bodies.mass[b] >= MINVAL;
+    for b in (1..nb).filter(|&b| massive(b) && !has_ell[b]) {
+        let bx = inertia_box(model, b);
+        let site = Site::inertial(model, data, b);
+        let v = site.local_velocity(model, data);
+        let mut f = [0.0; 6];
+        if fl.viscosity > 0.0 {
+            let diam = (bx[0] + bx[1] + bx[2]) / 3.0;
+            for k in 0..3 {
+                f[k] = -PI * diam * diam * diam * fl.viscosity * v[k];
+                f[3 + k] = -3.0 * PI * diam * fl.viscosity * v[3 + k];
             }
         }
+        if fl.density > 0.0 {
+            let rho = fl.density;
+            f[3] -= 0.5 * rho * bx[1] * bx[2] * v[3].abs() * v[3];
+            f[4] -= 0.5 * rho * bx[0] * bx[2] * v[4].abs() * v[4];
+            f[5] -= 0.5 * rho * bx[0] * bx[1] * v[5].abs() * v[5];
+            let p4 = |x: f64| (x * x) * (x * x);
+            f[0] -= rho * bx[0] * (p4(bx[1]) + p4(bx[2])) * v[0].abs() * v[0] / 64.0;
+            f[1] -= rho * bx[1] * (p4(bx[0]) + p4(bx[2])) * v[1].abs() * v[1] / 64.0;
+            f[2] -= rho * bx[2] * (p4(bx[0]) + p4(bx[1])) * v[2].abs() * v[2] / 64.0;
+        }
+        site.add_to(&mut wrench[b], f);
+    }
+    for e in fl
+        .ellipsoids
+        .iter()
+        .filter(|e| e.interaction != 0.0 && massive(e.body))
+    {
+        let site = Site::ellipsoid(data, e);
+        let v = site.local_velocity(model, data);
+        let mut f = [0.0; 6];
+        added_mass_forces(&v, fl.density, e, &mut f);
+        viscous_forces(&v, fl.density, fl.viscosity, e, &mut f);
+        for x in &mut f {
+            *x *= e.interaction;
+        }
+        site.add_to(&mut wrench[e.body], f);
+    }
+    // Subtree sums (parents come before their children), then each DOF's share.
+    for b in (1..nb).rev() {
+        if let Some(p) = model.bodies.parent[b] {
+            let w = wrench[b];
+            for (x, y) in wrench[p].iter_mut().zip(w) {
+                *x += y;
+            }
+        }
+    }
+    for i in 0..model.nv() {
+        let (c, w) = (&data.cdof[i], &wrench[model.dof_body[i]]);
+        data.qfrc_fluid[i] = (0..6).map(|k| c[k] * w[k]).sum();
     }
     for (p, f) in data.qfrc_passive.iter_mut().zip(&data.qfrc_fluid) {
         *p += f;
