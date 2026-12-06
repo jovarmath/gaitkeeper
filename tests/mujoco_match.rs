@@ -309,6 +309,13 @@ fn general_dampratio_matches_mujoco() {
     check_contact("general_dampratio", 1e-8);
 }
 
+/// `<joint type="free">` takes its class's damping, armature and frictionloss;
+/// `<freejoint>` takes none.
+#[test]
+fn free_joint_defaults_match_mujoco() {
+    check_contact("free_joint_defaults", 1e-8);
+}
+
 /// Connect and weld between sites (rotated and off-centre, and to a world site).
 #[test]
 fn equality_sites_match_mujoco() {

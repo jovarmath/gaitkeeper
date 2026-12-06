@@ -1,0 +1,26 @@
+<!-- <joint type="free"> takes its class's damping, armature, frictionloss (and ignores
+     its range); <freejoint> takes none of them. Checked against MuJoCo by
+     tests/mujoco_match.rs. -->
+<mujoco model="free_joint_defaults">
+  <option timestep="0.002"/>
+  <default>
+    <default class="heavy">
+      <joint damping="0.3" armature="0.02" frictionloss="0.05" range="-1 1"/>
+    </default>
+  </default>
+  <worldbody>
+    <geom type="plane" size="2 2 0.1"/>
+    <body pos="0 0 0.3" childclass="heavy">
+      <joint type="free" limited="false"/>
+      <geom type="box" size="0.1 0.06 0.04"/>
+      <body pos="0.1 0 0">
+        <joint type="hinge" axis="0 1 0"/>
+        <geom type="capsule" fromto="0 0 0 0.15 0 0" size="0.02"/>
+      </body>
+    </body>
+    <body pos="0.6 0 0.3" childclass="heavy">
+      <freejoint/>
+      <geom type="sphere" size="0.06"/>
+    </body>
+  </worldbody>
+</mujoco>

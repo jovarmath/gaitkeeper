@@ -1000,14 +1000,16 @@ impl<'a> Builder<'a, '_> {
         } else {
             1.0
         };
+        // <freejoint> takes no defaults and none of these (MuJoCo); <joint type="free">
+        // takes them all.
+        if j.has_tag_name("freejoint") {
+            return Ok(());
+        }
         model.set_joint_spring(
             jnt,
             self.num(j, class, "stiffness", 0.0)?,
             unit * self.num(j, class, "springref", 0.0)?,
         );
-        if kind == JointKind::Free {
-            return Ok(());
-        }
         model.set_joint_damping(jnt, self.num(j, class, "damping", 0.0)?);
         model.set_joint_armature(jnt, self.num(j, class, "armature", 0.0)?);
         if self.num(j, class, "ref", 0.0)? != 0.0 {
@@ -1035,7 +1037,10 @@ impl<'a> Builder<'a, '_> {
         jj.limit_solimp[jnt] = self.params(j, class, "solimplimit", crate::model::SOLIMP)?;
         jj.friction_solref[jnt] = self.params(j, class, "solreffriction", crate::model::SOLREF)?;
         jj.friction_solimp[jnt] = self.params(j, class, "solimpfriction", crate::model::SOLIMP)?;
-        if let Some(r) = self.get(j, class, "range") {
+        if let Some(r) = self
+            .get(j, class, "range")
+            .filter(|_| kind != JointKind::Free)
+        {
             let limited = match self.get(j, class, "limited") {
                 Some("true") => true,
                 Some("false") => false,
