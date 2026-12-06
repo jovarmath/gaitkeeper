@@ -180,6 +180,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         colliders: HashMap::new(),
         pair_geoms: Default::default(),
         dampratio: Vec::new(),
+        springdamper: Vec::new(),
         actuator_names: HashMap::new(),
         muscle_fallback: Default::default(),
         opts,
@@ -361,6 +362,22 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     for sec in sections("equality") {
         for el in sec.children().filter(|n| n.is_element()) {
             b.equality(&mut model, el)?;
+        }
+    }
+
+    // ---- Joint springs from a time constant and damping ratio (MuJoCo's springdamper):
+    // with the joint's mean inertia I at qpos0, stiffness I/(tc·dr)², damping 2I/tc ----
+    if !b.springdamper.is_empty() {
+        let (_, dof_w) = crate::constraint::invweight0(&model);
+        for &(jnt, [tc, dr], own) in &b.springdamper {
+            let (adr, n) = (model.joints.dof_adr[jnt], model.joints.kind[jnt].nv());
+            let inertia = n as f64 / dof_w[adr..adr + n].iter().sum::<f64>().max(1e-15);
+            model.joints.stiffness[jnt] = inertia / (tc * tc * dr * dr).max(1e-15);
+            // Replaces the joint's own damping (actuators' damping stays).
+            let damping = 2.0 * inertia / tc.max(1e-15);
+            for d in &mut model.dof_damping[adr..adr + n] {
+                *d += damping - own;
+            }
         }
     }
 
@@ -718,6 +735,9 @@ struct Builder<'a, 'o> {
     materials: HashMap<String, [f32; 4]>,
     /// Position actuators given a damping ratio (filled in once the model is complete).
     dampratio: Vec<(usize, f64)>,
+    /// Joints with `springdamper` (time constant, damping ratio) and their own damping
+    /// (filled in once the model is complete).
+    springdamper: Vec<(usize, [f64; 2], f64)>,
     /// Actuator names, for sensors.
     actuator_names: HashMap<String, usize>,
     /// Set when a muscle's length range came from its joint or tendon (warned once).
@@ -1278,7 +1298,23 @@ impl<'a> Builder<'a, '_> {
             self.num(j, class, "stiffness", 0.0)?,
             unit * self.num(j, class, "springref", 0.0)?,
         );
-        model.set_joint_damping(jnt, self.num(j, class, "damping", 0.0)?);
+        let damping = self.num(j, class, "damping", 0.0)?;
+        model.set_joint_damping(jnt, damping);
+        if let Some(v) = self.get(j, class, "springdamper") {
+            let v = nums(v)?;
+            let (tc, dr) = (
+                v.first().copied().unwrap_or(0.0),
+                v.get(1).copied().unwrap_or(0.0),
+            );
+            if tc != 0.0 || dr != 0.0 {
+                if tc <= 0.0 || dr <= 0.0 {
+                    return err(format!(
+                        "joint '{name}': springdamper values must be positive"
+                    ));
+                }
+                self.springdamper.push((jnt, [tc, dr], damping));
+            }
+        }
         model.set_joint_armature(jnt, self.num(j, class, "armature", 0.0)?);
         // The joint's value in the pose as built; the model starts there.
         let reference = unit * self.num(j, class, "ref", 0.0)?;
@@ -2161,13 +2197,21 @@ impl<'a> Builder<'a, '_> {
             "cylinder" => ActuatorKind::Cylinder,
             "muscle" => ActuatorKind::Muscle,
             "general" => ActuatorKind::General,
+            // A motor on a body's contacts, its gain from `gain`.
+            "adhesion" => ActuatorKind::Motor,
             other => {
                 self.warn(format!("<{other}> actuators are not supported"));
                 return Ok(());
             }
         };
         // What it drives.
-        let target = if let Some(sn) = a.attribute("site") {
+        let target = if tag == "adhesion" {
+            let bn = a.attribute("body").unwrap_or_default();
+            let b = model
+                .body_id(bn)
+                .ok_or_else(|| MjcfError(format!("actuator '{name}': unknown body '{bn}'")))?;
+            Transmission::Body(b)
+        } else if let Some(sn) = a.attribute("site") {
             let site = |n: &str| {
                 model
                     .site_id(n)
@@ -2222,7 +2266,7 @@ impl<'a> Builder<'a, '_> {
         let target_range = match target {
             Transmission::Joint(j) => model.joints.range[j],
             Transmission::Tendon(t) => model.tendons.range[t],
-            Transmission::Site(_) => None,
+            Transmission::Site(_) | Transmission::Body(_) => None,
         };
         let gear = match self.get(a, class, "gear") {
             Some(g) => nums(g)?.first().copied().unwrap_or(1.0),
@@ -2258,6 +2302,9 @@ impl<'a> Builder<'a, '_> {
         };
         let mut dampratio = None;
         match kind {
+            ActuatorKind::Motor if tag == "adhesion" => {
+                desc.gain = [num("gain", 1.0)?, 0.0, 0.0];
+            }
             ActuatorKind::Motor => {}
             ActuatorKind::Position | ActuatorKind::IntVelocity => {
                 // kv and dampratio replace each other: the nearest one counts.
@@ -2418,10 +2465,10 @@ impl<'a> Builder<'a, '_> {
                 model.dof_damping[d] += gear * gear * damping;
                 model.dof_armature[d] += gear * gear * armature;
             }
-            Transmission::Site(_) => {
+            Transmission::Site(_) | Transmission::Body(_) => {
                 if damping != 0.0 || armature != 0.0 {
                     self.warn(format!(
-                        "actuator '{name}': damping and armature on a site are ignored"
+                        "actuator '{name}': damping and armature on a site or body are ignored"
                     ));
                 }
             }

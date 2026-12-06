@@ -39,6 +39,12 @@ pub fn actuation(model: &Model, data: &mut Data) {
                 site_moment[i] = Some(m);
                 (len, vel)
             }
+            Transmission::Body(b) => {
+                let m = adhesion_moment(model, data, b);
+                let vel = m.iter().zip(&data.qvel).map(|(a, b)| a * b).sum();
+                site_moment[i] = Some(m);
+                (0.0, vel)
+            }
         };
         data.actuator_length[i] = a.gear[i] * q;
         data.actuator_velocity[i] = a.gear[i] * v;
@@ -85,7 +91,7 @@ pub fn actuation(model: &Model, data: &mut Data) {
                     data.qfrc_actuator[d] += gear * jt * force;
                 }
             }
-            Transmission::Site(_) => {
+            Transmission::Site(_) | Transmission::Body(_) => {
                 for (q, m) in data
                     .qfrc_actuator
                     .iter_mut()
@@ -201,6 +207,38 @@ pub fn moment(model: &Model, data: &Data, i: usize) -> Vec<f64> {
             }
         }
         Transmission::Site(s) => m = site_transmission(model, data, &s).1,
+        Transmission::Body(b) => m = adhesion_moment(model, data, b),
+    }
+    m
+}
+
+/// Moment of an adhesion actuator on `body` (MuJoCo's `mjTRN_BODY`): minus the average,
+/// over the body's contacts (also those found within the gap), of the contact normal's
+/// Jacobian. Needs contacts (`data.contacts`) and positions.
+pub fn adhesion_moment(model: &Model, data: &Data, body: usize) -> Vec<f64> {
+    let nv = model.nv();
+    let mut m = vec![0.0; nv];
+    let mut count = 0;
+    for c in &data.contacts {
+        let c = &c.contact;
+        if c.body[0] != body && c.body[1] != body {
+            continue;
+        }
+        count += 1;
+        // n · (J(body 1) − J(body 0)) at the contact point.
+        for (side, sign) in [(1, 1.0), (0, -1.0)] {
+            let mut dof = model.body_last_dof(c.body[side]);
+            while let Some(k) = dof {
+                let d = &data.cdof[k];
+                let v = add([d[3], d[4], d[5]], cross([d[0], d[1], d[2]], c.pos));
+                m[k] += sign * dot(c.normal, v);
+                dof = model.dof_parent[k];
+            }
+        }
+    }
+    if count > 0 {
+        let s = -1.0 / count as f64;
+        m.iter_mut().for_each(|x| *x *= s);
     }
     m
 }

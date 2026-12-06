@@ -264,6 +264,9 @@ pub enum Transmission {
     Tendon(usize),
     /// A force and torque at a site (see `SiteTrn`).
     Site(SiteTrn),
+    /// Adhesion of a body (MuJoCo's `mjTRN_BODY`): pulls it along the normals of its
+    /// contacts (their average; length 0). Needs contacts found before actuation.
+    Body(usize),
 }
 
 /// A site transmission (MuJoCo's `mjTRN_SITE`): the actuator pushes with force `gear[..3]`
@@ -378,6 +381,8 @@ pub struct Actuators {
     pub tendon: Vec<Option<usize>>,
     /// Site transmissions (their gear is there; `gear` is then 1).
     pub site: Vec<Option<SiteTrn>>,
+    /// Body (adhesion) transmissions.
+    pub body: Vec<Option<usize>>,
     pub gear: Vec<f64>,
     pub gain: Vec<[f64; 3]>,
     pub bias: Vec<[f64; 3]>,
@@ -414,6 +419,9 @@ impl Actuators {
     pub fn transmission(&self, i: usize) -> Transmission {
         if let Some(s) = self.site[i] {
             return Transmission::Site(s);
+        }
+        if let Some(b) = self.body[i] {
+            return Transmission::Body(b);
         }
         match self.tendon[i] {
             Some(t) => Transmission::Tendon(t),
@@ -1001,6 +1009,10 @@ impl Model {
                 );
                 usize::MAX
             }
+            Transmission::Body(b) => {
+                assert!(b < self.nbody(), "no body {b}");
+                usize::MAX
+            }
         };
         for r in [desc.ctrlrange, desc.forcerange, desc.actrange]
             .into_iter()
@@ -1019,8 +1031,12 @@ impl Model {
             Transmission::Site(s) => Some(s),
             _ => None,
         });
+        a.body.push(match target {
+            Transmission::Body(b) => Some(b),
+            _ => None,
+        });
         a.gear.push(match target {
-            Transmission::Site(_) => 1.0,
+            Transmission::Site(_) | Transmission::Body(_) => 1.0,
             _ => desc.gear,
         });
         a.gain.push(desc.gain);

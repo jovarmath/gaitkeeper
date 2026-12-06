@@ -1,0 +1,29 @@
+<!-- <adhesion> actuators: a tilted box on the floor (margin and gap: some contacts only in
+     the gap) and a ball on an arm touching a wall, each pulled along its contacts' mean
+     normal. Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="adhesion">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 1"/>
+    <geom name="wall" type="box" pos="0.6 0 0.5" size="0.02 0.5 0.5"/>
+    <body name="box" pos="0 0 0.05" euler="3 2 0">
+      <freejoint/>
+      <geom type="box" size="0.1 0.08 0.04" margin="0.004" gap="0.003"/>
+    </body>
+    <body pos="0.3 0 0.5">
+      <joint type="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.01" contype="0" conaffinity="0"/>
+      <body name="ball" pos="0.24 0 0">
+        <joint type="hinge" axis="0 0 1" damping="0.01"/>
+        <geom type="sphere" size="0.04" pos="0 0 0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <adhesion body="box" ctrlrange="0 1" gain="30"/>
+    <adhesion body="ball" ctrlrange="0 1" gain="5"/>
+  </actuator>
+  <keyframe>
+    <key ctrl="0.7 0.9"/>
+  </keyframe>
+</mujoco>

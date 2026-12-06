@@ -224,6 +224,7 @@ impl Data {
                 crate::model::Transmission::Site(s) => {
                     crate::actuator::site_transmission(model, &self, &s).0
                 }
+                crate::model::Transmission::Body(_) => 0.0,
             };
             let len = a.gear[i] * q;
             match a.act_adr(i) {

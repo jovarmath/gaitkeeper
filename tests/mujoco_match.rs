@@ -323,6 +323,18 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// `<adhesion>`: a body pulled along the mean normal of its contacts (gap ones too).
+#[test]
+fn adhesion_matches_mujoco() {
+    check_contact("adhesion", 1e-8);
+}
+
+/// Joint `springdamper`: stiffness and damping from a time constant and damping ratio.
+#[test]
+fn springdamper_matches_mujoco() {
+    check_contact("springdamper", 1e-8);
+}
+
 /// A heightfield read from a PNG (grey from the red channel, rows flipped).
 #[test]
 fn hfield_png_matches_mujoco() {

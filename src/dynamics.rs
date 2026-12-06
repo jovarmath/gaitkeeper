@@ -750,6 +750,11 @@ fn forward_inner(model: &Model, data: &mut Data) {
     mass_matrix(model, data);
     bias_forces(model, data);
     passive_forces(model, data);
+    // Contacts before the actuators: adhesion pulls along them (as MuJoCo, whose
+    // transmissions follow collision detection).
+    if matches!(model.solver, crate::model::Solver::Constraint(_)) {
+        detect_contacts(model, data);
+    }
     actuator_forces(model, data);
     match model.solver {
         crate::model::Solver::Penalty => contact_forces(model, data),
@@ -973,10 +978,8 @@ fn solve6(mut a: [[f64; 6]; 6], x: &mut [f64; 6]) -> bool {
     true
 }
 
-/// Contacts and joint limits as MuJoCo-style constraints (see `constraint`): fills
-/// `qfrc_contact` (contacts and limits), `efc`, `qacc_smooth`, and each contact's force.
-fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::ConstraintOptions) {
-    data.qfrc_contact.fill(0.0);
+/// The constraint solver's contacts at the current positions, into `data.contacts`.
+fn detect_contacts(model: &Model, data: &mut Data) {
     let sp = &model.spheres;
     for s in 0..sp.body.len() {
         let body = sp.body[s];
@@ -992,6 +995,12 @@ fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::C
             force: [0.0; 3],
             damping: [0.0; 2],
         }));
+}
+
+/// Contacts and joint limits as MuJoCo-style constraints (see `constraint`): fills
+/// `qfrc_contact` (contacts and limits), `efc`, `qacc_smooth`, and each contact's force.
+fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::ConstraintOptions) {
+    data.qfrc_contact.fill(0.0);
     let nv = model.nv();
     // Acceleration without constraints, with the plain mass matrix (as MuJoCo).
     let mut a0: Vec<f64> = (0..nv)

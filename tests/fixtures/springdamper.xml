@@ -1,0 +1,26 @@
+<!-- Joint springdamper="timeconst dampratio": stiffness and damping from the joint's mean
+     inertia at qpos0 (MuJoCo's dof_invweight0), on a hinge, a slide and a ball, one of
+     them also damped by its actuator. Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="springdamper">
+  <option timestep="0.001"/>
+  <default>
+    <joint springdamper="0.05 0.3"/>
+  </default>
+  <worldbody>
+    <body pos="0 0 0.5">
+      <joint name="h" type="hinge" axis="0 1 0" damping="0.7" springref="20"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.03"/>
+      <body pos="0.3 0 0">
+        <joint name="s" type="slide" axis="1 0 0" springdamper="0.1 0.8"/>
+        <geom type="box" size="0.05 0.04 0.03"/>
+        <body pos="0.1 0 0">
+          <joint name="b" type="ball"/>
+          <geom type="capsule" fromto="0 0 0 0.15 0.05 0" size="0.02"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="h" damping="0.2"/>
+  </actuator>
+</mujoco>
