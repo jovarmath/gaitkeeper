@@ -105,6 +105,35 @@ impl HField {
         Ok((nrow as usize, ncol as usize, data))
     }
 
+    /// Read a PNG as elevations, as MuJoCo: 8-bit grey (from colour images, the red channel,
+    /// as lodepng converts; 16-bit samples keep their high byte), the image's first row as
+    /// the last heightfield row.
+    pub fn load_png(path: &Path) -> Result<(usize, usize, Vec<f32>), String> {
+        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let file = std::fs::File::open(path).map_err(|e| err(&e))?;
+        let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info().map_err(|e| err(&e))?;
+        let mut buf = vec![
+            0;
+            reader
+                .output_buffer_size()
+                .ok_or_else(|| err(&"too large"))?
+        ];
+        let info = reader.next_frame(&mut buf).map_err(|e| err(&e))?;
+        let (ncol, nrow) = (info.width as usize, info.height as usize);
+        if nrow < 2 || ncol < 2 {
+            return Err(err(&"needs at least 2 rows and columns"));
+        }
+        let channels = info.color_type.samples();
+        let mut data = Vec::with_capacity(nrow * ncol);
+        for r in 0..nrow {
+            let row = &buf[(nrow - 1 - r) * info.line_size..];
+            data.extend((0..ncol).map(|c| row[c * channels] as f32));
+        }
+        Ok((nrow, ncol, data))
+    }
+
     /// Height of sample `(r, c)` above the geom origin.
     pub fn sample(&self, r: usize, c: usize) -> f64 {
         self.data[r * self.ncol + c] as f64 * self.size[2]

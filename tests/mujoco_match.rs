@@ -323,6 +323,12 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// A heightfield read from a PNG (grey from the red channel, rows flipped).
+#[test]
+fn hfield_png_matches_mujoco() {
+    check_contact("hfield_png", 1e-8);
+}
+
 /// Mesh `inertia="shell"`: mass on the surface, also for a flat mesh.
 #[test]
 fn mesh_shell_matches_mujoco() {

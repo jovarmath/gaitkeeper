@@ -845,10 +845,8 @@ impl<'a> Builder<'a, '_> {
             .map_err(|_| MjcfError(format!("hfield '{name}': size needs 4 numbers")))?;
         let (nrow, ncol, data) = match file {
             Some(f) if f.to_ascii_lowercase().ends_with(".png") => {
-                self.warn(format!(
-                    "hfield '{name}': PNG heightfields are not supported"
-                ));
-                return Ok(());
+                crate::hfield::HField::load_png(&self.at(h).meshdir.join(f))
+                    .map_err(|e| MjcfError(format!("hfield '{name}': {e}")))?
             }
             Some(f) => crate::hfield::HField::load_custom(&self.at(h).meshdir.join(f))
                 .map_err(|e| MjcfError(format!("hfield '{name}': {e}")))?,

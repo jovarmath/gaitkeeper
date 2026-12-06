@@ -10,6 +10,7 @@ eframe = { version = "0.38.0", default-features = false, features = ["default_fo
 pollster = { version = "1.0.3", optional = true }
 rayon = "1.12.0"
 rerun = { version = "0.45", default-features = false, features = ["sdk"], optional = true }
+png = "0.18.1"
 roxmltree = "0.21.2"
 wgpu = { version = "30.0.2", optional = true }
 

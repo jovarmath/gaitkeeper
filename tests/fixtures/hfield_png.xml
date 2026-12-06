@@ -1,0 +1,20 @@
+<!-- A heightfield from an RGB PNG (12 x 9): MuJoCo reads it as 8-bit grey (lodepng: the
+     red channel), first image row as the last heightfield row. Balls roll on it. Checked
+     against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="hfield_png">
+  <option timestep="0.002"/>
+  <asset>
+    <hfield name="terrain" file="hfield_png.png" size="0.6 0.45 0.15 0.05"/>
+  </asset>
+  <worldbody>
+    <geom type="hfield" hfield="terrain"/>
+    <body pos="0.25 -0.2 0.3">
+      <freejoint/>
+      <geom type="sphere" size="0.05"/>
+    </body>
+    <body pos="-0.3 0.15 0.3">
+      <freejoint/>
+      <geom type="box" size="0.04 0.05 0.03"/>
+    </body>
+  </worldbody>
+</mujoco>

@@ -3752,6 +3752,7 @@ dependencies = [
  "burn",
  "bytemuck",
  "eframe",
+ "png",
  "pollster",
  "rayon",
  "rerun",
