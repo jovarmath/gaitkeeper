@@ -1,0 +1,707 @@
+<!-- Benchmark scene "humanoids8" (scripts/bench_scenes.py). -->
+<mujoco model="humanoids8">
+  <option timestep="0.005"/>
+  <default>
+    <default class="body">
+      <geom contype="1" conaffinity="1" condim="3" friction=".7" density="1000"/>
+      <joint type="hinge" damping=".2" stiffness="1" armature=".01" limited="true" solimplimit="0 .99 .01"/>
+      <default class="big">
+        <joint damping="5" stiffness="10"/>
+      </default>
+    </default>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="10 10 .1" condim="3"/>
+
+    <body name="h0_torso" pos="-0.7 -0.3 1.3" euler="0 0 116.57979533993846" childclass="body">
+      <freejoint/>
+      <geom name="h0_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h0_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h0_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h0_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h0_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h0_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h0_pelvis" pos="0 0 -.165">
+          <joint name="h0_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h0_rthigh" pos="0 -0.1 -.04">
+            <joint name="h0_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h0_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h0_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h0_rshin" pos="0 -0.01 -.403">
+              <joint name="h0_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h0_rfoot" pos="0 0 -.39">
+                <joint name="h0_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h0_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h0_lthigh" pos="0 0.1 -.04">
+            <joint name="h0_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h0_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h0_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h0_lshin" pos="0 0.01 -.403">
+              <joint name="h0_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h0_lfoot" pos="0 0 -.39">
+                <joint name="h0_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h0_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h0_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h0_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h0_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h0_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h0_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h0_lupper_arm" pos="0 0.17 .06">
+        <joint name="h0_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h0_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h0_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h0_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+    <body name="h1_torso" pos="-0.24999999999999994 -0.3 1.55" euler="0 0 54.305702612820696" childclass="body">
+      <freejoint/>
+      <geom name="h1_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h1_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h1_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h1_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h1_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h1_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h1_pelvis" pos="0 0 -.165">
+          <joint name="h1_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h1_rthigh" pos="0 -0.1 -.04">
+            <joint name="h1_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h1_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h1_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h1_rshin" pos="0 -0.01 -.403">
+              <joint name="h1_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h1_rfoot" pos="0 0 -.39">
+                <joint name="h1_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h1_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h1_lthigh" pos="0 0.1 -.04">
+            <joint name="h1_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h1_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h1_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h1_lshin" pos="0 0.01 -.403">
+              <joint name="h1_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h1_lfoot" pos="0 0 -.39">
+                <joint name="h1_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h1_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h1_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h1_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h1_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h1_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h1_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h1_lupper_arm" pos="0 0.17 .06">
+        <joint name="h1_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h1_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h1_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h1_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+    <body name="h2_torso" pos="0.20000000000000007 -0.3 1.8" euler="0 0 234.33641029434736" childclass="body">
+      <freejoint/>
+      <geom name="h2_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h2_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h2_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h2_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h2_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h2_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h2_pelvis" pos="0 0 -.165">
+          <joint name="h2_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h2_rthigh" pos="0 -0.1 -.04">
+            <joint name="h2_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h2_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h2_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h2_rshin" pos="0 -0.01 -.403">
+              <joint name="h2_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h2_rfoot" pos="0 0 -.39">
+                <joint name="h2_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h2_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h2_lthigh" pos="0 0.1 -.04">
+            <joint name="h2_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h2_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h2_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h2_lshin" pos="0 0.01 -.403">
+              <joint name="h2_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h2_lfoot" pos="0 0 -.39">
+                <joint name="h2_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h2_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h2_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h2_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h2_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h2_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h2_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h2_lupper_arm" pos="0 0.17 .06">
+        <joint name="h2_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h2_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h2_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h2_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+    <body name="h3_torso" pos="0.6500000000000001 -0.3 2.05" euler="0 0 26.077063200315393" childclass="body">
+      <freejoint/>
+      <geom name="h3_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h3_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h3_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h3_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h3_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h3_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h3_pelvis" pos="0 0 -.165">
+          <joint name="h3_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h3_rthigh" pos="0 -0.1 -.04">
+            <joint name="h3_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h3_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h3_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h3_rshin" pos="0 -0.01 -.403">
+              <joint name="h3_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h3_rfoot" pos="0 0 -.39">
+                <joint name="h3_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h3_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h3_lthigh" pos="0 0.1 -.04">
+            <joint name="h3_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h3_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h3_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h3_lshin" pos="0 0.01 -.403">
+              <joint name="h3_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h3_lfoot" pos="0 0 -.39">
+                <joint name="h3_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h3_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h3_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h3_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h3_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h3_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h3_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h3_lupper_arm" pos="0 0.17 .06">
+        <joint name="h3_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h3_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h3_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h3_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+    <body name="h4_torso" pos="-0.7 0.3 2.3" euler="0 0 192.9175215504081" childclass="body">
+      <freejoint/>
+      <geom name="h4_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h4_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h4_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h4_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h4_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h4_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h4_pelvis" pos="0 0 -.165">
+          <joint name="h4_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h4_rthigh" pos="0 -0.1 -.04">
+            <joint name="h4_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h4_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h4_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h4_rshin" pos="0 -0.01 -.403">
+              <joint name="h4_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h4_rfoot" pos="0 0 -.39">
+                <joint name="h4_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h4_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h4_lthigh" pos="0 0.1 -.04">
+            <joint name="h4_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h4_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h4_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h4_lshin" pos="0 0.01 -.403">
+              <joint name="h4_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h4_lfoot" pos="0 0 -.39">
+                <joint name="h4_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h4_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h4_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h4_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h4_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h4_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h4_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h4_lupper_arm" pos="0 0.17 .06">
+        <joint name="h4_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h4_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h4_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h4_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+    <body name="h5_torso" pos="-0.24999999999999994 0.3 2.55" euler="0 0 131.64801008853078" childclass="body">
+      <freejoint/>
+      <geom name="h5_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h5_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h5_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h5_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h5_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h5_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h5_pelvis" pos="0 0 -.165">
+          <joint name="h5_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h5_rthigh" pos="0 -0.1 -.04">
+            <joint name="h5_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h5_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h5_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h5_rshin" pos="0 -0.01 -.403">
+              <joint name="h5_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h5_rfoot" pos="0 0 -.39">
+                <joint name="h5_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h5_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h5_lthigh" pos="0 0.1 -.04">
+            <joint name="h5_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h5_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h5_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h5_lshin" pos="0 0.01 -.403">
+              <joint name="h5_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h5_lfoot" pos="0 0 -.39">
+                <joint name="h5_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h5_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h5_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h5_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h5_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h5_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h5_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h5_lupper_arm" pos="0 0.17 .06">
+        <joint name="h5_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h5_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h5_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h5_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+    <body name="h6_torso" pos="0.20000000000000007 0.3 2.8" euler="0 0 20.879612918894452" childclass="body">
+      <freejoint/>
+      <geom name="h6_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h6_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h6_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h6_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h6_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h6_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h6_pelvis" pos="0 0 -.165">
+          <joint name="h6_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h6_rthigh" pos="0 -0.1 -.04">
+            <joint name="h6_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h6_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h6_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h6_rshin" pos="0 -0.01 -.403">
+              <joint name="h6_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h6_rfoot" pos="0 0 -.39">
+                <joint name="h6_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h6_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h6_lthigh" pos="0 0.1 -.04">
+            <joint name="h6_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h6_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h6_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h6_lshin" pos="0 0.01 -.403">
+              <joint name="h6_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h6_lfoot" pos="0 0 -.39">
+                <joint name="h6_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h6_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h6_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h6_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h6_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h6_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h6_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h6_lupper_arm" pos="0 0.17 .06">
+        <joint name="h6_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h6_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h6_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h6_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+    <body name="h7_torso" pos="0.6500000000000001 0.3 3.05" euler="0 0 182.67686394819128" childclass="body">
+      <freejoint/>
+      <geom name="h7_torso" type="capsule" fromto="0 -.07 0 0 .07 0" size=".07"/>
+      <geom name="h7_head" type="sphere" pos="0 0 .19" size=".09"/>
+      <geom name="h7_uwaist" type="capsule" fromto="-.01 -.06 -.12 -.01 .06 -.12" size=".06"/>
+      <body name="h7_lwaist" pos="-.01 0 -.26">
+        <geom type="capsule" fromto="0 -.06 0 0 .06 0" size=".06"/>
+        <joint name="h7_abd_z" axis="0 0 1" range="-45 45" class="big"/>
+        <joint name="h7_abd_y" axis="0 1 0" range="-75 30" class="big"/>
+        <body name="h7_pelvis" pos="0 0 -.165">
+          <joint name="h7_abd_x" axis="1 0 0" range="-35 35" class="big"/>
+          <geom type="capsule" fromto="-.02 -.07 0 -.02 .07 0" size=".09"/>
+          <body name="h7_rthigh" pos="0 -0.1 -.04">
+            <joint name="h7_rhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h7_rhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h7_rhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 -0.01 -.34" size=".06"/>
+            <body name="h7_rshin" pos="0 -0.01 -.403">
+              <joint name="h7_rknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h7_rfoot" pos="0 0 -.39">
+                <joint name="h7_rankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h7_rankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+          <body name="h7_lthigh" pos="0 0.1 -.04">
+            <joint name="h7_lhip_x" axis="1 0 0" range="-25 5"/>
+            <joint name="h7_lhip_z" axis="0 0 1" range="-60 35"/>
+            <joint name="h7_lhip_y" axis="0 1 0" range="-110 20" class="big"/>
+            <geom type="capsule" fromto="0 0 0 0 0.01 -.34" size=".06"/>
+            <body name="h7_lshin" pos="0 0.01 -.403">
+              <joint name="h7_lknee" axis="0 -1 0" range="-160 2"/>
+              <geom type="capsule" fromto="0 0 0 0 0 -.3" size=".049"/>
+              <body name="h7_lfoot" pos="0 0 -.39">
+                <joint name="h7_lankle_y" axis="0 1 0" range="-50 50"/>
+                <joint name="h7_lankle_x" axis="1 0 .5" range="-50 50"/>
+                <geom type="box" pos=".03 0 .02" size=".09 .04 .025"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="h7_rupper_arm" pos="0 -0.17 .06">
+        <joint name="h7_rshoulder1" axis="2 -1 1" range="-85 60"/>
+        <joint name="h7_rshoulder2" axis="0 1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 -0.16 -.16" size=".04"/>
+        <body name="h7_rlower_arm" pos=".18 -0.18 -.18">
+          <joint name="h7_relbow" axis="0 1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 -0.01 .01 .17 -0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 -0.18 .18" size=".04"/>
+        </body>
+      </body>
+      <body name="h7_lupper_arm" pos="0 0.17 .06">
+        <joint name="h7_lshoulder1" axis="2 1 1" range="-85 60"/>
+        <joint name="h7_lshoulder2" axis="0 -1 1" range="-85 60"/>
+        <geom type="capsule" fromto="0 0 0 .16 0.16 -.16" size=".04"/>
+        <body name="h7_llower_arm" pos=".18 0.18 -.18">
+          <joint name="h7_lelbow" axis="0 -1 1" range="-90 50"/>
+          <geom type="capsule" fromto=".01 0.01 .01 .17 0.17 .17" size=".031"/>
+          <geom type="sphere" pos=".18 0.18 .18" size=".04"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="h0_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h0_lelbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h1_lelbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h2_lelbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h3_lelbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h4_lelbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h5_lelbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h6_lelbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_abd_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_abd_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_abd_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_rshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_relbow" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lhip_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lhip_z" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lhip_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lknee" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lankle_y" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lankle_x" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lshoulder1" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lshoulder2" gear="40" ctrlrange="-1 1"/>
+    <motor joint="h7_lelbow" gear="40" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

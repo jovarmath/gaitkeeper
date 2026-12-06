@@ -412,8 +412,8 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
     let weld_parent = |w: usize| weld[model.bodies.parent[w].unwrap_or(WORLD)];
     let root: Vec<usize> = (0..model.nbody()).map(|b| tree_root(model, b)).collect();
     let mut pre = Vec::new();
-    for i in 0..shapes.len() {
-        for j in i + 1..shapes.len() {
+    for (i, j) in broadphase(&shapes) {
+        {
             let (a, b) = (&shapes[i], &shapes[j]);
             let (wa, wb) = (weld[a.body], weld[b.body]);
             if wa == wb || !(moves(a.body) || moves(b.body)) {
@@ -472,6 +472,45 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
             }
         }
     }
+}
+
+/// Candidate pairs `(i, j)`, `i < j`, ascending: those whose bounding boxes (around the
+/// bounding spheres, widened by the margin) overlap, by sweep and prune along x. Planes and
+/// heightfields have no bounds: they pair with every shape.
+fn broadphase(shapes: &[Shape]) -> Vec<(usize, usize)> {
+    use narrowphase::Kind;
+    let mut unbounded = Vec::new();
+    let mut boxes = Vec::with_capacity(shapes.len());
+    for (i, s) in shapes.iter().enumerate() {
+        match &s.prim {
+            Some(p) if !matches!(p.kind, Kind::Plane | Kind::HField) => {
+                boxes.push((i, p.pos, p.rbound() + s.surface.margin));
+            }
+            _ => unbounded.push(i),
+        }
+    }
+    boxes.sort_unstable_by(|a, b| (a.1[0] - a.2).total_cmp(&(b.1[0] - b.2)));
+    let mut pairs = Vec::new();
+    for (a, &(i, ci, ri)) in boxes.iter().enumerate() {
+        let hi = ci[0] + ri;
+        for &(j, cj, rj) in &boxes[a + 1..] {
+            if cj[0] - rj > hi {
+                break;
+            }
+            if (ci[1] - cj[1]).abs() <= ri + rj && (ci[2] - cj[2]).abs() <= ri + rj {
+                pairs.push((i.min(j), i.max(j)));
+            }
+        }
+    }
+    for &u in &unbounded {
+        for j in (0..shapes.len()).filter(|&j| j != u) {
+            pairs.push((u.min(j), u.max(j)));
+        }
+    }
+    // The order of the all-pairs loop, which MuJoCo's contact order follows.
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
 }
 
 /// A shape against heightfield `hf`: its sample points (see `shape_contacts`).

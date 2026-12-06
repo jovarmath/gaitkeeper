@@ -23,8 +23,7 @@ pub fn mass_matrix(model: &Model, data: &mut Data) {
 
     // M[i][j] = S_j · (composite inertia below i, moved by S_i).
     // Only DOFs on the path from i up to the root couple with i, so follow `dof_parent`
-    // instead of testing every pair. Everything off those paths stays zero.
-    data.qm.fill(0.0);
+    // instead of testing every pair. Everything off those paths is never written: zero.
     for i in 0..nv {
         let f = mat6_mul(&data.crb[model.dof_body[i]], &data.cdof[i]);
         let mut j = Some(i);
@@ -114,7 +113,7 @@ fn add_jtbj(model: &Model, h: &mut [f64], jac: &[f64], s: f64) {
 pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
     let nv = model.nv();
     let dt = model.timestep;
-    data.qld.copy_from_slice(&data.qm);
+    copy_tree(model, &mut data.qld, &data.qm);
     match model.integrator {
         Integrator::RK4 => return, // fully explicit
         Integrator::Euler => {
@@ -177,6 +176,20 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
                 }
                 i = model.dof_parent[ii];
             }
+        }
+    }
+}
+
+/// Copy the entries of `src` the tree factorization reads (each DOF's row at itself and
+/// its ancestors) into `dst`, both `nv × nv` row-major: O(nv · depth), not O(nv²).
+pub(crate) fn copy_tree(model: &Model, dst: &mut [f64], src: &[f64]) {
+    let nv = model.nv();
+    for i in 0..nv {
+        dst[i * nv + i] = src[i * nv + i];
+        let mut j = model.dof_parent[i];
+        while let Some(jj) = j {
+            dst[i * nv + jj] = src[i * nv + jj];
+            j = model.dof_parent[jj];
         }
     }
 }
@@ -674,11 +687,18 @@ fn constraint_forces(model: &Model, data: &mut Data, opts: &crate::constraint::C
             data.qfrc_applied[d] + data.qfrc_passive[d] + data.qfrc_actuator[d] - data.qfrc_bias[d]
         })
         .collect();
-    data.qld.copy_from_slice(&data.qm);
+    copy_tree(model, &mut data.qld, &data.qm);
     factor_mass_matrix(model, data);
     solve_mass_matrix(model, &data.qld, &mut a0);
     let mut rows = crate::constraint::make_rows(model, data, opts);
-    data.qfrc_contact = crate::constraint::solve(model, data, &mut rows, &a0, opts.iterations);
+    data.qfrc_contact = crate::constraint::solve(
+        model,
+        data,
+        &mut rows,
+        &a0,
+        Some(&data.qacc_warmstart),
+        opts,
+    );
     data.qacc_smooth = a0;
     data.sphere_force.fill([0.0; 3]);
     for k in 0..data.contacts.len() {
@@ -781,6 +801,8 @@ fn advance(model: &Model, data: &mut Data, act_dot: &[f64], qacc: &[f64], qvel: 
     let v = qvel.map_or_else(|| data.qvel.clone(), <[f64]>::to_vec);
     integrate_pos(model, &mut data.qpos, &v, h);
     data.time += h;
+    // The next step's constraint solver starts from here (MuJoCo's `qacc_warmstart`).
+    data.qacc_warmstart.copy_from_slice(&data.qacc);
 }
 
 /// `qpos ← qpos ⊕ h·qvel` (quaternions turned by their angular velocity).

@@ -393,8 +393,8 @@ joints and tendons), sensors (all of the above; cameras, `contact`, `tactile`, `
 and friends are skipped with a warning), `<option magnetic>`, and keyframes. What is ignored but would change the physics (tendon
 armature, several wrapping geoms in a row, ...) is listed in `Mjcf::warnings`. Contact attributes
 (`friction`, `condim`, `priority`, `solref`, `solimp`, `margin`), joint `frictionloss`,
-`solreflimit`/`solimplimit`/`margin` and `<option cone impratio>` are used by the
-constraint solver.
+`solreflimit`/`solimplimit`/`margin` and `<option cone impratio tolerance iterations>`
+are used by the constraint solver.
 
 `tests/mujoco_match.rs` loads two models (Menagerie's Go2, and `tests/fixtures/features.xml`,
 which uses every supported feature) and compares with numbers from MuJoCo 4.1 itself, with
@@ -405,6 +405,40 @@ friction on (see "Two contact solvers"). To make new reference numbers (needs `u
 
 ```bash
 uv run --no-project --with mujoco python scripts/mujoco_reference.py MODEL.xml OUT.json
+```
+
+## Speed
+
+The constraint solver is MuJoCo's Newton method, built the same way MuJoCo makes it fast:
+each step starts from the last step's answer (warm start); a sparse constraint Jacobian;
+the Hessian `M + Jᵀ D J` factored once per step and then updated row by row (rank-1
+Cholesky updates) as contacts switch on and off; an exact, allocation-free line search;
+MuJoCo's stopping rules (`tolerance`, default 1e-8, relative to the mass matrix's trace);
+sweep and prune before narrow-phase collision. Up to 60 DOFs the Hessian is dense; above,
+a sparse Cholesky eliminates whole robots and objects in minimum-degree order (better
+than MuJoCo's fixed order on piles of objects: less fill-in), each tree leaves first, with
+the symbolic analysis reused between steps while the same bodies touch.
+
+Single thread, step time against MuJoCo 4.1 (`python -m mujoco`'s `mj_step`, its
+default options; same scenes, same trajectories; best of 5; laptop Ryzen 5 4600H):
+
+| scene | DOFs | contacts | gaitkeeper | MuJoCo |
+|---|---:|---:|---:|---:|
+| Go2 on the floor (`tests/fixtures/go2_floor.xml`, elliptic cones) | 18 | 7 | 32 µs | 22 µs |
+| humanoid falling (`benches/scenes/humanoid.xml`) | 27 | 15 | 43 µs | 28 µs |
+| meshes on a mesh (`tests/fixtures/mesh.xml`) | 60 | 29 | 54 µs | 37 µs |
+| shapes on heightfields (`tests/fixtures/hfield.xml`) | 48 | 31 | 140 µs | 62 µs |
+| 8 humanoids in a heap (`benches/scenes/humanoids8.xml`) | 216 | 83 | 570 µs | 352 µs |
+| 64 mixed shapes in a box (`benches/scenes/pile.xml`) | 384 | 200 | 926 µs | 663 µs |
+
+So within 1.4–1.6× of MuJoCo's C on one core, 2.3× on heightfields (before this solver work:
+8–115× slower); for
+throughput, `CpuBatch` runs many environments over all cores and `GpuBatch` on the GPU.
+Reproduce (scenes from `scripts/bench_scenes.py`):
+
+```bash
+cargo run --release --example vs_mujoco -- benches/scenes/*.xml tests/fixtures/go2_floor.xml
+uv run --no-project --with mujoco python -I scripts/mujoco_bench.py benches/scenes/*.xml tests/fixtures/go2_floor.xml
 ```
 
 ## Visualization

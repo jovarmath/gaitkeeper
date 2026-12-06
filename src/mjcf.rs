@@ -217,6 +217,12 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         if let Some(r) = o.attribute("impratio") {
             copts.impratio = parse_num(r)?;
         }
+        if let Some(t) = o.attribute("tolerance") {
+            copts.tolerance = parse_num(t)?;
+        }
+        if let Some(n) = o.attribute("iterations") {
+            copts.iterations = parse_num(n)? as usize;
+        }
         for (key, what) in [
             ("noslip_iterations", "noslip"),
             ("density", "fluid forces (density)"),

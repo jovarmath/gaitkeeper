@@ -296,6 +296,11 @@ fn check_contact_full(
     let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
     assert!(mjcf.warnings.is_empty(), "{:?}", mjcf.warnings);
     let mut model = mjcf.model;
+    // The reference ran MuJoCo to tolerance 1e-15 (scripts/mujoco_reference.py).
+    if let gaitkeeper::Solver::Constraint(o) = &mut model.solver {
+        o.tolerance = 1e-15;
+        o.iterations = 1000;
+    }
     let refs: Value =
         serde_json::from_str(&std::fs::read_to_string(format!("{dir}{name}.json")).unwrap())
             .unwrap();

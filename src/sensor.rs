@@ -427,11 +427,7 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
     let limit_row = |kind: crate::constraint::RowKind, id: usize| {
         (0..data.efc.len()).find(|&r| data.efc.kind[r] == kind && data.efc.id[r] == id)
     };
-    let row_vel = |r: usize| {
-        let nv = model.nv();
-        let jac = &data.efc.jac[r * nv..(r + 1) * nv];
-        jac.iter().zip(&data.qvel).map(|(a, b)| a * b).sum::<f64>()
-    };
+    let row_vel = |r: usize| data.efc.jac_dot(r, &data.qvel);
 
     for i in 0..s.kind.len() {
         let mut out = [0.0f64; 4];
@@ -803,15 +799,13 @@ fn interaction_forces(model: &Model, data: &Data, acc: &[Spatial]) -> Vec<Spatia
         }
     }
     if nt > 0 {
-        let nv = model.nv();
         for r in 0..rows.len() {
             let t = rows.id[r];
             match rows.kind[r] {
                 RowKind::TendonFriction => ten_frc[t] += rows.force[r],
                 RowKind::TendonLimit => {
                     // The row's Jacobian is ± the tendon's.
-                    let jac = &rows.jac[r * nv..(r + 1) * nv];
-                    let s: f64 = jac.iter().zip(&data.ten_j[t]).map(|(a, b)| a * b).sum();
+                    let s = rows.jac_dot(r, &data.ten_j[t]);
                     ten_frc[t] += s.signum() * rows.force[r];
                 }
                 _ => {}

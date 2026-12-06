@@ -104,6 +104,8 @@ pub struct Data {
     pub efc: crate::constraint::Rows,
     /// Unconstrained acceleration `M⁻¹ (forces without constraints)` (constraint solver).
     pub qacc_smooth: Vec<f64>,
+    /// Where the constraint solver starts next step: the last step's `qacc`.
+    pub qacc_warmstart: Vec<f64>,
     /// Cached `constraint::invweight0` of the model (computed on first use).
     pub invweight: (Vec<[f64; 2]>, Vec<f64>),
     /// Cached `constraint::equality_data0`: equality data completed at `qpos0`.
@@ -170,6 +172,7 @@ impl Data {
             sensordata: vec![0.0; model.sensors.ndata()],
             efc: Default::default(),
             qacc_smooth: vec![0.0; nv],
+            qacc_warmstart: vec![0.0; nv],
             invweight: (Vec::new(), Vec::new()),
             eq_data: Vec::new(),
             ten_length: vec![0.0; model.tendons.len()],

@@ -1,0 +1,276 @@
+<!-- Benchmark scene "pile" (scripts/bench_scenes.py). -->
+<mujoco model="pile">
+  <option timestep="0.005"/>
+  <default>
+    <default class="body">
+      <geom contype="1" conaffinity="1" condim="3" friction=".7" density="1000"/>
+      <joint type="hinge" damping=".2" stiffness="1" armature=".01" limited="true" solimplimit="0 .99 .01"/>
+      <default class="big">
+        <joint damping="5" stiffness="10"/>
+      </default>
+    </default>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="10 10 .1" condim="3"/>
+    <geom type="box" pos="0.33 0 .2" size="0.02 0.35 .2"/>
+    <geom type="box" pos="-0.33 0 .2" size="0.02 0.35 .2"/>
+    <geom type="box" pos="0 0.33 .2" size="0.35 0.02 .2"/>
+    <geom type="box" pos="0 -0.33 .2" size="0.35 0.02 .2"/>
+    <body pos="-0.231 -0.033 0.100" euler="12.6 16.3 76.4" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.163 -0.188 0.160" euler="40.2 112.9 170.6" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="0.039 -0.052 0.220" euler="175.7 8.4 154.5" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="-0.105 -0.178 0.280" euler="21.2 55.5 146.9" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="-0.160 0.041 0.340" euler="115.0 67.0 98.6" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.219 -0.220 0.400" euler="37.1 122.5 77.0" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.093 0.043 0.460" euler="81.6 54.0 143.0" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.099 -0.128 0.520" euler="103.4 94.5 157.5" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="0.115 -0.106 0.580" euler="176.4 21.3 75.3" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.129 -0.174 0.640" euler="88.0 7.1 120.3" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="0.132 0.037 0.700" euler="157.6 56.5 125.2" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.047 0.040 0.760" euler="82.1 151.2 170.0" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="-0.013 0.082 0.820" euler="10.9 126.3 116.5" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.247 0.161 0.880" euler="51.2 69.4 120.4" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.239 -0.019 0.940" euler="30.2 21.1 10.6" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.134 -0.185 1.000" euler="44.6 70.4 156.9" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.210 -0.025 1.060" euler="98.9 159.0 147.5" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.182 -0.111 1.120" euler="74.8 64.6 159.2" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="0.229 -0.175 1.180" euler="31.7 41.8 42.0" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="-0.008 0.045 1.240" euler="47.3 0.7 75.4" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="-0.065 0.033 1.300" euler="171.6 124.3 92.8" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.059 0.088 1.360" euler="9.7 161.9 140.4" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.187 0.149 1.420" euler="70.6 71.8 18.6" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.067 -0.219 1.480" euler="12.1 37.6 29.2" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.080 -0.224 1.540" euler="0.0 27.2 18.3" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.068 -0.237 1.600" euler="157.4 110.5 26.7" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.124 -0.076 1.660" euler="65.5 22.1 152.8" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.247 -0.017 1.720" euler="87.1 15.5 18.4" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="-0.079 -0.118 1.780" euler="149.2 29.1 4.2" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.225 0.014 1.840" euler="26.4 97.8 4.9" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.014 0.239 1.900" euler="155.4 125.3 47.0" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="-0.067 -0.166 1.960" euler="138.9 95.9 140.2" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.085 -0.138 2.020" euler="146.1 177.3 153.5" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.153 0.159 2.080" euler="133.2 40.8 93.2" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.072 -0.236 2.140" euler="5.0 50.3 46.7" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.096 0.228 2.200" euler="80.5 168.7 177.8" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="0.228 -0.068 2.260" euler="39.7 40.8 35.4" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.148 0.062 2.320" euler="162.1 151.3 86.3" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.076 0.150 2.380" euler="15.3 118.9 163.8" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.141 0.125 2.440" euler="86.0 32.1 142.0" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.084 0.150 2.500" euler="174.9 71.3 72.2" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.223 0.112 2.560" euler="30.6 22.9 27.2" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="0.202 0.153 2.620" euler="26.3 148.8 176.5" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.079 -0.075 2.680" euler="98.8 23.6 2.6" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="0.235 0.075 2.740" euler="94.8 168.1 78.1" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.186 0.163 2.800" euler="38.0 45.3 52.7" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.130 0.043 2.860" euler="46.7 75.4 23.6" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.205 -0.073 2.920" euler="82.5 105.0 162.8" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.040 0.209 2.980" euler="90.3 95.7 94.2" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.241 -0.030 3.040" euler="33.0 0.7 143.9" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="-0.164 -0.013 3.100" euler="130.5 100.2 58.7" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.009 0.028 3.160" euler="141.2 19.1 100.9" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="-0.126 -0.112 3.220" euler="139.0 91.4 101.1" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.130 0.206 3.280" euler="79.8 110.3 91.0" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.006 0.096 3.340" euler="81.4 96.0 86.0" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="0.221 0.100 3.400" euler="157.8 169.6 46.7" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="0.030 0.222 3.460" euler="151.2 24.7 21.9" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.029 -0.214 3.520" euler="43.3 13.2 120.5" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+    <body pos="0.142 0.199 3.580" euler="27.8 128.9 118.8" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="-0.179 0.191 3.640" euler="174.2 39.5 171.5" childclass="body">
+      <freejoint/>
+      <geom type="cylinder" size=".04 .03"/>
+    </body>
+    <body pos="-0.051 -0.006 3.700" euler="178.2 149.8 29.1" childclass="body">
+      <freejoint/>
+      <geom type="ellipsoid" size=".05 .04 .03"/>
+    </body>
+    <body pos="-0.034 0.008 3.760" euler="61.0 35.2 57.3" childclass="body">
+      <freejoint/>
+      <geom type="box" size=".05 .04 .03"/>
+    </body>
+    <body pos="0.111 -0.240 3.820" euler="99.7 79.3 3.3" childclass="body">
+      <freejoint/>
+      <geom type="capsule" size=".03 .05"/>
+    </body>
+    <body pos="-0.084 0.062 3.880" euler="92.2 11.6 177.3" childclass="body">
+      <freejoint/>
+      <geom type="sphere" size=".045"/>
+    </body>
+  </worldbody>
+</mujoco>

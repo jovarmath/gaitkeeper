@@ -19,8 +19,13 @@
 //! The formulas (impedance, regularization from the approximate diagonal, the pyramid's
 //! `R = 2μ²R₀`, reference acceleration) follow MuJoCo 4.1 (`engine_core_constraint.c`), and
 //! `tests/mujoco_match.rs` checks the result against MuJoCo itself. The problem is strictly
-//! convex, so it has one answer: we find it exactly with Newton steps and an exact line
-//! search (MuJoCo's default solver does the same).
+//! convex, so it has one answer: we find it with Newton steps and an exact line search
+//! (MuJoCo's default solver does the same), warm-started from the last step and stopped
+//! with MuJoCo's rules at `ConstraintOptions::tolerance`. For speed the Jacobian is
+//! sparse, and the Hessian is factored once per step and then updated row by row (rank-1)
+//! as rows switch on and off: dense below 60 DOFs, above with a sparse Cholesky whose
+//! elimination order (whole trees by minimum degree, each tree leaves first) keeps fill-in
+//! low, and whose symbolic analysis is reused while the same bodies touch.
 
 // Row/DOF index loops read like the math they implement.
 #![allow(clippy::needless_range_loop)]
@@ -58,8 +63,11 @@ pub struct ConstraintOptions {
     /// Friction is this many times harder to violate than the normal direction (elliptic
     /// cones; 1 = equal). Large values stop feet from creeping.
     pub impratio: f64,
-    /// Newton iterations at most (usually 2–10 are needed).
+    /// Newton iterations at most (usually 1–5 are needed).
     pub iterations: usize,
+    /// Stop once a Newton step would improve the cost, or the gradient is, below this,
+    /// relative to the mass matrix's trace (MuJoCo's `tolerance`). 0: run to convergence.
+    pub tolerance: f64,
 }
 
 impl Default for ConstraintOptions {
@@ -68,6 +76,7 @@ impl Default for ConstraintOptions {
             cone: Cone::Pyramidal,
             impratio: 1.0,
             iterations: 100,
+            tolerance: 1e-8,
         }
     }
 }
@@ -133,8 +142,6 @@ struct Group {
 pub struct Rows {
     pub kind: Vec<RowKind>,
     pub id: Vec<usize>,
-    /// Dense Jacobian, one row of `nv` per constraint.
-    pub jac: Vec<f64>,
     pub pos: Vec<f64>,
     pub margin: Vec<f64>,
     pub diag_a: Vec<f64>,
@@ -145,7 +152,14 @@ pub struct Rows {
     pub floss: Vec<f64>,
     pub force: Vec<f64>,
     pub contacts: Vec<ConContact>,
+    /// Newton iterations the last `solve` took.
+    pub iterations: usize,
     groups: Vec<Group>,
+    /// The Jacobian, sparse: row `i`'s columns and values at `sp_adr[i]..sp_adr[i + 1]`
+    /// (see `jac_row`).
+    sp_adr: Vec<usize>,
+    sp_col: Vec<usize>,
+    sp_val: Vec<f64>,
 }
 
 impl Rows {
@@ -157,10 +171,92 @@ impl Rows {
         self.kind.is_empty()
     }
 
+    /// Room for `rows` more rows with `nnz` more Jacobian entries.
+    fn reserve(&mut self, rows: usize, nnz: usize) {
+        self.kind.reserve(rows);
+        self.id.reserve(rows);
+        self.pos.reserve(rows);
+        self.margin.reserve(rows);
+        self.diag_a.reserve(rows);
+        self.floss.reserve(rows);
+        self.sp_adr.reserve(rows + 1);
+        self.sp_col.reserve(nnz);
+        self.sp_val.reserve(nnz);
+    }
+
+    /// Row `i` of the constraint Jacobian: its nonzero columns (DOFs, ascending) and values.
+    pub fn jac_row(&self, i: usize) -> (&[usize], &[f64]) {
+        self.row(i)
+    }
+
+    /// Row `i` of the constraint Jacobian as a dense vector of `nv`.
+    pub fn jac_dense(&self, i: usize, nv: usize) -> Vec<f64> {
+        let mut out = vec![0.0; nv];
+        let (c, v) = self.row(i);
+        for (&c, &v) in c.iter().zip(v) {
+            out[c] = v;
+        }
+        out
+    }
+
+    /// `J x` for row `i`.
+    pub fn jac_dot(&self, i: usize, x: &[f64]) -> f64 {
+        let (c, v) = self.row(i);
+        c.iter().zip(v).map(|(&c, v)| v * x[c]).sum()
+    }
+
+    fn row(&self, i: usize) -> (&[usize], &[f64]) {
+        let r = self.sp_adr[i]..self.sp_adr[i + 1];
+        (&self.sp_col[r.clone()], &self.sp_val[r])
+    }
+
+    /// `out = J x`.
+    fn mul(&self, x: &[f64], out: &mut [f64]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            let (c, v) = self.row(i);
+            *o = c.iter().zip(v).map(|(&c, v)| v * x[c]).sum();
+        }
+    }
+
+    /// `out += Jᵀ f`.
+    fn mul_t_add(&self, f: &[f64], out: &mut [f64]) {
+        for (i, &fi) in f.iter().enumerate() {
+            if fi != 0.0 {
+                let (c, v) = self.row(i);
+                for (&c, v) in c.iter().zip(v) {
+                    out[c] += v * fi;
+                }
+            }
+        }
+    }
+
+    /// Push a row with a dense Jacobian (its nonzeros are kept).
     fn push(&mut self, kind: RowKind, id: usize, jac: Vec<f64>, pos: f64, margin: f64, da: f64) {
+        let nz = jac.iter().enumerate().filter(|(_, v)| **v != 0.0);
+        let (c, v): (Vec<usize>, Vec<f64>) = nz.map(|(c, v)| (c, *v)).unzip();
+        self.push_sparse(kind, id, &c, &v, pos, margin, da);
+    }
+
+    /// Push a row with Jacobian entries `vals` at the ascending DOFs `cols`.
+    #[allow(clippy::too_many_arguments)]
+    fn push_sparse(
+        &mut self,
+        kind: RowKind,
+        id: usize,
+        cols: &[usize],
+        vals: &[f64],
+        pos: f64,
+        margin: f64,
+        da: f64,
+    ) {
+        if self.sp_adr.is_empty() {
+            self.sp_adr.push(0);
+        }
+        self.sp_col.extend_from_slice(cols);
+        self.sp_val.extend_from_slice(vals);
+        self.sp_adr.push(self.sp_col.len());
         self.kind.push(kind);
         self.id.push(id);
-        self.jac.extend(jac);
         self.pos.push(pos);
         self.margin.push(margin);
         self.diag_a.push(da);
@@ -701,11 +797,14 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
 
     // ---- Contacts ----
     let contacts = mujoco_contacts(model, data);
+    let more: usize = contacts.iter().map(|c| 2 * c.dim.max(1) - 1).sum();
+    rows.reserve(more, more * 12);
+    let (mut chain, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
     for (id, con) in contacts.iter().enumerate() {
         // Relative velocity (and spin) of body 2 against body 1 at the contact, in the
         // contact frame. Walk both DOF chains down to their common ancestor, like MuJoCo.
-        let mut jt = vec![[0.0; 3]; nv];
-        let mut jr = vec![[0.0; 3]; nv];
+        // (DOF, translation rows, rotation rows), DOFs descending.
+        chain.clear();
         let mut da = [
             model.body_last_dof(con.body[0]),
             model.body_last_dof(con.body[1]),
@@ -728,41 +827,71 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             );
             let w = scale([c[0], c[1], c[2]], sgn);
             let f = &con.frame;
-            jt[dof] = [dot(f[0], jp), dot(f[1], jp), dot(f[2], jp)];
-            jr[dof] = [dot(f[0], w), dot(f[1], w), dot(f[2], w)];
+            chain.push((
+                dof,
+                [dot(f[0], jp), dot(f[1], jp), dot(f[2], jp)],
+                [dot(f[0], w), dot(f[1], w), dot(f[2], w)],
+            ));
         }
+        chain.reverse();
+        cols.clear();
+        cols.extend(chain.iter().map(|c| c.0));
         // Row k of the contact: 0 normal, 1-2 sliding, 3 twisting, 4-5 rolling.
-        let dir = |k: usize, dof: usize| if k < 3 { jt[dof][k] } else { jr[dof][k - 3] };
+        let dir = |k: usize, e: usize| {
+            let (_, t, r) = &chain[e];
+            if k < 3 { t[k] } else { r[k - 3] }
+        };
+        let ne = chain.len();
         let tran = body_w[con.body[0]][0] + body_w[con.body[1]][0];
         let rot = body_w[con.body[0]][1] + body_w[con.body[1]][1];
         let start = rows.len();
         let (dim, f) = (con.dim, con.friction);
         let kind = if dim == 1 {
-            let jac = (0..nv).map(|d| dir(0, d)).collect();
-            rows.push(RowKind::Frictionless, id, jac, con.dist, con.margin, tran);
+            vals.clear();
+            vals.extend((0..ne).map(|e| dir(0, e)));
+            rows.push_sparse(
+                RowKind::Frictionless,
+                id,
+                &cols,
+                &vals,
+                con.dist,
+                con.margin,
+                tran,
+            );
             RowKind::Frictionless
         } else if opts.cone == Cone::Pyramidal {
             for k in 1..dim {
                 let da = tran + f[k - 1] * f[k - 1] * if k - 1 < 2 { tran } else { rot };
                 for sign in [1.0, -1.0] {
                     let mu = sign * f[k - 1];
-                    let jac = (0..nv).map(|d| dir(0, d) + dir(k, d) * mu).collect();
-                    rows.push(RowKind::Pyramidal, id, jac, con.dist, con.margin, da);
+                    vals.clear();
+                    vals.extend((0..ne).map(|e| dir(0, e) + dir(k, e) * mu));
+                    rows.push_sparse(
+                        RowKind::Pyramidal,
+                        id,
+                        &cols,
+                        &vals,
+                        con.dist,
+                        con.margin,
+                        da,
+                    );
                 }
             }
             RowKind::Pyramidal
         } else {
             for k in 0..dim {
-                let jac = (0..nv).map(|d| dir(k, d)).collect();
+                vals.clear();
+                vals.extend((0..ne).map(|e| dir(k, e)));
                 let (pos, margin) = if k == 0 {
                     (con.dist, con.margin)
                 } else {
                     (0.0, 0.0)
                 };
-                rows.push(
+                rows.push_sparse(
                     RowKind::Elliptic,
                     id,
-                    jac,
+                    &cols,
+                    &vals,
                     pos,
                     margin,
                     if k < 3 { tran } else { rot },
@@ -872,7 +1001,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             rows.d[row] = 1.0 / r;
             rows.diag_a[row] = r * imp / (1.0 - imp);
             // Reference acceleration: a spring-damper back to the surface.
-            let vel = dot_n(&rows.jac[row * nv..(row + 1) * nv], &data.qvel);
+            let vel = rows.jac_dot(row, &data.qvel);
             rows.aref[row] = -b_damp * vel - kk * imp * (rows.pos[row] - rows.margin[row]);
         }
     }
@@ -977,20 +1106,23 @@ fn deriv_quat(q: [f64; 4], w: Vec3) -> [f64; 4] {
     ]
 }
 
-/// Hessian blocks of the constraint cost: `(first row, rows, dense rows×rows)`.
-type Blocks = Vec<(usize, usize, Vec<f64>)>;
-
-/// Cost of the constraints at residuals `jar = J qacc − aref`: the cost, each row's force
-/// (`−∂cost/∂jar`), and the Hessian blocks `(start, len, dense len×len)` (MuJoCo's
-/// `mj_constraintUpdate`).
-fn evaluate(rows: &Rows, jar: &[f64]) -> (f64, Vec<f64>, Blocks) {
+/// The constraint cost at `jar = J a − aref`: each row's force into `force`, and each
+/// active block of the cost's Hessian (in row space) to `block(first row, rows, values)`.
+fn evaluate(
+    rows: &Rows,
+    jar: &[f64],
+    force: &mut [f64],
+    mut block: impl FnMut(usize, usize, &[f64]),
+) -> f64 {
     let mut cost = 0.0;
-    let mut force = vec![0.0; jar.len()];
-    let mut hess = Vec::new();
-    let quad = |i: usize, cost: &mut f64, force: &mut [f64], hess: &mut Blocks| {
+    force.fill(0.0);
+    let quad = |i: usize,
+                cost: &mut f64,
+                force: &mut [f64],
+                block: &mut dyn FnMut(usize, usize, &[f64])| {
         force[i] = -rows.d[i] * jar[i];
         *cost += 0.5 * rows.d[i] * jar[i] * jar[i];
-        hess.push((i, 1, vec![rows.d[i]]));
+        block(i, 1, &[rows.d[i]]);
     };
     for g in &rows.groups {
         match g.kind {
@@ -1004,20 +1136,23 @@ fn evaluate(rows: &Rows, jar: &[f64]) -> (f64, Vec<f64>, Blocks) {
                     force[i] = -fl;
                     cost += -0.5 * r * fl * fl + fl * jar[i];
                 } else {
-                    quad(i, &mut cost, &mut force, &mut hess);
+                    quad(i, &mut cost, force, &mut block);
                 }
             }
             RowKind::Elliptic if g.len > 1 => {
                 let con = &rows.contacts[g.contact.unwrap()];
                 let (i, dim, mu, f) = (g.start, g.len, con.mu, con.friction);
                 let n = jar[i] * mu;
-                let u: Vec<f64> = (1..dim).map(|k| jar[i + k] * f[k - 1]).collect();
-                let t = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let mut u = [0.0; 5];
+                for k in 1..dim {
+                    u[k - 1] = jar[i + k] * f[k - 1];
+                }
+                let t = u[..dim - 1].iter().map(|x| x * x).sum::<f64>().sqrt();
                 if n >= mu * t || (t <= 0.0 && n >= 0.0) {
                     // Inside the cone, moving apart: no force.
                 } else if mu * n + t <= 0.0 || (t <= 0.0 && n < 0.0) {
                     for k in i..i + dim {
-                        quad(k, &mut cost, &mut force, &mut hess);
+                        quad(k, &mut cost, force, &mut block);
                     }
                 } else {
                     // On the cone's surface: cost ½ Dm (N − μT)².
@@ -1027,12 +1162,12 @@ fn evaluate(rows: &Rows, jar: &[f64]) -> (f64, Vec<f64>, Blocks) {
                     let fnorm = -dm * w * mu;
                     force[i] = fnorm;
                     // ∂w/∂jar and ∂²w/∂jar² (tangential block).
-                    let mut gw = vec![mu; dim];
+                    let mut gw = [mu; 6];
                     for k in 1..dim {
                         force[i + k] = -fnorm * (u[k - 1] / t) * f[k - 1];
                         gw[k] = -mu * f[k - 1] * u[k - 1] / t;
                     }
-                    let mut hb = vec![0.0; dim * dim];
+                    let mut hb = [0.0; 36];
                     for a in 0..dim {
                         for b in 0..dim {
                             let mut v = gw[a] * gw[b];
@@ -1047,156 +1182,314 @@ fn evaluate(rows: &Rows, jar: &[f64]) -> (f64, Vec<f64>, Blocks) {
                             hb[a * dim + b] = dm * v;
                         }
                     }
-                    hess.push((i, dim, hb));
+                    block(i, dim, &hb[..dim * dim]);
                 }
             }
             RowKind::Equality => {
                 for k in g.start..g.start + g.len {
-                    quad(k, &mut cost, &mut force, &mut hess);
+                    quad(k, &mut cost, force, &mut block);
                 }
             }
             _ => {
                 // One-sided rows: push only while violated.
                 for k in g.start..g.start + g.len {
                     if jar[k] < 0.0 {
-                        quad(k, &mut cost, &mut force, &mut hess);
+                        quad(k, &mut cost, force, &mut block);
                     }
                 }
             }
         }
     }
-    (cost, force, hess)
+    cost
 }
 
-/// Solve for the constraint forces: fills `rows.force` and returns the joint forces
-/// `Jᵀ f`. `a0` is the unconstrained acceleration, `M` is `data.qm`.
+thread_local! {
+    static HESS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The sparse factor, whose analysis carries over to the next step on this thread.
+    static FACTOR: std::cell::RefCell<Cholesky> = std::cell::RefCell::new(Cholesky::default());
+}
+
+/// Below this many DOFs the Newton Hessian is factored dense, above it sparse (MuJoCo's
+/// `mjJAC_AUTO` switches at the same size).
+const SPARSE_NV: usize = 60;
+
+/// Solve for the constraint forces: fills `rows.force` and `rows.iterations`, and returns
+/// the joint forces `Jᵀ f`. `a0` is the unconstrained acceleration, `M` is `data.qm`.
+///
+/// Newton's method on the convex cost (MuJoCo's `mj_solNewton`): starts from `warm` (the
+/// last step's acceleration) when that costs less than `a0`, and stops with MuJoCo's
+/// criteria at `opts.tolerance`: small improvement, gradient or Newton decrement, all
+/// relative to the trace of `M`.
 pub fn solve(
     model: &Model,
     data: &Data,
     rows: &mut Rows,
     a0: &[f64],
-    iterations: usize,
+    warm: Option<&[f64]>,
+    opts: &ConstraintOptions,
+) -> Vec<f64> {
+    let sparse = model.nv() >= SPARSE_NV;
+    solve_with(model, data, rows, a0, warm, opts, sparse)
+}
+
+/// `solve`, with the Hessian factored sparse or dense.
+fn solve_with(
+    model: &Model,
+    data: &Data,
+    rows: &mut Rows,
+    a0: &[f64],
+    warm: Option<&[f64]>,
+    opts: &ConstraintOptions,
+    sparse: bool,
 ) -> Vec<f64> {
     let nv = model.nv();
     let n = rows.len();
     let m = &data.qm;
-    let mul_m = |x: &[f64]| -> Vec<f64> {
-        (0..nv)
-            .map(|i| (0..nv).map(|k| m[i * nv + k] * x[k]).sum())
-            .collect()
+    // M x over M's nonzeros: a DOF couples only to the DOFs above it in the tree.
+    let mul_m = |x: &[f64], out: &mut [f64]| {
+        for i in 0..nv {
+            out[i] = m[i * nv + i] * x[i];
+        }
+        for i in 0..nv {
+            let mut j = model.dof_parent[i];
+            while let Some(jj) = j {
+                let mij = m[i * nv + jj];
+                out[i] += mij * x[jj];
+                out[jj] += mij * x[i];
+                j = model.dof_parent[jj];
+            }
+        }
     };
-    let jmul = |x: &[f64]| -> Vec<f64> {
-        (0..n)
-            .map(|i| dot_n(&rows.jac[i * nv..(i + 1) * nv], x))
-            .collect()
-    };
+    let (mut ja, mut jar, mut jp) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let mut force = vec![0.0; n];
+    let (mut diff, mut mdiff) = (vec![0.0; nv], vec![0.0; nv]);
     let mut a = a0.to_vec();
+    rows.iterations = 0;
     if n > 0 {
-        for _ in 0..iterations.max(1) {
-            let ja = jmul(&a);
-            let jar: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
-            let (_, force, blocks) = evaluate(rows, &jar);
-            // Gradient M(a − a0) − Jᵀf and Hessian M + Jᵀ H J.
-            let diff: Vec<f64> = (0..nv).map(|k| a[k] - a0[k]).collect();
-            let mut g = mul_m(&diff);
-            for (i, &f) in force.iter().enumerate() {
-                if f != 0.0 {
-                    for (gk, jk) in g.iter_mut().zip(&rows.jac[i * nv..(i + 1) * nv]) {
-                        *gk -= jk * f;
+        // Start from the last step's answer if it is better (cost relative to a0's).
+        if let Some(w) = warm.filter(|w| w.len() == nv) {
+            rows.mul(w, &mut ja);
+            let jarw: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
+            let mut cw = evaluate(rows, &jarw, &mut force, |_, _, _| {});
+            for k in 0..nv {
+                diff[k] = w[k] - a0[k];
+            }
+            mul_m(&diff, &mut mdiff);
+            cw += 0.5 * dot_n(&diff, &mdiff);
+            rows.mul(a0, &mut ja);
+            let jar0: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
+            let c0 = evaluate(rows, &jar0, &mut force, |_, _, _| {});
+            if cw <= c0 {
+                a.copy_from_slice(w);
+            }
+        }
+        let trace: f64 = (0..nv).map(|i| m[i * nv + i]).sum();
+        let scale = 1.0 / trace.max(MINVAL);
+        let tol = opts.tolerance;
+        // The Hessian's dense storage, kept per thread between steps (it is reset before
+        // use, and only the entries the factorization reads are).
+        let mut hess = HESS.with_borrow_mut(std::mem::take);
+        hess.resize(nv * nv, 0.0);
+        let mut last_cost: Option<f64> = None;
+        let mut factor = FACTOR.with_borrow_mut(std::mem::take);
+        if sparse {
+            factor.analyze(model, rows);
+        }
+        // Each row's part in the Hessian (0 none, 1 its own `D`, 2 a cone block), now and
+        // when it was last factored: the factor is kept, or updated row by row, while
+        // few rows change (MuJoCo's `HessianIncremental`).
+        let (mut state, mut fstate) = (vec![0u8; n], vec![0u8; n]);
+        let mut factored = false;
+        let (mut blocks, mut bval) = (Vec::new(), Vec::new());
+        let mut v = vec![0.0; nv];
+        loop {
+            // Cost, gradient M(a − a0) − Jᵀf and Hessian M + Jᵀ H J at `a`.
+            rows.mul(&a, &mut ja);
+            for i in 0..n {
+                jar[i] = ja[i] - rows.aref[i];
+            }
+            for k in 0..nv {
+                diff[k] = a[k] - a0[k];
+            }
+            mul_m(&diff, &mut mdiff);
+            blocks.clear();
+            bval.clear();
+            state.fill(0);
+            let cost = 0.5 * dot_n(&diff, &mdiff)
+                + evaluate(rows, &jar, &mut force, |s, len, hb| {
+                    blocks.push((s, len, bval.len()));
+                    bval.extend_from_slice(hb);
+                    state[s..s + len].fill(if len == 1 { 1 } else { 2 });
+                });
+            let mut g = mdiff.clone();
+            for v in g.iter_mut() {
+                *v = -*v;
+            }
+            rows.mul_t_add(&force, &mut g);
+            // `g` is now minus the gradient; the Newton direction p = H⁻¹ (−gradient).
+            let gradient = scale * g.iter().map(|x| x * x).sum::<f64>().sqrt();
+            // MuJoCo's stopping rules that need no Hessian: small improvement or gradient
+            // (and before the first step, also a small gap `½ gᵀ M⁻¹ g`).
+            let done = match last_cost {
+                None => {
+                    gradient < tol && {
+                        let mut minv_g = g.clone();
+                        solve_mass_matrix(model, &data.qld, &mut minv_g);
+                        (0.5 * scale * dot_n(&g, &minv_g)).max(0.0) < tol
                     }
                 }
+                Some(c) => {
+                    let improvement = scale * (c - cost);
+                    (improvement > 0.0 && improvement < tol) || gradient < tol
+                }
+            };
+            if done || rows.iterations >= opts.iterations.max(1) {
+                break;
             }
-            let mut hess = m.clone();
-            for (s, len, hb) in &blocks {
-                for x in 0..*len {
-                    let jx = &rows.jac[(s + x) * nv..(s + x + 1) * nv];
-                    for y in 0..*len {
-                        let hxy = hb[x * len + y];
-                        if hxy == 0.0 {
-                            continue;
-                        }
-                        let jy = &rows.jac[(s + y) * nv..(s + y + 1) * nv];
-                        for r in 0..nv {
-                            if jx[r] == 0.0 {
-                                continue;
+            let cones = state.contains(&2) || fstate.contains(&2);
+            let same = factored && !cones && state == fstate;
+            if !same {
+                let changed = (0..n).filter(|&i| state[i] != fstate[i]).count();
+                let limit = if sparse { nv / 4 } else { RANK1_UPDATES };
+                let mut updated = factored && !cones && changed <= limit;
+                if updated {
+                    for i in (0..n).filter(|&i| state[i] != fstate[i]) {
+                        // ± D_i J_iᵀ J_i, as the rank-1 update of v = √D_i J_iᵀ.
+                        let sd = rows.d[i].sqrt();
+                        let (c, val) = rows.row(i);
+                        let ok = if sparse {
+                            factor.update(c, val, sd, state[i] == 1)
+                        } else {
+                            v.fill(0.0);
+                            for (&c, x) in c.iter().zip(val) {
+                                v[c] = sd * x;
                             }
-                            for c in 0..nv {
-                                hess[r * nv + c] += jx[r] * hxy * jy[c];
-                            }
+                            cholesky_rank1(&mut hess, nv, &mut v, state[i] == 1)
+                        };
+                        if !ok {
+                            updated = false;
+                            break;
                         }
                     }
                 }
+                if !updated {
+                    // Rebuild the lower triangle of M + Jᵀ H J and factor it.
+                    if sparse {
+                        factor.reset(&mut hess, m);
+                    } else {
+                        hess.copy_from_slice(m);
+                    }
+                    for &(s, len, off) in &blocks {
+                        for x in 0..len {
+                            let (cx, vx) = rows.row(s + x);
+                            for y in 0..len {
+                                let hxy = bval[off + x * len + y];
+                                if hxy == 0.0 {
+                                    continue;
+                                }
+                                let (cy, vy) = rows.row(s + y);
+                                for (&r, jr) in cx.iter().zip(vx) {
+                                    let row = &mut hess[r * nv..=r * nv + r];
+                                    let jh = jr * hxy;
+                                    for (&c, jc) in cy.iter().zip(vy) {
+                                        if c > r {
+                                            break;
+                                        }
+                                        row[c] += jh * jc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if sparse {
+                        factor.factor(&hess);
+                    } else {
+                        cholesky_factor(&mut hess, nv);
+                    }
+                }
+                fstate.copy_from_slice(&state);
+                factored = true;
             }
-            // Newton direction, then the best step along it.
-            let mut p: Vec<f64> = g.iter().map(|x| -x).collect();
-            cholesky_solve(&mut hess, nv, &mut p);
+            let mut p = g.clone();
+            if sparse {
+                factor.solve(&mut p);
+            } else {
+                cholesky_solve_factored(&hess, nv, &mut p);
+            }
+            // The Newton decrement `½ gᵀ H⁻¹ g`: the improvement the next step promises
+            // (before the first step, only together with a small gradient, as MuJoCo).
+            let decrement = (0.5 * scale * dot_n(&g, &p)).max(0.0);
+            if decrement < tol && (last_cost.is_some() || gradient < tol) {
+                break;
+            }
             let pn = p.iter().fold(0.0f64, |s, x| s.max(x.abs()));
             let an = a.iter().fold(1.0f64, |s, x| s.max(x.abs()));
             if pn.is_nan() || pn <= 1e-15 * an {
                 break;
             }
-            let jp = jmul(&p);
-            let mp = mul_m(&p);
-            let alpha = line_search(rows, dot_n(&p, &mp), dot_n(&mp, &diff), &jar, &jp);
+            rows.mul(&p, &mut jp);
+            let mut mp = vec![0.0; nv];
+            mul_m(&p, &mut mp);
+            // MuJoCo's line search tolerance: `tolerance · ls_tolerance (0.01) · |p| / scale`.
+            let pnorm = p.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let gtol = tol * 0.01 * pnorm / scale;
+            let alpha = line_search(rows, dot_n(&p, &mp), dot_n(&mp, &diff), &jar, &jp, gtol);
+            rows.iterations += 1;
             for k in 0..nv {
                 a[k] += alpha * p[k];
             }
-            if alpha * pn <= 1e-16 * an {
+            last_cost = Some(cost);
+            if alpha == 0.0 || alpha * pn <= 1e-16 * an {
                 break;
             }
         }
+        HESS.with_borrow_mut(|h| *h = hess);
+        FACTOR.with_borrow_mut(|f| *f = factor);
     }
-    let ja = jmul(&a);
-    let jar: Vec<f64> = (0..n).map(|i| ja[i] - rows.aref[i]).collect();
-    rows.force = evaluate(rows, &jar).1;
+    rows.mul(&a, &mut ja);
+    for i in 0..n {
+        jar[i] = ja[i] - rows.aref[i];
+    }
+    evaluate(rows, &jar, &mut force, |_, _, _| {});
+    rows.force = force;
     let mut qfrc = vec![0.0; nv];
-    for (i, &f) in rows.force.iter().enumerate() {
-        if f != 0.0 {
-            for (q, j) in qfrc.iter_mut().zip(&rows.jac[i * nv..(i + 1) * nv]) {
-                *q += j * f;
-            }
-        }
-    }
+    rows.mul_t_add(&rows.force, &mut qfrc);
     qfrc
 }
 
 /// The step α ≥ 0 minimizing the cost along `p`: φ'(α) = α·pMp + pMd − f(α)·Jp is
-/// increasing; safeguarded Newton on it (exact in a few steps for quadratic pieces).
-fn line_search(rows: &Rows, pmp: f64, pmd: f64, jar: &[f64], jp: &[f64]) -> f64 {
-    let slope = |alpha: f64| -> (f64, f64) {
-        let ja: Vec<f64> = jar.iter().zip(jp).map(|(r, p)| r + alpha * p).collect();
-        let (_, force, blocks) = evaluate(rows, &ja);
+/// increasing; safeguarded Newton on it from α = 0 (exact in a few steps for quadratic
+/// pieces), done once |φ'| < `gtol` (MuJoCo's `PrimalSearch`) or at machine precision.
+fn line_search(rows: &Rows, pmp: f64, pmd: f64, jar: &[f64], jp: &[f64], gtol: f64) -> f64 {
+    let n = jar.len();
+    let (mut ja, mut force) = (vec![0.0; n], vec![0.0; n]);
+    let mut slope = |alpha: f64| -> (f64, f64) {
+        for i in 0..n {
+            ja[i] = jar[i] + alpha * jp[i];
+        }
+        let mut d2 = pmp;
+        evaluate(rows, &ja, &mut force, |s, len, hb| {
+            for x in 0..len {
+                for y in 0..len {
+                    d2 += jp[s + x] * hb[x * len + y] * jp[s + y];
+                }
+            }
+        });
         let mut d1 = alpha * pmp + pmd;
         for (f, p) in force.iter().zip(jp) {
             d1 -= f * p;
         }
-        let mut d2 = pmp;
-        for (s, len, hb) in &blocks {
-            for x in 0..*len {
-                for y in 0..*len {
-                    d2 += jp[s + x] * hb[x * len + y] * jp[s + y];
-                }
-            }
-        }
         (d1, d2)
     };
-    let (d0, _) = slope(0.0);
+    let (d0, dd0) = slope(0.0);
     if d0 >= 0.0 {
         return 0.0;
     }
-    // Bracket the root.
-    let (mut lo, mut hi) = (0.0, 1.0);
-    while slope(hi).0 < 0.0 {
-        lo = hi;
-        hi *= 2.0;
-        if hi > 1e12 {
-            return hi;
-        }
-    }
-    let mut alpha = hi;
+    let (mut lo, mut hi) = (0.0, f64::INFINITY);
+    let mut alpha = -d0 / dd0;
     for _ in 0..100 {
         let (d1, d2) = slope(alpha);
-        if d1 == 0.0 || d1.abs() <= 1e-15 * d0.abs() {
+        if d1 == 0.0 || d1.abs() < gtol || d1.abs() <= 1e-15 * d0.abs() {
             return alpha;
         }
         if d1 < 0.0 {
@@ -1207,8 +1500,10 @@ fn line_search(rows: &Rows, pmp: f64, pmd: f64, jar: &[f64], jp: &[f64]) -> f64 
         let newton = alpha - d1 / d2;
         alpha = if newton > lo && newton < hi {
             newton
-        } else {
+        } else if hi.is_finite() {
             0.5 * (lo + hi)
+        } else {
+            2.0 * alpha
         };
         if hi - lo <= 1e-16 * hi {
             break;
@@ -1217,8 +1512,13 @@ fn line_search(rows: &Rows, pmp: f64, pmd: f64, jar: &[f64], jp: &[f64]) -> f64 
     alpha
 }
 
-/// Solve `A x = b` for symmetric positive definite `A` (overwritten by its factor).
-fn cholesky_solve(a: &mut [f64], n: usize, b: &mut [f64]) {
+/// Above this many rows changing state between Newton steps, the dense Hessian is
+/// rebuilt and refactored instead of updated row by row.
+const RANK1_UPDATES: usize = 8;
+
+/// Cholesky factor `L` (lower triangle, in place) of the symmetric positive definite `a`;
+/// only its lower triangle is read.
+fn cholesky_factor(a: &mut [f64], n: usize) {
     for j in 0..n {
         let mut s = a[j * n + j];
         for k in 0..j {
@@ -1234,6 +1534,10 @@ fn cholesky_solve(a: &mut [f64], n: usize, b: &mut [f64]) {
             a[i * n + j] = s / l;
         }
     }
+}
+
+/// Solve `L Lᵀ x = b` in place, `L` from `cholesky_factor`.
+fn cholesky_solve_factored(a: &[f64], n: usize, b: &mut [f64]) {
     for i in 0..n {
         let mut s = b[i];
         for k in 0..i {
@@ -1247,6 +1551,376 @@ fn cholesky_solve(a: &mut [f64], n: usize, b: &mut [f64]) {
             s -= a[k * n + i] * b[k];
         }
         b[i] = s / a[i * n + i];
+    }
+}
+
+/// Update the factor `L` of `A` to that of `A + v vᵀ` (`plus`) or `A − v vᵀ`; `v` is
+/// used up. `false` if a downdate would lose positive definiteness (then refactor).
+fn cholesky_rank1(l: &mut [f64], n: usize, v: &mut [f64], plus: bool) -> bool {
+    let sign = if plus { 1.0 } else { -1.0 };
+    for k in 0..n {
+        if v[k] == 0.0 {
+            continue;
+        }
+        let lkk = l[k * n + k];
+        let r2 = lkk * lkk + sign * v[k] * v[k];
+        if r2 < MINVAL {
+            return false;
+        }
+        let r = r2.sqrt();
+        let (c, s) = (r / lkk, v[k] / lkk);
+        l[k * n + k] = r;
+        for i in k + 1..n {
+            let lik = (l[i * n + k] + sign * s * v[i]) / c;
+            v[i] = c * v[i] - s * lik;
+            l[i * n + k] = lik;
+        }
+    }
+    true
+}
+
+/// Sparse Cholesky factor `L Lᵀ` of the Newton Hessian `M + Jᵀ H J`, for large models.
+///
+/// `analyze` (once per solve, every row as if active; reused while the rows' DOF sets
+/// stay the same) picks the elimination order, whole kinematic trees by minimum degree in
+/// the graph of trees the rows couple (a pile of objects fills in little), each tree's
+/// DOFs children before parents (its mass matrix factors without fill-in), and finds L's
+/// structure from the cliques the Hessian is a sum of (each row's DOFs, each DOF with its
+/// ancestors) along the elimination tree. `factor`, `update` (rank-1, along the tree,
+/// Davis' `cs_updown`) and `solve` then work on flat arrays of that structure.
+#[derive(Default)]
+struct Cholesky {
+    n: usize,
+    /// Elimination order: `dof[k]` is eliminated `k`-th; `elim` is its inverse.
+    dof: Vec<usize>,
+    elim: Vec<usize>,
+    /// Elimination tree.
+    parent: Vec<usize>,
+    /// Column `j` of `L`: rows `row[colptr[j]..colptr[j + 1]]` ascending (the diagonal
+    /// first), values in `val`.
+    colptr: Vec<usize>,
+    row: Vec<usize>,
+    val: Vec<f64>,
+    /// Row `k` of `L` left of the diagonal: columns `rcol[rowptr[k]..rowptr[k + 1]]`
+    /// ascending, each the entry `rpos` of `val`.
+    rowptr: Vec<usize>,
+    rcol: Vec<usize>,
+    rpos: Vec<usize>,
+    /// Scratch: dense, all zero between calls.
+    x: Vec<f64>,
+    /// What the analysis was made for (see `analyze`).
+    key: Vec<usize>,
+}
+
+impl Cholesky {
+    const NONE: usize = usize::MAX;
+
+    fn analyze(&mut self, model: &Model, rows: &Rows) {
+        let n = model.nv();
+        // The distinct DOF sets of the rows (each couples its DOFs pairwise), and with
+        // the DOF tree, the key of this analysis.
+        let mut cliques: Vec<&[usize]> = Vec::with_capacity(rows.len());
+        for r in 0..rows.len() {
+            let cols = rows.row(r).0;
+            if cliques.last() != Some(&cols) {
+                cliques.push(cols); // not the next row of the same contact
+            }
+        }
+        cliques.sort_unstable();
+        cliques.dedup();
+        let mut key = Vec::with_capacity(2 * n + rows.sp_col.len() / 2);
+        key.extend(model.dof_parent.iter().map(|p| p.unwrap_or(usize::MAX)));
+        for set in &cliques {
+            key.push(usize::MAX - set.len());
+            key.extend_from_slice(set);
+        }
+        if key == self.key {
+            return;
+        }
+        self.key = key;
+        self.n = n;
+
+        // Kinematic trees, by their root DOF.
+        let mut tree = vec![0; n];
+        let mut nt = 0;
+        for i in 0..n {
+            tree[i] = match model.dof_parent[i] {
+                Some(p) => tree[p],
+                None => {
+                    nt += 1;
+                    nt - 1
+                }
+            };
+        }
+        // Trees the rows couple, then minimum degree elimination of the tree graph.
+        let mut adj = vec![false; nt * nt];
+        for &cols in cliques.iter().filter(|c| !c.is_empty()) {
+            let (t0, t1) = (tree[cols[0]], tree[cols[cols.len() - 1]]);
+            for &c in cols {
+                let t = tree[c];
+                for u in [t0, t1] {
+                    if u != t {
+                        adj[t * nt + u] = true;
+                        adj[u * nt + t] = true;
+                    }
+                }
+            }
+        }
+        let mut deg: Vec<usize> = (0..nt)
+            .map(|t| adj[t * nt..(t + 1) * nt].iter().filter(|&&x| x).count())
+            .collect();
+        let mut done = vec![false; nt];
+        let mut order = Vec::with_capacity(nt);
+        let mut nbr = Vec::new();
+        for _ in 0..nt {
+            let t = (0..nt)
+                .filter(|&t| !done[t])
+                .min_by_key(|&t| deg[t])
+                .unwrap();
+            done[t] = true;
+            order.push(t);
+            nbr.clear();
+            nbr.extend((0..nt).filter(|&u| adj[t * nt + u]));
+            for &u in &nbr {
+                adj[t * nt + u] = false;
+                adj[u * nt + t] = false;
+                deg[u] -= 1;
+            }
+            // Eliminating `t` joins its neighbours to each other.
+            for &u in &nbr {
+                for &v in &nbr {
+                    if u != v && !adj[u * nt + v] {
+                        adj[u * nt + v] = true;
+                        deg[u] += 1;
+                    }
+                }
+            }
+        }
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); nt];
+        for i in (0..n).rev() {
+            members[tree[i]].push(i);
+        }
+        self.dof.clear();
+        for t in order {
+            self.dof.extend_from_slice(&members[t]);
+        }
+        self.elim.resize(n, 0);
+        for (k, &d) in self.dof.iter().enumerate() {
+            self.elim[d] = k;
+        }
+
+        // Cliques in elimination indices, each filed under its first-eliminated member
+        // (linked lists `head`/`next` of starts in `flat`): every row's DOFs, and every
+        // leaf DOF with its ancestors (the mass matrix).
+        let (mut head, mut next) = (vec![Self::NONE; n], Vec::new());
+        let mut flat = Vec::new();
+        let mut leaf = vec![true; n];
+        for i in 0..n {
+            if let Some(p) = model.dof_parent[i] {
+                leaf[p] = false;
+            }
+        }
+        let mut starts = Vec::new();
+        for i in (0..n).filter(|&i| leaf[i]) {
+            let start = flat.len();
+            let chain = std::iter::successors(Some(i), |&d| model.dof_parent[d]);
+            flat.extend(chain.map(|d| self.elim[d]));
+            starts.push((start, flat.len()));
+        }
+        for &cols in cliques.iter().filter(|c| !c.is_empty()) {
+            let start = flat.len();
+            flat.extend(cols.iter().map(|&d| self.elim[d]));
+            starts.push((start, flat.len()));
+        }
+        let mut ranges = Vec::with_capacity(starts.len());
+        for &(a, b) in &starts {
+            let min = *flat[a..b].iter().min().unwrap();
+            next.push(head[min]);
+            head[min] = ranges.len();
+            ranges.push((a, b));
+        }
+        // Column structures along the elimination tree: a column holds its cliques and
+        // its children's columns (below the child), above the diagonal.
+        self.parent = vec![Self::NONE; n];
+        self.colptr.clear();
+        self.row.clear();
+        self.colptr.push(0);
+        // Children in the elimination tree, as linked lists.
+        let (mut child, mut sibling) = (vec![Self::NONE; n], vec![Self::NONE; n]);
+        let mut mark = vec![Self::NONE; n];
+        let mut col = Vec::new();
+        for k in 0..n {
+            col.clear();
+            mark[k] = k;
+            let mut c = head[k];
+            while c != Self::NONE {
+                let (a, b) = ranges[c];
+                for &r in &flat[a..b] {
+                    if mark[r] != k {
+                        mark[r] = k;
+                        col.push(r);
+                    }
+                }
+                c = next[c];
+            }
+            let mut j = child[k];
+            while j != Self::NONE {
+                let (a, b) = (self.colptr[j], self.colptr[j + 1]);
+                for idx in a + 1..b {
+                    let r = self.row[idx];
+                    if mark[r] != k {
+                        mark[r] = k;
+                        col.push(r);
+                    }
+                }
+                j = sibling[j];
+            }
+            col.sort_unstable();
+            self.row.push(k);
+            self.row.extend_from_slice(&col);
+            self.colptr.push(self.row.len());
+            if let Some(&p) = col.first() {
+                self.parent[k] = p;
+                sibling[k] = child[p];
+                child[p] = k;
+            }
+        }
+        // Rows of L from its columns (ascending, as the columns are visited in order).
+        let nnz = self.row.len();
+        let mut count = vec![0; n + 1];
+        for j in 0..n {
+            for idx in self.colptr[j] + 1..self.colptr[j + 1] {
+                count[self.row[idx] + 1] += 1;
+            }
+        }
+        for k in 0..n {
+            count[k + 1] += count[k];
+        }
+        self.rowptr = count.clone();
+        self.rcol = vec![0; self.rowptr[n]];
+        self.rpos = vec![0; self.rowptr[n]];
+        for j in 0..n {
+            for idx in self.colptr[j] + 1..self.colptr[j + 1] {
+                let r = self.row[idx];
+                self.rcol[count[r]] = j;
+                self.rpos[count[r]] = idx;
+                count[r] += 1;
+            }
+        }
+        self.val = vec![0.0; nnz];
+        self.x = vec![0.0; n];
+    }
+
+    /// Set the entries of the dense `h` the factorization reads (L's structure, lower
+    /// triangle) to those of `m`.
+    fn reset(&self, h: &mut [f64], m: &[f64]) {
+        let n = self.n;
+        for j in 0..n {
+            let c = self.dof[j];
+            for &i in &self.row[self.colptr[j]..self.colptr[j + 1]] {
+                let r = self.dof[i];
+                let (r, c) = (r.max(c), r.min(c));
+                h[r * n + c] = m[r * n + c];
+            }
+        }
+    }
+
+    /// Factor the dense `h` (only L's structure is read), up-looking: row `k` of `L` by
+    /// a sparse triangular solve with the rows above.
+    fn factor(&mut self, h: &[f64]) {
+        let n = self.n;
+        let at = |i: usize, k: usize| {
+            let (a, b) = (self.dof[i], self.dof[k]);
+            h[a.max(b) * n + a.min(b)]
+        };
+        let x = &mut self.x;
+        for k in 0..n {
+            let row = self.rowptr[k]..self.rowptr[k + 1];
+            for &i in &self.rcol[row.clone()] {
+                x[i] = at(i, k);
+            }
+            let mut d = at(k, k);
+            for (&i, &pos) in self.rcol[row.clone()].iter().zip(&self.rpos[row]) {
+                let lki = x[i] / self.val[self.colptr[i]];
+                x[i] = 0.0;
+                // Column i's entries between its diagonal and row k.
+                for idx in self.colptr[i] + 1..pos {
+                    x[self.row[idx]] -= self.val[idx] * lki;
+                }
+                d -= lki * lki;
+                self.val[pos] = lki;
+            }
+            self.val[self.colptr[k]] = d.max(MINVAL).sqrt();
+        }
+    }
+
+    /// Update the factor to that of `A + w wᵀ` (`plus`) or `A − w wᵀ`, for `w` = `scale`
+    /// × the sparse row (`cols`, `vals` by DOF), along the elimination tree (Davis'
+    /// `cs_updown`). `false` if a downdate would lose positive definiteness.
+    fn update(&mut self, cols: &[usize], vals: &[f64], scale: f64, plus: bool) -> bool {
+        let w = &mut self.x;
+        let mut f = Self::NONE;
+        for (&c, &v) in cols.iter().zip(vals) {
+            let k = self.elim[c];
+            w[k] = scale * v;
+            f = f.min(k);
+        }
+        let sigma = if plus { 1.0 } else { -1.0 };
+        let mut beta = 1.0f64;
+        let mut j = f;
+        while j != Self::NONE {
+            let p = self.colptr[j];
+            let alpha = w[j] / self.val[p];
+            let beta2 = beta * beta + sigma * alpha * alpha;
+            if beta2 <= MINVAL {
+                w.fill(0.0);
+                return false;
+            }
+            let beta2 = beta2.sqrt();
+            let delta = if plus { beta / beta2 } else { beta2 / beta };
+            let gamma = sigma * alpha / (beta2 * beta);
+            self.val[p] = delta * self.val[p] + if plus { gamma * w[j] } else { 0.0 };
+            beta = beta2;
+            for idx in p + 1..self.colptr[j + 1] {
+                let r = self.row[idx];
+                let w1 = w[r];
+                let w2 = w1 - alpha * self.val[idx];
+                w[r] = w2;
+                self.val[idx] = delta * self.val[idx] + gamma * if plus { w1 } else { w2 };
+            }
+            w[j] = 0.0;
+            j = self.parent[j];
+        }
+        true
+    }
+
+    /// Solve `A x = b` in place with the factor.
+    fn solve(&mut self, b: &mut [f64]) {
+        let n = self.n;
+        let y = &mut self.x;
+        for (k, &d) in self.dof.iter().enumerate() {
+            y[k] = b[d];
+        }
+        for j in 0..n {
+            let p = self.colptr[j];
+            y[j] /= self.val[p];
+            let yj = y[j];
+            for idx in p + 1..self.colptr[j + 1] {
+                y[self.row[idx]] -= self.val[idx] * yj;
+            }
+        }
+        for j in (0..n).rev() {
+            let p = self.colptr[j];
+            let mut s = y[j];
+            for idx in p + 1..self.colptr[j + 1] {
+                s -= self.val[idx] * y[self.row[idx]];
+            }
+            y[j] = s / self.val[p];
+        }
+        for (k, &d) in self.dof.iter().enumerate() {
+            b[d] = y[k];
+            y[k] = 0.0;
+        }
     }
 }
 
@@ -1297,6 +1971,7 @@ pub fn contact_force(rows: &Rows, contact: usize) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    use super::{make_rows, solve_with};
     use crate::model::{BodyDesc, JointKind, Model, Solver, WORLD};
     use crate::{Data, step};
 
@@ -1353,5 +2028,36 @@ mod tests {
             (qb + 2.0 * qa).abs() < 1e-2 * qa.abs(),
             "b = -2 a: {qb} vs {qa}"
         );
+    }
+
+    #[test]
+    fn sparse_and_dense_newton_agree_on_a_pile() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/scenes/pile.xml");
+        let mjcf = crate::mjcf::load_mjcf_file(path, &Default::default()).unwrap();
+        let m = mjcf.model;
+        let Solver::Constraint(mut opts) = m.solver else {
+            panic!()
+        };
+        opts.tolerance = 0.0;
+        let mut d = Data::new(&m);
+        for k in 0..400 {
+            step(&m, &mut d);
+            if k % 100 != 99 {
+                continue;
+            }
+            // Same state, both factorizations, from the smooth acceleration.
+            let mut rows = make_rows(&m, &mut d, &opts);
+            let a0 = d.qacc_smooth.clone();
+            let mut rows2 = rows.clone();
+            let fs = solve_with(&m, &d, &mut rows, &a0, None, &opts, true);
+            let fd = solve_with(&m, &d, &mut rows2, &a0, None, &opts, false);
+            let scale = fd.iter().fold(1.0f64, |s, x| s.max(x.abs()));
+            let err = fs
+                .iter()
+                .zip(&fd)
+                .fold(0.0f64, |e, (a, b)| e.max((a - b).abs()));
+            assert!(rows.len() > 100, "{} rows", rows.len());
+            assert!(err <= 1e-9 * scale, "step {k}: {err} (of {scale})");
+        }
     }
 }
