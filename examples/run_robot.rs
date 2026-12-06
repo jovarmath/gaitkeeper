@@ -1,10 +1,13 @@
 //! Run a robot: a four-legged robot trots with a trained policy, in pure Rust.
 //!
-//!   cargo run --release --example run_robot
+//!   cargo run --release --example run_robot                    # numbers only
+//!   cargo run --release --example run_robot --features viz     # + 3D, in Rerun
+//!   cargo run --release --example run_robot --features viz -- --save trot.rrd
 //!   cargo run --release --example run_robot -- --seconds 20 --push 1.0
 //!
-//! No features, no downloads, no viewer: the whole loop of a real robot, printed as it
-//! goes. Every 20 ms (50 Hz) the robot
+//! The whole loop of a real robot, printed as it goes. With the `viz` feature it is also
+//! shown live in the Rerun viewer, in real time (install the viewer once:
+//! `cargo install rerun-cli --version 0.45.0 --locked`); `--save` records instead. Every 20 ms (50 Hz) the robot
 //!   1. senses: joint angles and speeds, body tilt and spin, the gait clock (`observe`),
 //!   2. decides: the policy turns that into 12 numbers in [-1, 1] (`Policy::act`),
 //!   3. acts: those become joint-angle targets for its 12 servos (`apply_action`),
@@ -14,8 +17,7 @@
 //!
 //! The policy (`policies/trot.policy`, not in git: `policies/` is ignored) comes from
 //! `examples/train.rs`, exported with `examples/export.rs`; without it, this says how
-//! to make it. To watch it in 3D: `cargo run --release --example play
-//! --features rl,viz -- --policy policies/trot`.
+//! to make it.
 
 use gaitkeeper::prelude::*;
 use gaitkeeper::train::tasks::walk::QuadrupedWalk;
@@ -66,6 +68,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         policy.action_size(),
         policy.layers.len()
     );
+    // The 3D view (feature `viz`).
+    #[cfg(feature = "viz")]
+    let viewer = {
+        use gaitkeeper::ui::viz::Viewer;
+        let save = args
+            .iter()
+            .position(|a| a == "--save")
+            .and_then(|i| args.get(i + 1));
+        match save {
+            Some(path) => Viewer::save(&model, path)?,
+            None => Viewer::spawn(&model)?,
+        }
+    };
+    #[cfg(feature = "viz")]
+    let realtime = !args.iter().any(|a| a == "--save");
+    #[cfg(not(feature = "viz"))]
+    println!("(numbers only; for the 3D view add `--features viz`)\n");
+    let start = std::time::Instant::now();
+
     println!("  time   x (m)   y (m)  height  speed (m/s)  tilt");
 
     let dt = env.control_dt(); // 0.02 s
@@ -97,6 +118,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("  {t:5.2}  -- shoved sideways at {push} m/s --");
         }
 
+        // Show it, at the pace of the simulated clock.
+        #[cfg(feature = "viz")]
+        {
+            let mut data = env.data(0).clone();
+            gaitkeeper::forward(&model, &mut data); // contact forces too, for the arrows
+            data.time = t;
+            viewer.log(&model, &data)?;
+            let ahead = t - start.elapsed().as_secs_f64();
+            if realtime && ahead > 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(ahead));
+            }
+        }
+
         // Report twice a second.
         if i % 25 == 0 {
             let d = env.data(0);
@@ -114,6 +148,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    let _ = start;
     println!(
         "\nwalked {walked:.1} m in {seconds} s ({:.2} m/s){}",
         walked / seconds,

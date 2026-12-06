@@ -10,7 +10,8 @@ To see the end result first, run a robot: a quadruped trotting with a trained po
 pure Rust (`examples/run_robot.rs`):
 
 ```text
-cargo run --release --example run_robot
+cargo run --release --example run_robot                  # prints what it does
+cargo run --release --example run_robot --features viz   # and shows it in 3D (Rerun)
 ```
 
 | | Chapter | You learn |
