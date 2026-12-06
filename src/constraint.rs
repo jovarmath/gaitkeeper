@@ -286,6 +286,32 @@ impl Rows {
 
     /// Push a row with Jacobian entries `vals` at the ascending DOFs `cols`.
     #[allow(clippy::too_many_arguments)]
+    /// A row over `cols` with the values `vals` (one per column), zeros kept.
+    #[allow(clippy::too_many_arguments)]
+    fn push_with(
+        &mut self,
+        kind: RowKind,
+        id: usize,
+        cols: &[usize],
+        vals: impl Iterator<Item = f64>,
+        pos: f64,
+        margin: f64,
+        da: f64,
+    ) {
+        if self.sp_adr.is_empty() {
+            self.sp_adr.push(0);
+        }
+        self.sp_col.extend_from_slice(cols);
+        self.sp_val.extend(vals);
+        self.sp_adr.push(self.sp_col.len());
+        self.kind.push(kind);
+        self.id.push(id);
+        self.pos.push(pos);
+        self.margin.push(margin);
+        self.diag_a.push(da);
+        self.floss.push(0.0);
+    }
+
     fn push_sparse(
         &mut self,
         kind: RowKind,
@@ -1003,7 +1029,7 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
     mujoco_contacts(model, data, &mut contacts);
     let more: usize = contacts.iter().map(|c| 2 * c.dim.max(1) - 1).sum();
     rows.reserve(more, more * 12);
-    let (mut chain, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut chain, mut cols) = (Vec::new(), Vec::new());
     for (id, con) in contacts.iter().enumerate() {
         // Found within the gap: reported, but not a constraint yet (MuJoCo's `exclude`).
         if con.dist >= con.margin {
@@ -1033,35 +1059,31 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                 add([c[3], c[4], c[5]], cross([c[0], c[1], c[2]], con.pos)),
                 sgn,
             );
-            let w = scale([c[0], c[1], c[2]], sgn);
             let f = &con.frame;
-            chain.push((
-                dof,
-                [dot(f[0], jp), dot(f[1], jp), dot(f[2], jp)],
-                [dot(f[0], w), dot(f[1], w), dot(f[2], w)],
-            ));
+            // Rotation rows only for torsional and rolling friction.
+            let rot = if con.dim > 3 {
+                let w = scale([c[0], c[1], c[2]], sgn);
+                [dot(f[0], w), dot(f[1], w), dot(f[2], w)]
+            } else {
+                [0.0; 3]
+            };
+            chain.push((dof, [dot(f[0], jp), dot(f[1], jp), dot(f[2], jp)], rot));
         }
         chain.reverse();
         cols.clear();
         cols.extend(chain.iter().map(|c| c.0));
         // Row k of the contact: 0 normal, 1-2 sliding, 3 twisting, 4-5 rolling.
-        let dir = |k: usize, e: usize| {
-            let (_, t, r) = &chain[e];
-            if k < 3 { t[k] } else { r[k - 3] }
-        };
-        let ne = chain.len();
+        let dir = |k: usize, x: &(usize, Vec3, Vec3)| if k < 3 { x.1[k] } else { x.2[k - 3] };
         let tran = body_w[con.body[0]][0] + body_w[con.body[1]][0];
         let rot = body_w[con.body[0]][1] + body_w[con.body[1]][1];
         let start = rows.len();
         let (dim, f) = (con.dim, con.friction);
         let kind = if dim == 1 {
-            vals.clear();
-            vals.extend((0..ne).map(|e| dir(0, e)));
-            rows.push_sparse(
+            rows.push_with(
                 RowKind::Frictionless,
                 id,
                 &cols,
-                &vals,
+                chain.iter().map(|x| x.1[0]),
                 con.dist,
                 con.margin,
                 tran,
@@ -1072,13 +1094,11 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                 let da = tran + f[k - 1] * f[k - 1] * if k - 1 < 2 { tran } else { rot };
                 for sign in [1.0, -1.0] {
                     let mu = sign * f[k - 1];
-                    vals.clear();
-                    vals.extend((0..ne).map(|e| dir(0, e) + dir(k, e) * mu));
-                    rows.push_sparse(
+                    rows.push_with(
                         RowKind::Pyramidal,
                         id,
                         &cols,
-                        &vals,
+                        chain.iter().map(|x| x.1[0] + dir(k, x) * mu),
                         con.dist,
                         con.margin,
                         da,
@@ -1088,18 +1108,16 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
             RowKind::Pyramidal
         } else {
             for k in 0..dim {
-                vals.clear();
-                vals.extend((0..ne).map(|e| dir(k, e)));
                 let (pos, margin) = if k == 0 {
                     (con.dist, con.margin)
                 } else {
                     (0.0, 0.0)
                 };
-                rows.push_sparse(
+                rows.push_with(
                     RowKind::Elliptic,
                     id,
                     &cols,
-                    &vals,
+                    chain.iter().map(|x| dir(k, x)),
                     pos,
                     margin,
                     if k < 3 { tran } else { rot },
