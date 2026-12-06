@@ -6,11 +6,12 @@
 //!   cargo run --release --features studio -- scene.xml --world playground --add "ball pos=1,0,1"
 //!   cargo run --release --features studio -- scene.xml --screenshot shot.png   # no window
 
-use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
-use gaitkeeper::sandbox::Sandbox;
-use gaitkeeper::studio::{self, Start};
-use gaitkeeper::urdf::{Actuation, UrdfOptions, load_urdf_file};
-use gaitkeeper::{GroundContact, Model, Solver, models, scene};
+use gaitkeeper::io::mjcf::{MjcfOptions, load_mjcf_file};
+use gaitkeeper::io::urdf::{Actuation, UrdfOptions, load_urdf_file};
+use gaitkeeper::ui::studio::{self, Start};
+use gaitkeeper::world::sandbox::Sandbox;
+use gaitkeeper::world::scene;
+use gaitkeeper::{GroundContact, Model, Solver, models};
 
 const USAGE: &str = "\
 usage: gaitkeeper [MODEL] [options]

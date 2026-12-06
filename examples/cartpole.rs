@@ -13,10 +13,10 @@
 //! seconds (`--push` = kick in rad/s, 0 = none). With `--save`, it records `--seconds` (30).
 
 use burn::prelude::Device;
-use gaitkeeper::envs::{Ctx, Outcome, Rng, Task, VecEnv};
-use gaitkeeper::rl::{Ppo, PpoConfig, train};
-use gaitkeeper::urdf::{Actuation, UrdfOptions, load_urdf_file};
-use gaitkeeper::viz::Viewer;
+use gaitkeeper::io::urdf::{Actuation, UrdfOptions, load_urdf_file};
+use gaitkeeper::train::envs::{Ctx, Outcome, Rng, Task, VecEnv};
+use gaitkeeper::train::rl::{Ppo, PpoConfig, train};
+use gaitkeeper::ui::viz::Viewer;
 use gaitkeeper::{CpuBatch, Model};
 
 // ---------------------------------------------------------------------------

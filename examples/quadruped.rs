@@ -4,7 +4,7 @@
 //!   cargo run --release --example quadruped --features viz -- --save quadruped.rrd
 
 use gaitkeeper::models::{QUADRUPED_STAND, quadruped};
-use gaitkeeper::viz::Viewer;
+use gaitkeeper::ui::viz::Viewer;
 use gaitkeeper::{Data, forward, step};
 use std::f64::consts::PI;
 

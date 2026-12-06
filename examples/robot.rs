@@ -22,7 +22,7 @@
 //!
 //! While it runs, type `help` in the terminal: add things (`ball pos=0,0,2`), `throw`,
 //! `remove ball1`, `pause`, `reset`, `save my.scene`... The `--gui` panel sends the same
-//! commands from buttons. The world is a `gaitkeeper::sandbox::Sandbox`.
+//! commands from buttons. The world is a `gaitkeeper::world::sandbox::Sandbox`.
 //!
 //! A URDF robot gets a position servo on every joint; an MJCF robot keeps the file's own
 //! actuators (torque motors get a PD loop here, like a real robot's low-level controller).
@@ -30,11 +30,12 @@
 //! joint names trot when told to (`walk`, `stop`, `left`, `right`, `straight`, or `--walk`
 //! to start walking); others hold their starting pose.
 
-use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
-use gaitkeeper::sandbox::{COMMANDS, Drive, Sandbox, SharedStatus, Status, is_object_joint};
-use gaitkeeper::urdf::{Actuation, UrdfOptions, load_urdf_file};
-use gaitkeeper::viz::Viewer;
-use gaitkeeper::{ActuatorKind, GroundContact, Model, Solver, forward, scene};
+use gaitkeeper::io::mjcf::{MjcfOptions, load_mjcf_file};
+use gaitkeeper::io::urdf::{Actuation, UrdfOptions, load_urdf_file};
+use gaitkeeper::ui::viz::Viewer;
+use gaitkeeper::world::sandbox::{COMMANDS, Drive, Sandbox, SharedStatus, Status, is_object_joint};
+use gaitkeeper::world::scene;
+use gaitkeeper::{ActuatorKind, GroundContact, Model, Solver, forward};
 use std::f64::consts::PI;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -182,7 +183,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 std::process::exit(0);
             });
-            gaitkeeper::panel::run(tx, status)?;
+            gaitkeeper::ui::panel::run(tx, status)?;
             std::process::exit(0); // panel closed: stop everything
         }
         #[cfg(not(feature = "gui"))]
@@ -338,7 +339,7 @@ fn simulate(
 /// An IMU on the robot's base, like a real robot's: orientation, rate gyro, and velocity
 /// in the base frame (a real robot estimates that last one; here it is exact).
 fn add_imu(model: &mut Model) {
-    use gaitkeeper::sensor::{Frame, SensorKind, SiteShape};
+    use gaitkeeper::physics::sensor::{Frame, SensorKind, SiteShape};
     if model.nbody() < 2 || model.site_id("imu").is_some() {
         return;
     }

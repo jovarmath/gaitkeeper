@@ -1,49 +1,60 @@
-pub mod actuator;
-pub mod batch;
-pub mod ccd;
+//! gaitkeeper: a robot simulator and training stack in Rust, matching MuJoCo's physics.
+//!
+//! The crate in layers, each using only the ones above it:
+//!
+//! | module | what it does |
+//! |---|---|
+//! | [`math`] | vectors, quaternions, small matrices |
+//! | [`physics`] | the `Model`, its `Data`, and `step`: kinematics, actuators, tendons, the constraint solver, sensors |
+//! | [`collision`] | where things touch: broadphase, MuJoCo's narrowphase, convex meshes, heightfields |
+//! | [`io`] | robots from MJCF and URDF files |
+//! | [`world`] | terrain and objects around a robot, a text scene format, a live `Sandbox` |
+//! | [`models`] | built-in robots for tests and examples |
+//! | [`train`] | batched simulation, RL environments and tasks, domain randomization, sensor and motor realism, PPO, policy export |
+//! | [`ui`] | the studio app, the Rerun viewer (features `studio`, `viz`, `gui`) |
+//!
+//! The common types are at the root (`gaitkeeper::Model`, `gaitkeeper::step`, ...), and
+//! `use gaitkeeper::prelude::*` brings in what most programs need. Tutorials are in
+//! `docs/tutorial/`.
+//!
+//! ```
+//! use gaitkeeper::prelude::*;
+//! let model = gaitkeeper::models::pendulum_chain(2, 1e-3);
+//! let mut data = Data::new(&model);
+//! data.qpos[0] = 0.5;
+//! for _ in 0..1000 {
+//!     step(&model, &mut data); // one second
+//! }
+//! assert!(data.time > 0.999);
+//! ```
+
 pub mod collision;
-pub mod constraint;
-pub mod data;
-pub mod dynamics;
-pub mod envs;
-pub mod fluid;
-#[cfg(any(feature = "gui", feature = "studio"))]
-pub mod forms;
-#[cfg(feature = "gpu")]
-pub mod gpu;
-pub mod hfield;
-pub mod kinematics;
+pub mod io;
 pub mod math;
-pub mod mesh;
-pub mod mjcf;
-pub mod model;
 pub mod models;
-pub mod narrowphase;
-pub mod noslip;
-#[cfg(feature = "gui")]
-pub mod panel;
-pub mod policy;
-pub mod randomize;
-pub mod ray;
-pub mod realism;
-#[cfg(feature = "rl")]
-pub mod rl;
-pub mod sandbox;
-pub mod scene;
-pub mod sensor;
-#[cfg(feature = "studio")]
-pub mod studio;
-pub mod tasks;
-pub mod tendon;
-pub mod urdf;
-#[cfg(feature = "viz")]
-pub mod viz;
+pub mod physics;
+pub mod train;
+pub mod ui;
 pub mod world;
 
-pub use batch::{BatchSim, CpuBatch};
-pub use data::Data;
-pub use dynamics::{energy, forward, step};
-pub use model::{
+pub use physics::data::Data;
+pub use physics::dynamics::{energy, forward, step};
+pub use physics::model::{
     ActuatorDesc, ActuatorDyn, ActuatorKind, BodyDesc, GeomShape, GroundContact, Integrator,
     JointKind, Model, Solver, Surface, Transmission, VisualShape, WORLD,
 };
+pub use train::batch::{BatchSim, CpuBatch};
+
+/// What most programs need: `use gaitkeeper::prelude::*;`.
+pub mod prelude {
+    pub use crate::io::mjcf::{MjcfOptions, load_mjcf_file};
+    pub use crate::io::urdf::{UrdfOptions, load_urdf_file};
+    pub use crate::train::envs::{Ctx, Outcome, Rng, Task, VecEnv};
+    pub use crate::train::policy::Policy;
+    pub use crate::train::randomize::Randomization;
+    pub use crate::train::realism::Realism;
+    pub use crate::{
+        ActuatorKind, BatchSim, BodyDesc, CpuBatch, Data, GroundContact, JointKind, Model, WORLD,
+        forward, step,
+    };
+}

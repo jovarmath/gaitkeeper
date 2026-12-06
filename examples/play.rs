@@ -4,10 +4,10 @@
 //!   cargo run --release --example play --features rl,viz -- --policy policies/trot --save trot.rrd
 
 use burn::prelude::Device;
-use gaitkeeper::envs::VecEnv;
-use gaitkeeper::rl::{Ppo, PpoConfig};
-use gaitkeeper::tasks::walk::{QuadrupedWalk, duty_factors};
-use gaitkeeper::viz::Viewer;
+use gaitkeeper::train::envs::VecEnv;
+use gaitkeeper::train::rl::{Ppo, PpoConfig};
+use gaitkeeper::train::tasks::walk::{QuadrupedWalk, duty_factors};
+use gaitkeeper::ui::viz::Viewer;
 use gaitkeeper::{CpuBatch, forward};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,5 +1,5 @@
 //! Export a trained policy for a robot: ONNX (onnxruntime, TensorRT, ...) and gaitkeeper's
-//! own `.policy` file (pure Rust, `gaitkeeper::policy::Policy`).
+//! own `.policy` file (pure Rust, `gaitkeeper::train::policy::Policy`).
 //!
 //!   cargo run --release --example export --features rl -- --policy policies/trot --out trot
 //!
@@ -8,10 +8,10 @@
 
 use burn::prelude::Device;
 use gaitkeeper::CpuBatch;
-use gaitkeeper::envs::VecEnv;
-use gaitkeeper::policy::Policy;
-use gaitkeeper::rl::{Ppo, PpoConfig};
-use gaitkeeper::tasks::walk::QuadrupedWalk;
+use gaitkeeper::train::envs::VecEnv;
+use gaitkeeper::train::policy::Policy;
+use gaitkeeper::train::rl::{Ppo, PpoConfig};
+use gaitkeeper::train::tasks::walk::QuadrupedWalk;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();

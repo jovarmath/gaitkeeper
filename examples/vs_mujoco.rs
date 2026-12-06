@@ -4,7 +4,7 @@
 //!
 //! Each scene runs from its initial state; the time is the best of 5 runs.
 
-use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
+use gaitkeeper::io::mjcf::{MjcfOptions, load_mjcf_file};
 use gaitkeeper::{Data, step};
 use std::time::Instant;
 

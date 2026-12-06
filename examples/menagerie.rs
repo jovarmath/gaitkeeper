@@ -14,7 +14,7 @@
 //!
 //! Also writes `target/menagerie/REPORT.md`.
 
-use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
+use gaitkeeper::io::mjcf::{MjcfOptions, load_mjcf_file};
 use gaitkeeper::{Data, forward, step};
 use serde_json::Value;
 use std::collections::BTreeMap;

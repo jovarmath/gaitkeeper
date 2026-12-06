@@ -1,12 +1,12 @@
 //! Step-time benchmark.   cargo run --release --example bench
 //! Add `-- --phases` for a per-phase breakdown, `--features gpu` for the GPU backend.
 
-use gaitkeeper::dynamics::{
+use gaitkeeper::models::{pendulum_chain, quadruped};
+use gaitkeeper::physics::dynamics::{
     bias_forces, contact_forces, factor_mass_matrix, implicit_mass_matrix, mass_matrix,
     solve_mass_matrix,
 };
-use gaitkeeper::kinematics::{fwd_position, fwd_velocity};
-use gaitkeeper::models::{pendulum_chain, quadruped};
+use gaitkeeper::physics::kinematics::{fwd_position, fwd_velocity};
 use gaitkeeper::{BatchSim, CpuBatch, Data, Model, step};
 use std::hint::black_box;
 use std::time::Instant;
@@ -102,7 +102,7 @@ fn main() {
 
     #[cfg(feature = "gpu")]
     {
-        use gaitkeeper::gpu::GpuBatch;
+        use gaitkeeper::train::gpu::GpuBatch;
         match GpuBatch::new(quadruped(1e-4), 1) {
             Err(e) => println!("\nGPU: {e}"),
             Ok(g) => {

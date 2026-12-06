@@ -7,10 +7,10 @@
 //! `<out>.bpk` + `<out>.norm` every 50 iterations. Watch it with the `play` example.
 
 use burn::prelude::Device;
-use gaitkeeper::envs::VecEnv;
-use gaitkeeper::gpu::GpuBatch;
-use gaitkeeper::rl::{Ppo, PpoConfig, train};
-use gaitkeeper::tasks::walk::QuadrupedWalk;
+use gaitkeeper::train::envs::VecEnv;
+use gaitkeeper::train::gpu::GpuBatch;
+use gaitkeeper::train::rl::{Ppo, PpoConfig, train};
+use gaitkeeper::train::tasks::walk::QuadrupedWalk;
 
 fn arg<T: std::str::FromStr>(name: &str, default: T) -> T {
     let args: Vec<String> = std::env::args().collect();

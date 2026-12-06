@@ -6,7 +6,7 @@
 //! that is where this library deliberately differs (soft contact). Everything else should
 //! agree to rounding error.
 
-use gaitkeeper::mjcf::{MjcfOptions, load_mjcf_file};
+use gaitkeeper::io::mjcf::{MjcfOptions, load_mjcf_file};
 use gaitkeeper::{Data, Model, forward, step};
 use serde_json::Value;
 
@@ -460,7 +460,7 @@ fn check_contact_until(name: &str, traj_tol: f64, until: usize) {
 
 /// Replace each mesh's polygons by MuJoCo's (recorded in the fixture).
 fn use_mujoco_polygons(model: &mut Model, refs: &Value) {
-    use gaitkeeper::model::GeomShape;
+    use gaitkeeper::physics::model::GeomShape;
     let idx = |v: &Value| -> Vec<usize> {
         v.as_array()
             .unwrap()
@@ -601,7 +601,7 @@ fn bias_velocity_derivative_matches_finite_differences() {
             *v = ((k * 7919) % 13) as f64 / 6.0 - 1.0;
         }
         forward(&model, &mut data);
-        let d = gaitkeeper::dynamics::bias_velocity_derivative(&model, &data);
+        let d = gaitkeeper::physics::dynamics::bias_velocity_derivative(&model, &data);
         let h = 1e-6;
         let mut worst = 0.0f64;
         for j in 0..nv {

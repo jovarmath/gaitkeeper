@@ -5,37 +5,22 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 
 ## Layout
 
-| File | What it does |
+The code is in layers; each uses only the ones above it. Start with the
+[tutorial](docs/tutorial/README.md).
+
+| Folder | What it holds |
 |---|---|
-| `src/model.rs` | Body tree and joints (`Free`, `Ball`, `Hinge`, `Slide`). Fixed once built. |
-| `src/data.rs` | Everything that changes while simulating. Allocated once. |
-| `src/kinematics.rs` | `qpos` → body poses; `qvel` → body velocities. |
-| `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL (or LU) solve, `step` (Euler, implicitfast, implicit, RK4). |
-| `src/actuator.rs` | MuJoCo's actuators: gain and bias, ranges, activation dynamics (filters, integrators), muscles. |
-| `src/tendon.rs` | Fixed and spatial tendons: lengths, wrapping, Jacobians, springs and damping. |
-| `src/fluid.rs` | Fluid forces (air, water, wind): MuJoCo's inertia-box and ellipsoid models. |
-| `src/noslip.rs` | MuJoCo's noslip post-pass: friction without softness, so held objects don't creep. |
-| `src/collision.rs` | Where things touch: spheres against the ground, boxes and heightfields (penalty solver, GPU); any two shapes, with MuJoCo's pair rules (constraint solver). |
-| `src/narrowphase.rs` | MuJoCo's collision functions for planes, spheres, capsules, cylinders and boxes. |
-| `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs, ellipsoids, meshes and heightfield prisms. |
-| `src/mesh.rs` | Convex meshes as MuJoCo compiles them (STL/OBJ, convex hull, polygons, volume and inertia). |
-| `src/hfield.rs` | MuJoCo's heightfields: an elevation grid, collided as triangular prisms. |
-| `src/world.rs` | Environment builders: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. |
-| `src/scene.rs` | The same as text, one item per line (`ball pos=1,0,0.5 radius=0.1`): scene files and `--add`. |
-| `src/sensor.rs` | Sites and MuJoCo's sensors (IMU, force/torque, touch, rangefinder, joint, tendon, actuator, frame, energy) into `data.sensordata`. |
-| `src/ray.rs` | Ray casting against the model's shapes (MuJoCo's `mj_ray`). |
-| `src/sandbox.rs` | A running world you change while it runs: add, remove, throw, pause, reset, save. |
-| `src/panel.rs` | A control window for the sandbox, beside the Rerun viewer (`--features gui`). |
-| `src/batch.rs` | `BatchSim` trait + `CpuBatch` (many envs across all cores with rayon). |
-| `src/gpu.rs` | `GpuBatch` (feature `gpu`): WGSL compute shader generated from the model. |
-| `src/urdf.rs` | Load a robot from a URDF file: physics, collision shapes, and visual meshes. |
-| `src/mjcf.rs` | Load a model from MJCF (MuJoCo's XML), e.g. MuJoCo Menagerie robots. |
+| `src/math.rs` | Vectors, quaternions, small matrices. |
+| `src/physics/` | The simulator. `model.rs`: body tree, joints, actuators (fixed once built). `data.rs`: everything that changes while simulating. `kinematics.rs`: poses and velocities. `dynamics.rs`: mass matrix (CRBA), bias forces (RNEA), sparse LᵀDL, `step` (Euler, implicitfast, implicit, RK4). `actuator.rs`: MuJoCo's actuators, muscles, motor torque–speed limits. `tendon.rs`: fixed and spatial tendons. `fluid.rs`: air, water, wind. `constraint.rs`: MuJoCo's constraint solver (PGS, CG, Newton). `noslip.rs`: noslip post-pass. `sensor.rs`: sites and sensors. `ray.rs`: ray casting (`mj_ray`). |
+| `src/collision/` | Where things touch. `mod.rs`: colliders, broadphase (sweep and prune), MuJoCo's pair rules. `narrowphase.rs`: planes, spheres, capsules, cylinders, boxes. `ccd.rs`: GJK, EPA, face clipping for the rest. `mesh.rs`: convex meshes (STL/OBJ, hulls, inertia). `hfield.rs`: heightfields. |
+| `src/io/` | `mjcf.rs`: MuJoCo's XML (Menagerie robots). `urdf.rs`: URDF robots with meshes. |
+| `src/world/` | Around the robot. `mod.rs`: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. `scene.rs`: the same as text (`ball pos=1,0,0.5`). `sandbox.rs`: a world you change while it runs. |
+| `src/models.rs` | Built-in models: pendulum chain, quadruped. |
+| `src/train/` | Learning. `batch.rs`: `BatchSim`, `CpuBatch` (all cores). `gpu.rs`: `GpuBatch` (feature `gpu`). `envs.rs`: `Task` + `VecEnv`. `tasks/`: ready-made tasks (`walk`). `randomize.rs`: domain randomization and pushes. `realism.rs`: sensor noise, bias, delay, dropout; late, noisy commands. `rl.rs`: PPO with Burn (feature `rl`). `policy.rs`: the trained policy for a robot, pure Rust or ONNX. |
+| `src/ui/` | `studio/`: the `gaitkeeper` app (feature `studio`). `viz.rs`: Rerun logging (feature `viz`). `panel.rs`: control window beside Rerun (feature `gui`). `forms.rs`: forms both share. |
+| `src/main.rs` | The `gaitkeeper` command. |
 | `tests/mujoco_match.rs` | Checks our dynamics against MuJoCo itself (see below). |
-| `src/envs.rs` | `Task` trait (your environment) + `VecEnv` (runs it in thousands of copies on any `BatchSim`). |
-| `src/tasks/` | Ready-made tasks: `walk` (quadruped trot with gait rewards). |
-| `src/rl.rs` | PPO with Burn (feature `rl`) for any task: actor-critic, GAE, clipped updates, `train` loop, save/load. |
-| `src/viz.rs` | Rerun logging (feature `viz`). |
-| `src/models.rs` | Test models: pendulum chain, quadruped (feet, ground, standing pose). |
+| `docs/tutorial/` | Step-by-step tutorials. |
 
 ## Commands
 
@@ -149,7 +134,7 @@ and cylinders on the way and can run over pulleys (a cable driving a finger, a m
 an elbow):
 
 ```rust
-use gaitkeeper::tendon::{PathElem, WrapShape};
+use gaitkeeper::physics::tendon::{PathElem, WrapShape};
 let t = model.add_spatial_tendon("flexor", vec![
     PathElem::Site(on_upper_arm),
     PathElem::Geom { body: forearm, pos: [0.0; 3], quat: [1.0, 0.0, 0.0, 0.0],
@@ -225,10 +210,10 @@ Each has MuJoCo's `solref`/`solimp` (`model.equalities`) and can be switched off
 Robots touch the world through **collision shapes** on their bodies: spheres
 (`model.add_sphere`), and boxes, capsules, cylinders and ellipsoids (`model.add_shape`). The
 constraint solver uses the shapes exactly, with MuJoCo's collision functions
-(`src/narrowphase.rs`: box on box clips faces, a capsule lying on the ground touches at both
+(`src/collision/narrowphase.rs`: box on box clips faces, a capsule lying on the ground touches at both
 ends, ...) and, for the pairs MuJoCo has no special function for (capsule–cylinder,
 cylinder–cylinder, cylinder–box, anything with an ellipsoid), its general convex collision
-(`src/ccd.rs`: GJK, EPA, and face clipping for up to 4 points, e.g. a can standing on a
+(`src/collision/ccd.rs`: GJK, EPA, and face clipping for up to 4 points, e.g. a can standing on a
 table). The
 penalty solver and the GPU know only spheres, so every shape also gets stand-in spheres:
 one in each corner of a box, a row along a capsule or cylinder (`model::UsedBy` says which
@@ -257,7 +242,7 @@ The **world** they can touch:
 
 `model.solver` picks how contacts and joint limits push back:
 
-- **`Solver::Constraint(ConstraintOptions)`: MuJoCo's soft constraints** (`src/constraint.rs`).
+- **`Solver::Constraint(ConstraintOptions)`: MuJoCo's soft constraints** (`src/physics/constraint.rs`).
   Every contact, joint limit and joint friction becomes a constraint row, and one convex
   problem gives all the forces each step, solved exactly (Newton with an exact line search).
   Pyramidal or elliptic friction cones (`cone`, `impratio`), condim 1/3/4/6 (sliding,
@@ -402,7 +387,7 @@ are used by the constraint solver.
 Fluid forces (`<option density viscosity wind>`, geom `fluidshape="ellipsoid"` and
 `fluidcoef`) work as in MuJoCo: each body becomes its inertia-equivalent box, or each
 ellipsoid geom gets blunt and slender drag, angular drag, Kutta and Magnus lift and added
-mass, with their velocity derivatives in the implicitfast integrator (`src/fluid.rs`;
+mass, with their velocity derivatives in the implicitfast integrator (`src/physics/fluid.rs`;
 `tests/fixtures/fluid*.xml` match MuJoCo to 1e-13 with every integrator).
 `<contact>` works as in MuJoCo: `<exclude body1 body2>` stops two bodies touching, and
 `<pair geom1 geom2>` makes two geoms always touch (whatever their `contype`/`conaffinity`)
@@ -412,7 +397,7 @@ detects contacts early but keeps them inactive until `margin`.
 `<option noslip_iterations noslip_tolerance>` runs MuJoCo's noslip pass after the solve:
 a few sweeps over the friction forces alone (dry joint and tendon friction, pyramidal and
 elliptic contact friction) with the constraint softness removed, so objects resting on a
-slope or held in a grasp stop creeping (`src/noslip.rs`; `tests/fixtures/noslip*.xml`
+slope or held in a grasp stop creeping (`src/physics/noslip.rs`; `tests/fixtures/noslip*.xml`
 match MuJoCo to 1e-10).
 
 `tests/mujoco_match.rs` loads two models (Menagerie's Go2, and `tests/fixtures/features.xml`,

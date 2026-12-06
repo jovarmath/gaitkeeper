@@ -1,6 +1,6 @@
 //! Ready-made test models, shared by tests, benchmarks and examples.
 
-use crate::model::GroundContact;
+use crate::physics::model::GroundContact;
 use crate::{BodyDesc, JointKind, Model, WORLD};
 
 /// A chain of `n` 1 m links hanging from hinges about y (n = 2 is a double pendulum).

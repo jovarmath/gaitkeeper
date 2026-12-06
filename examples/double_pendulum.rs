@@ -3,7 +3,7 @@
 //!   cargo run --release --example double_pendulum --features viz
 //!   cargo run --release --example double_pendulum --features viz -- --save pendulum.rrd
 
-use gaitkeeper::viz::Viewer;
+use gaitkeeper::ui::viz::Viewer;
 use gaitkeeper::{BodyDesc, Data, JointKind, Model, WORLD, forward, step};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
