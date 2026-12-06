@@ -284,8 +284,6 @@ impl Rows {
         self.push_sparse(kind, id, &[], &[], pos, margin, da);
     }
 
-    /// Push a row with Jacobian entries `vals` at the ascending DOFs `cols`.
-    #[allow(clippy::too_many_arguments)]
     /// A row over `cols` with the values `vals` (one per column), zeros kept.
     #[allow(clippy::too_many_arguments)]
     fn push_with(
@@ -312,6 +310,8 @@ impl Rows {
         self.floss.push(0.0);
     }
 
+    /// Push a row with Jacobian entries `vals` at the ascending DOFs `cols`.
+    #[allow(clippy::too_many_arguments)]
     fn push_sparse(
         &mut self,
         kind: RowKind,
