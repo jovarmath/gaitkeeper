@@ -482,9 +482,7 @@ impl ConvexMesh {
 
     /// Radius of the sphere around the mesh frame's origin that holds the mesh.
     pub fn rbound(&self) -> f64 {
-        let h: Vec<f64> = (0..3)
-            .map(|k| self.aamm[k].abs().max(self.aamm[3 + k].abs()))
-            .collect();
+        let h: [f64; 3] = std::array::from_fn(|k| self.aamm[k].abs().max(self.aamm[3 + k].abs()));
         (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt()
     }
 

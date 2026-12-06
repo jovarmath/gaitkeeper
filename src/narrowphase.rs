@@ -54,6 +54,26 @@ pub struct Prim<'a> {
 }
 
 impl Prim<'_> {
+    /// A box around the shape in its own frame: centre and half sizes (none for the
+    /// unbounded plane and heightfield).
+    pub fn obb(&self) -> Option<(Vec3, Vec3)> {
+        let s = self.size;
+        match self.kind {
+            Kind::Plane | Kind::HField => None,
+            Kind::Sphere => Some(([0.0; 3], [s[0]; 3])),
+            Kind::Capsule => Some(([0.0; 3], [s[0], s[0], s[0] + s[1]])),
+            Kind::Cylinder => Some(([0.0; 3], [s[0], s[0], s[1]])),
+            Kind::Ellipsoid | Kind::Box => Some(([0.0; 3], s)),
+            Kind::Mesh => self.mesh.map(|m| {
+                let a = m.aamm;
+                (
+                    std::array::from_fn(|i| 0.5 * (a[i] + a[i + 3])),
+                    std::array::from_fn(|i| 0.5 * (a[i + 3] - a[i])),
+                )
+            }),
+        }
+    }
+
     /// Radius of a sphere around `pos` that holds the shape (∞ for a plane).
     pub fn rbound(&self) -> f64 {
         let s = self.size;

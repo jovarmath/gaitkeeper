@@ -467,6 +467,59 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
     }
 }
 
+/// Whether the boxes around two shapes are more than `margin` apart along one of the
+/// 15 axes of the separating-axis test (MuJoCo's midphase test, `mj_collideOBB`): then the
+/// shapes cannot touch, and their narrowphase is skipped.
+fn obb_apart(a: &narrowphase::Prim, b: &narrowphase::Prim, margin: f64) -> bool {
+    use narrowphase::col;
+    let (Some((ca, ha)), Some((cb, hb))) = (a.obb(), b.obb()) else {
+        return false;
+    };
+    let ax: [Vec3; 3] = std::array::from_fn(|i| col(&a.mat, i));
+    let bx: [Vec3; 3] = std::array::from_fn(|i| col(&b.mat, i));
+    let centre = |p: Vec3, axes: &[Vec3; 3], c: Vec3| {
+        add(
+            p,
+            add(
+                scale(axes[0], c[0]),
+                add(scale(axes[1], c[1]), scale(axes[2], c[2])),
+            ),
+        )
+    };
+    let t = sub(centre(b.pos, &bx, cb), centre(a.pos, &ax, ca));
+    // Rotation from b's axes to a's, with a little slack for (nearly) parallel edges.
+    let r: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| dot(ax[i], bx[j])));
+    let ar: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| r[i][j].abs() + 1e-12));
+    let ta = [dot(t, ax[0]), dot(t, ax[1]), dot(t, ax[2])];
+    for i in 0..3 {
+        let rb = hb[0] * ar[i][0] + hb[1] * ar[i][1] + hb[2] * ar[i][2];
+        if ta[i].abs() > ha[i] + rb + margin {
+            return true;
+        }
+    }
+    for j in 0..3 {
+        let ra = ha[0] * ar[0][j] + ha[1] * ar[1][j] + ha[2] * ar[2][j];
+        if dot(t, bx[j]).abs() > ra + hb[j] + margin {
+            return true;
+        }
+    }
+    for i in 0..3 {
+        let (i1, i2) = ((i + 1) % 3, (i + 2) % 3);
+        for j in 0..3 {
+            let (j1, j2) = ((j + 1) % 3, (j + 2) % 3);
+            // Axis a_i × b_j: its length scales both sides alike, but not the margin.
+            let len = (1.0 - r[i][j] * r[i][j]).max(0.0).sqrt();
+            let ra = ha[i1] * ar[i2][j] + ha[i2] * ar[i1][j];
+            let rb = hb[j1] * ar[i][j2] + hb[j2] * ar[i][j1];
+            let d = (ta[i2] * r[i1][j] - ta[i1] * r[i2][j]).abs();
+            if d > ra + rb + margin * len + 1e-12 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The contacts between two shapes, found up to `margin + gap` apart (active from `margin`).
 #[allow(clippy::too_many_arguments)]
 fn collide_shapes(
@@ -496,7 +549,7 @@ fn collide_shapes(
                 let d = sub(p2.pos, p1.pos);
                 dot(d, d) <= r * r
             };
-            if !near {
+            if !near || obb_apart(p1, p2, reach) {
                 return;
             }
             pre.clear();
@@ -540,7 +593,15 @@ fn broadphase(shapes: &[Shape]) -> Vec<(usize, usize)> {
         }
     }
     boxes.sort_unstable_by(|a, b| (a.1[0] - a.2).total_cmp(&(b.1[0] - b.2)));
-    let mut pairs = Vec::new();
+    // Found pairs as bits (row: the lower index), read back in the order of the all-pairs
+    // loop, which MuJoCo's contact order follows.
+    let n = shapes.len();
+    let words = n.div_ceil(64);
+    let mut bits = vec![0u64; n * words];
+    let mut set = |i: usize, j: usize| {
+        let (lo, hi) = (i.min(j), i.max(j));
+        bits[lo * words + hi / 64] |= 1 << (hi % 64);
+    };
     for (a, &(i, ci, ri)) in boxes.iter().enumerate() {
         let hi = ci[0] + ri;
         for &(j, cj, rj) in &boxes[a + 1..] {
@@ -548,18 +609,25 @@ fn broadphase(shapes: &[Shape]) -> Vec<(usize, usize)> {
                 break;
             }
             if (ci[1] - cj[1]).abs() <= ri + rj && (ci[2] - cj[2]).abs() <= ri + rj {
-                pairs.push((i.min(j), i.max(j)));
+                set(i, j);
             }
         }
     }
     for &u in &unbounded {
-        for j in (0..shapes.len()).filter(|&j| j != u) {
-            pairs.push((u.min(j), u.max(j)));
+        for j in (0..n).filter(|&j| j != u) {
+            set(u, j);
         }
     }
-    // The order of the all-pairs loop, which MuJoCo's contact order follows.
-    pairs.sort_unstable();
-    pairs.dedup();
+    let mut pairs = Vec::new();
+    for i in 0..n {
+        for w in 0..words {
+            let mut b = bits[i * words + w];
+            while b != 0 {
+                pairs.push((i, w * 64 + b.trailing_zeros() as usize));
+                b &= b - 1;
+            }
+        }
+    }
     pairs
 }
 
@@ -695,6 +763,56 @@ pub fn sphere_clearance(model: &Model, data: &Data, s: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The box test only skips pairs that cannot touch: for random boxes, capsules, spheres
+    /// and ellipsoids, whenever narrowphase finds them within the margin, it lets them by.
+    #[test]
+    fn obb_filter_never_hides_a_contact() {
+        use narrowphase::{Kind, Prim, quat_to_mat};
+        let mut seed = 12345u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut touching, mut skipped) = (0, 0);
+        let mut pre = Vec::new();
+        for k in 0..20000 {
+            let shape = |pos: Vec3, rnd: &mut dyn FnMut() -> f64| {
+                let kind = [Kind::Box, Kind::Capsule, Kind::Sphere, Kind::Ellipsoid][k % 4];
+                let q = [rnd() - 0.5, rnd() - 0.5, rnd() - 0.5, rnd() - 0.5];
+                let l = q.iter().map(|x| x * x).sum::<f64>().sqrt();
+                let q = q.map(|x| x / l);
+                let size = [0.05 + rnd(), 0.05 + rnd(), 0.05 + rnd()];
+                Prim {
+                    kind,
+                    pos,
+                    mat: quat_to_mat(q),
+                    size,
+                    mesh: None,
+                    hfield: None,
+                }
+            };
+            let a = shape([0.0; 3], &mut rnd);
+            let d = 2.5 * rnd();
+            let dir = [rnd() - 0.5, rnd() - 0.5, rnd() - 0.5];
+            let dir = scale(dir, 1.0 / dot(dir, dir).sqrt());
+            let b = shape([d * dir[0], d * dir[1], d * dir[2]], &mut rnd);
+            let margin = if k % 3 == 0 { 0.2 * rnd() } else { 0.0 };
+            pre.clear();
+            narrowphase::collide(&a, &b, margin, &mut pre);
+            let contact = pre.iter().any(|c| c.dist < margin);
+            if contact {
+                touching += 1;
+                assert!(!obb_apart(&a, &b, margin), "case {k}: hidden contact");
+            } else if obb_apart(&a, &b, margin) {
+                skipped += 1;
+            }
+        }
+        // Both sides are exercised: real contacts, and pairs the test does skip.
+        assert!(touching > 1000 && skipped > 1000, "{touching} {skipped}");
+    }
 
     #[test]
     fn sphere_on_top_of_a_rotated_box() {
