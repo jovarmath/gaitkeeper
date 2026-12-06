@@ -2077,37 +2077,49 @@ const RANK1_UPDATES: usize = 8;
 /// only its lower triangle is read.
 fn cholesky_factor(a: &mut [f64], n: usize) {
     for j in 0..n {
-        let mut s = a[j * n + j];
-        for k in 0..j {
-            s -= a[j * n + k] * a[j * n + k];
-        }
-        let l = s.max(MINVAL).sqrt();
-        a[j * n + j] = l;
-        for i in j + 1..n {
-            let mut s = a[i * n + j];
-            for k in 0..j {
-                s -= a[i * n + k] * a[j * n + k];
-            }
-            a[i * n + j] = s / l;
+        let (above, rest) = a.split_at_mut((j + 1) * n);
+        let rj = &mut above[j * n..];
+        let l = (rj[j] - dotn(&rj[..j], &rj[..j])).max(MINVAL).sqrt();
+        rj[j] = l;
+        let rj = &rj[..j];
+        for ri in rest.chunks_exact_mut(n) {
+            ri[j] = (ri[j] - dotn(&ri[..j], rj)) / l;
         }
     }
+}
+
+/// `a · b`, in four independent partial sums (as MuJoCo's `mju_dot`), so the adds
+/// overlap and vectorize instead of waiting on one another.
+#[inline]
+fn dotn(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let ((ac, ar), (bc, br)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
+    let mut acc = [0.0; 4];
+    for (x, y) in ac.iter().zip(bc) {
+        for k in 0..4 {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for (x, y) in ar.iter().zip(br) {
+        s += x * y;
+    }
+    s
 }
 
 /// Solve `L Lᵀ x = b` in place, `L` from `cholesky_factor`.
 fn cholesky_solve_factored(a: &[f64], n: usize, b: &mut [f64]) {
     for i in 0..n {
-        let mut s = b[i];
-        for k in 0..i {
-            s -= a[i * n + k] * b[k];
-        }
-        b[i] = s / a[i * n + i];
+        b[i] = (b[i] - dotn(&a[i * n..i * n + i], &b[..i])) / a[i * n + i];
     }
+    // Lᵀ x = y by columns of Lᵀ (rows of L): contiguous, no running sum.
     for i in (0..n).rev() {
-        let mut s = b[i];
-        for k in i + 1..n {
-            s -= a[k * n + i] * b[k];
+        let bi = b[i] / a[i * n + i];
+        b[i] = bi;
+        for (bk, lik) in b[..i].iter_mut().zip(&a[i * n..i * n + i]) {
+            *bk -= lik * bi;
         }
-        b[i] = s / a[i * n + i];
     }
 }
 
@@ -2158,11 +2170,11 @@ struct Cholesky {
     colptr: Vec<usize>,
     row: Vec<usize>,
     val: Vec<f64>,
-    /// Row `k` of `L` left of the diagonal: columns `rcol[rowptr[k]..rowptr[k + 1]]`
-    /// ascending, each the entry `rpos` of `val`.
-    rowptr: Vec<usize>,
-    rcol: Vec<usize>,
-    rpos: Vec<usize>,
+    /// Supernodes: columns `sup[s]..sup[s + 1]`, each with the rows of the one before
+    /// but its diagonal (so their entries below the supernode line up).
+    sup: Vec<usize>,
+    /// `1 / L[j][j]`, kept with the diagonal.
+    inv: Vec<f64>,
     /// Scratch: dense, all zero between calls.
     x: Vec<f64>,
     /// What the analysis was made for (see `analyze`).
@@ -2342,28 +2354,18 @@ impl Cholesky {
                 child[p] = k;
             }
         }
-        // Rows of L from its columns (ascending, as the columns are visited in order).
+        // Supernodes: column j joins j − 1's when j is its first entry below the diagonal
+        // and it has one row fewer (then the same rows, as j is j − 1's parent).
         let nnz = self.row.len();
-        let mut count = vec![0; n + 1];
+        let len = |j: usize| self.colptr[j + 1] - self.colptr[j];
+        self.sup.clear();
         for j in 0..n {
-            for idx in self.colptr[j] + 1..self.colptr[j + 1] {
-                count[self.row[idx] + 1] += 1;
+            let joins = j > 0 && len(j - 1) == len(j) + 1 && self.row[self.colptr[j - 1] + 1] == j;
+            if !joins {
+                self.sup.push(j);
             }
         }
-        for k in 0..n {
-            count[k + 1] += count[k];
-        }
-        self.rowptr = count.clone();
-        self.rcol = vec![0; self.rowptr[n]];
-        self.rpos = vec![0; self.rowptr[n]];
-        for j in 0..n {
-            for idx in self.colptr[j] + 1..self.colptr[j + 1] {
-                let r = self.row[idx];
-                self.rcol[count[r]] = j;
-                self.rpos[count[r]] = idx;
-                count[r] += 1;
-            }
-        }
+        self.sup.push(n);
         self.val = vec![0.0; nnz];
         self.x = vec![0.0; n];
     }
@@ -2382,32 +2384,84 @@ impl Cholesky {
         }
     }
 
-    /// Factor the dense `h` (only L's structure is read), up-looking: row `k` of `L` by
-    /// a sparse triangular solve with the rows above.
+    /// Factor the dense `h` (only L's structure is read), supernode by supernode (left to
+    /// right): a supernode's columns take their own updates as whole column tails, then
+    /// it updates the columns of its rows below, a column at a time from a dense sum.
     fn factor(&mut self, h: &[f64]) {
         let n = self.n;
-        let at = |i: usize, k: usize| {
-            let (a, b) = (self.dof[i], self.dof[k]);
-            h[a.max(b) * n + a.min(b)]
-        };
-        let x = &mut self.x;
-        for k in 0..n {
-            let row = self.rowptr[k]..self.rowptr[k + 1];
-            for &i in &self.rcol[row.clone()] {
-                x[i] = at(i, k);
+        let Self {
+            dof,
+            colptr,
+            row: lrow,
+            val,
+            sup,
+            inv,
+            x,
+            ..
+        } = self;
+        inv.resize(n, 0.0);
+        for j in 0..n {
+            let dj = dof[j];
+            for idx in colptr[j]..colptr[j + 1] {
+                let di = dof[lrow[idx]];
+                val[idx] = h[di.max(dj) * n + di.min(dj)];
             }
-            let mut d = at(k, k);
-            for (&i, &pos) in self.rcol[row.clone()].iter().zip(&self.rpos[row]) {
-                let lki = x[i] / self.val[self.colptr[i]];
-                x[i] = 0.0;
-                // Column i's entries between its diagonal and row k.
-                for idx in self.colptr[i] + 1..pos {
-                    x[self.row[idx]] -= self.val[idx] * lki;
+        }
+        for w in sup.windows(2) {
+            let (f, l) = (w[0], w[1]);
+            // The supernode's columns: row j of column k < j is at k's offset j − k, and
+            // k's rows from j on are j's rows.
+            for j in f..l {
+                let (head, tail) = val.split_at_mut(colptr[j]);
+                let len = colptr[j + 1] - colptr[j];
+                let cj = &mut tail[..len];
+                for k in f..j {
+                    let ck = &head[colptr[k]..colptr[k + 1]];
+                    let ljk = ck[j - k];
+                    for (a, b) in cj.iter_mut().zip(&ck[ck.len() - len..]) {
+                        *a -= ljk * b;
+                    }
                 }
-                d -= lki * lki;
-                self.val[pos] = lki;
+                let d = cj[0].max(MINVAL).sqrt();
+                let id = 1.0 / d;
+                cj[0] = d;
+                for v in &mut cj[1..] {
+                    *v *= id;
+                }
+                inv[j] = id;
             }
-            self.val[self.colptr[k]] = d.max(MINVAL).sqrt();
+            // Its rows below (every column's last ones): column below[a] loses
+            // Σ_k L[below[a]][k] L[below[a..]][k].
+            let below = &lrow[colptr[l - 1] + 1..colptr[l]];
+            let m = below.len();
+            let (done, rest) = val.split_at_mut(colptr[l]);
+            for (a, &ra) in below.iter().enumerate() {
+                let t = &mut x[..m - a];
+                for k in f..l {
+                    let ck = &done[colptr[k + 1] - (m - a)..colptr[k + 1]];
+                    let lak = ck[0];
+                    for (tt, v) in t.iter_mut().zip(ck) {
+                        *tt += lak * v;
+                    }
+                }
+                let (p0, p1) = (colptr[ra] - colptr[l], colptr[ra + 1] - colptr[l]);
+                if p1 - p0 == t.len() {
+                    // Column ra has exactly these rows.
+                    for (v, tt) in rest[p0..p1].iter_mut().zip(t.iter_mut()) {
+                        *v -= *tt;
+                        *tt = 0.0;
+                    }
+                } else {
+                    let mut p = p0;
+                    for (tt, &rb) in t.iter_mut().zip(&below[a..]) {
+                        while lrow[p + colptr[l]] != rb {
+                            p += 1;
+                        }
+                        rest[p] -= *tt;
+                        *tt = 0.0;
+                    }
+                }
+            }
         }
     }
 
@@ -2437,6 +2491,7 @@ impl Cholesky {
             let delta = if plus { beta / beta2 } else { beta2 / beta };
             let gamma = sigma * alpha / (beta2 * beta);
             self.val[p] = delta * self.val[p] + if plus { gamma * w[j] } else { 0.0 };
+            self.inv[j] = 1.0 / self.val[p];
             beta = beta2;
             for idx in p + 1..self.colptr[j + 1] {
                 let r = self.row[idx];
