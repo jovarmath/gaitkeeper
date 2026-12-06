@@ -341,6 +341,10 @@ pub enum Integrator {
     ImplicitFast,
     /// Classic 4th-order Runge-Kutta: accurate for smooth motion, fully explicit.
     RK4,
+    /// Like `ImplicitFast`, plus the Coriolis and centrifugal forces taken implicitly
+    /// (MuJoCo's `implicit`): the most stable for fast-spinning, many-jointed systems. Its
+    /// matrix is not symmetric, so it is factored as `LU` (along the tree, no fill-in).
+    Implicit,
 }
 
 /// A flat ground at `z = height`, with soft "penalty" contact.

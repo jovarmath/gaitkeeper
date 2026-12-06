@@ -244,12 +244,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
             None | Some("Euler") => {}
             Some("RK4") => integrator = crate::model::Integrator::RK4,
             Some("implicitfast") => integrator = crate::model::Integrator::ImplicitFast,
-            Some("implicit") => {
-                integrator = crate::model::Integrator::ImplicitFast;
-                option_warnings.push(
-                    "integrator implicit: using implicitfast (no Coriolis derivative)".into(),
-                );
-            }
+            Some("implicit") => integrator = crate::model::Integrator::Implicit,
             Some(i) => {
                 option_warnings.push(format!("integrator {i} is not supported: using Euler"))
             }

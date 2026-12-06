@@ -249,6 +249,24 @@ fn go2_on_the_floor_matches_mujoco() {
 
 /// `traj_tol`: how far 400 steps may drift. Stiff contact (elliptic cones, impratio 100)
 /// amplifies rounding at every stick/slip switch; the forces themselves must agree to 1e-9.
+/// The full `implicit` integrator (Coriolis and centrifugal forces taken implicitly,
+/// unsymmetric LU): actuators with a spinning free body and ball joint, fluid forces, and
+/// contacts with joint friction on elliptic cones.
+#[test]
+fn implicit_matches_mujoco_actuators() {
+    check_contact("actuators_implicit", 1e-8);
+}
+
+#[test]
+fn implicit_matches_mujoco_fluid() {
+    check_contact("fluid_implicit", 1e-8);
+}
+
+#[test]
+fn implicit_matches_mujoco_contacts() {
+    check_contact("contact_implicit", 1e-8);
+}
+
 /// Fluid forces (inertia-box and ellipsoid models, wind) with each integrator: the
 /// passive forces at random states to rounding error, and 400-step trajectories.
 #[test]
@@ -393,4 +411,43 @@ fn check_contact_full(
         "constraint forces differ"
     );
     assert!(worst_t < traj_tol, "trajectory differs");
+}
+
+/// `∂ qfrc_bias / ∂ q̇` (what `implicit` adds over `implicitfast`) against central
+/// differences, on models with free, ball, hinge and slide joints.
+#[test]
+fn bias_velocity_derivative_matches_finite_differences() {
+    for name in ["actuators_implicitfast", "fluid", "features"] {
+        let (model, _) = fixture_model(name);
+        let nv = model.nv();
+        let mut data = Data::new(&model);
+        for (k, v) in data.qvel.iter_mut().enumerate() {
+            *v = ((k * 7919) % 13) as f64 / 6.0 - 1.0;
+        }
+        forward(&model, &mut data);
+        let d = gaitkeeper::dynamics::bias_velocity_derivative(&model, &data);
+        let h = 1e-6;
+        let mut worst = 0.0f64;
+        for j in 0..nv {
+            let bias = |dv: f64| {
+                let mut x = data.clone();
+                x.qvel[j] += dv;
+                forward(&model, &mut x);
+                x.qfrc_bias
+            };
+            let (p, m) = (bias(h), bias(-h));
+            for i in 0..nv {
+                let fd = (p[i] - m[i]) / (2.0 * h);
+                worst = worst.max((fd - d[i * nv + j]).abs() / (1.0 + fd.abs()));
+            }
+        }
+        eprintln!("{name}: worst {worst:.1e}");
+        assert!(worst < 1e-6, "{name}: derivative differs by {worst:e}");
+    }
+}
+
+fn fixture_model(name: &str) -> (Model, ()) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    let m = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
+    (m.model, ())
 }

@@ -10,7 +10,7 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/model.rs` | Body tree and joints (`Free`, `Ball`, `Hinge`, `Slide`). Fixed once built. |
 | `src/data.rs` | Everything that changes while simulating. Allocated once. |
 | `src/kinematics.rs` | `qpos` → body poses; `qvel` → body velocities. |
-| `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL solve, `step` (Euler, implicitfast, RK4). |
+| `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL (or LU) solve, `step` (Euler, implicitfast, implicit, RK4). |
 | `src/actuator.rs` | MuJoCo's actuators: gain and bias, ranges, activation dynamics (filters, integrators), muscles. |
 | `src/tendon.rs` | Fixed and spatial tendons: lengths, wrapping, Jacobians, springs and damping. |
 | `src/fluid.rs` | Fluid forces (air, water, wind): MuJoCo's inertia-box and ellipsoid models. |
@@ -197,10 +197,12 @@ let u = model.add_actuator(Transmission::Joint(knee), ActuatorDesc {
   and a free body's gyroscopic torque are taken implicitly, so stiff servos stay stable at
   large timesteps.
 - `Euler` (MJCF's default): only joint damping is implicit.
+- `Implicit`: as `ImplicitFast`, plus the Coriolis and centrifugal forces of every joint
+  taken implicitly (an unsymmetric matrix, factored as LU along the tree): the most
+  stable for fast-spinning, many-jointed systems.
 - `RK4`: fourth order, for smooth motion without contact (far less energy drift).
 
-MJCF `implicit` loads as `implicitfast`, with a warning. The GPU backend runs Euler and
-ImplicitFast with actuators without dynamics.
+The GPU backend runs Euler and ImplicitFast with actuators without dynamics.
 
 ## Closed loops, welds and coupled joints
 
@@ -272,8 +274,8 @@ floor, on a table and on each other, and a chain folding onto itself; cylinders 
 and on each other, a capsule across a cylinder, ellipsoids on the floor, a box and a ball;
 a four-bar linkage, welds and coupled joints (equality constraints); an arm and a
 pendulum with tendons (fixed and spatial, wrapping, a pulley, springs, friction, limits,
-a tendon coupling and tendon actuators); every actuator type under Euler, implicitfast
-and RK4; every sensor type with joint springs; and the Menagerie Go2
+a tendon coupling and tendon actuators); every actuator type under Euler, implicitfast,
+implicit and RK4; fluid forces under each integrator; contacts under implicit; every sensor type with joint springs; and the Menagerie Go2
 dropped on the floor. Constraint forces and every row's force agree
 to 1e-11–1e-15, 400-step trajectories to 1e-13–1e-15 (stiff elliptic contact to
 1e-8–1e-7, as stick/slip switches amplify rounding). The convex scene's trajectory is

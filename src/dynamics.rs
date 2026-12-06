@@ -111,6 +111,14 @@ fn add_jtbj(model: &Model, h: &mut [f64], jac: &[f64], s: f64) {
 /// A contact only couples the DOFs on its body's path to the root, which are already
 /// non-zero in `M`, so the sparse factorization works unchanged.
 pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
+    symmetric_part(model, data);
+    if model.integrator == Integrator::Implicit {
+        unsymmetric_part(model, data);
+    }
+}
+
+/// The symmetric part of `M − dt·∂f/∂q̇`, in the lower triangle of `qld`.
+fn symmetric_part(model: &Model, data: &mut Data) {
     let nv = model.nv();
     let dt = model.timestep;
     copy_tree(model, &mut data.qld, &data.qm);
@@ -121,10 +129,11 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
                 data.qld[d * nv + d] += dt * model.dof_damping[d];
             }
         }
-        Integrator::ImplicitFast => {
+        Integrator::ImplicitFast | Integrator::Implicit => {
             // M − dt·∂f/∂q̇ for joint damping, tendon damping and actuators (MuJoCo's
-            // mjd_smooth_vel without the Coriolis part). Only DOF pairs on one path to the
-            // root are kept, as in MuJoCo: the factorization reads nothing else.
+            // mjd_smooth_vel; implicit adds the Coriolis part below). Only DOF pairs on
+            // one path to the root are kept, as in MuJoCo: the factorization reads nothing
+            // else.
             for d in 0..nv {
                 data.qld[d * nv + d] += dt * model.dof_damping[d];
             }
@@ -142,8 +151,13 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
                 }
             }
             // Fluid drag and lift; free rigid bodies take theirs in their own 6×6 solve
-            // (`free_body_blocks`), unsymmetrized.
-            for p in fluid_pieces(model, data) {
+            // (`free_body_blocks`), unsymmetrized. (Implicit: added unsymmetric, below.)
+            let pieces = if model.integrator == Integrator::ImplicitFast {
+                fluid_pieces(model, data)
+            } else {
+                Vec::new()
+            };
+            for p in pieces {
                 if crate::fluid::is_free_body(model, crate::fluid::root(model, p.body)) {
                     continue;
                 }
@@ -190,6 +204,211 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
                 i = model.dof_parent[ii];
             }
         }
+    }
+}
+
+/// `implicit`: mirror the lower triangle of `qld` to the upper one (tree pairs), then add
+/// what is not symmetric: the fluid forces' derivatives and the Coriolis and centrifugal
+/// forces' (`− dt·∂f/∂q̇` with `f = −qfrc_bias`, i.e. `+ dt·∂ bias/∂q̇`).
+fn unsymmetric_part(model: &Model, data: &mut Data) {
+    let nv = model.nv();
+    let dt = model.timestep;
+    for i in 0..nv {
+        let mut j = model.dof_parent[i];
+        while let Some(jj) = j {
+            data.qld[jj * nv + i] = data.qld[i * nv + jj];
+            j = model.dof_parent[jj];
+        }
+    }
+    if model.fluid.is_on() {
+        for p in crate::fluid::derivative_pieces(model, data, |_| false) {
+            for k in 0..p.dofs.len() {
+                for q in 0..p.dofs.len() {
+                    data.qld[p.dofs[k] * nv + p.dofs[q]] -= dt * p.entry(k, q);
+                }
+            }
+        }
+    }
+    let mut qld = std::mem::take(&mut data.qld);
+    bias_derivative_entries(model, data, |i, j, v| qld[i * nv + j] += dt * v);
+    data.qld = qld;
+}
+
+/// `∂ qfrc_bias / ∂ q̇` (Coriolis, centrifugal, gyroscopic), dense `nv × nv` row-major
+/// (only DOF pairs on one path to the root are non-zero). See `bias_derivative_entries`.
+pub fn bias_velocity_derivative(model: &Model, data: &Data) -> Vec<f64> {
+    let nv = model.nv();
+    let mut out = vec![0.0; nv * nv];
+    bias_derivative_entries(model, data, |i, j, v| out[i * nv + j] += v);
+    out
+}
+
+/// The entries `(row, column, value)` of `∂ qfrc_bias / ∂ q̇`: the recursive Newton-Euler
+/// pass of `bias_forces`, differentiated step by step (MuJoCo's `mjd_rne_vel`). A body's
+/// velocity and acceleration depend only on the DOFs on its path to the root, so each body
+/// keeps 6-vectors for those columns alone (its own DOFs, last first, then its parent's).
+fn bias_derivative_entries(model: &Model, data: &Data, mut emit: impl FnMut(usize, usize, f64)) {
+    let nb = model.nbody();
+    // A 6×6 matrix as the images of the unit vectors: `m[k] = f(e_k)` (column k).
+    let columns = |f: &dyn Fn(&Spatial) -> Spatial| -> [Spatial; 6] {
+        std::array::from_fn(|k| {
+            let mut e = [0.0; 6];
+            e[k] = 1.0;
+            f(&e)
+        })
+    };
+    // out += M · x, with M given by columns.
+    let mul_add = |out: &mut Spatial, m: &[Spatial; 6], x: &Spatial| {
+        for k in 0..6 {
+            if x[k] != 0.0 {
+                sp_add_scaled(out, &m[k], x[k]);
+            }
+        }
+    };
+    let mut cols: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let mut dv: Vec<Vec<Spatial>> = vec![Vec::new(); nb];
+    let mut da: Vec<Vec<Spatial>> = vec![Vec::new(); nb];
+    let mut df: Vec<Vec<Spatial>> = vec![Vec::new(); nb];
+    for b in 1..nb {
+        let parent = model.bodies.parent[b].unwrap();
+        let own = model.body_dofs(b);
+        let n = own.len();
+        let mut c: Vec<usize> = own.clone().rev().collect();
+        c.extend_from_slice(&cols[parent]);
+        let mut v = vec![[0.0; 6]; n];
+        v.extend_from_slice(&dv[parent]);
+        let mut a = vec![[0.0; 6]; n];
+        a.extend_from_slice(&da[parent]);
+        let col_of = |d: usize| own.end - 1 - d;
+        for jnt in model.body_joints(b) {
+            let j = &model.joints;
+            let adr = j.dof_adr[jnt];
+            let mut dofs = adr..adr + j.kind[jnt].nv();
+            if j.kind[jnt] == JointKind::Free {
+                for d in adr..adr + 3 {
+                    sp_add_scaled(&mut v[col_of(d)], &data.cdof[d], 1.0);
+                }
+                dofs = adr + 3..adr + 6;
+            }
+            // cdof_dot = cvel × cdof, so its derivative is (·× cdof)·∂cvel, times q̇ into
+            // the acceleration.
+            for d in dofs.clone() {
+                let cd = data.cdof[d];
+                let m = columns(&|e| cross_motion(e, &cd));
+                let q = data.qvel[d];
+                if q != 0.0 {
+                    for k in 0..c.len() {
+                        let mut t = [0.0; 6];
+                        mul_add(&mut t, &m, &v[k]);
+                        sp_add_scaled(&mut a[k], &t, q);
+                    }
+                }
+            }
+            for d in dofs {
+                sp_add_scaled(&mut v[col_of(d)], &data.cdof[d], 1.0);
+            }
+        }
+        for d in own.clone() {
+            sp_add_scaled(&mut a[col_of(d)], &data.cdof_dot[d], 1.0);
+        }
+        // cfrc = I·cacc + cvel ×* (I·cvel)
+        let inert = &data.cinert[b];
+        let im = columns(&|e| mat6_mul(inert, e));
+        let vel = data.cvel[b];
+        let iv = mat6_mul(inert, &vel);
+        let mv: [Spatial; 6] = std::array::from_fn(|k| {
+            let mut x = cross_force(&unit(k), &iv);
+            sp_add_scaled(&mut x, &cross_force(&vel, &im[k]), 1.0);
+            x
+        });
+        let f: Vec<Spatial> = (0..c.len())
+            .map(|k| {
+                let mut x = [0.0; 6];
+                mul_add(&mut x, &im, &a[k]);
+                mul_add(&mut x, &mv, &v[k]);
+                x
+            })
+            .collect();
+        cols[b] = c;
+        dv[b] = v;
+        da[b] = a;
+        df[b] = f;
+    }
+    // Each body's force reaches the DOFs of it and all its ancestors.
+    for c in 1..nb {
+        let mut b = c;
+        while b != WORLD {
+            for i in model.body_dofs(b) {
+                let cd = data.cdof[i];
+                for (k, &col) in cols[c].iter().enumerate() {
+                    emit(i, col, sp_dot(&cd, &df[c][k]));
+                }
+            }
+            b = model.bodies.parent[b].unwrap();
+        }
+    }
+}
+
+fn unit(k: usize) -> Spatial {
+    let mut e = [0.0; 6];
+    e[k] = 1.0;
+    e
+}
+
+/// Factor `qld` (`M − dt·∂f/∂q̇`, both triangles on tree pairs) in place as an LU,
+/// eliminating from the leaves up so nothing fills in: each pivot's multipliers go where
+/// its ancestors' rows met its column.
+pub(crate) fn factor_lu(model: &Model, h: &mut [f64]) {
+    let nv = model.nv();
+    let parent = &model.dof_parent;
+    for k in (0..nv).rev() {
+        let mut piv = h[k * nv + k];
+        if piv.abs() < 1e-15 {
+            piv = if piv < 0.0 { -1e-15 } else { 1e-15 };
+            h[k * nv + k] = piv;
+        }
+        let mut i = parent[k];
+        while let Some(ii) = i {
+            let l = h[ii * nv + k] / piv;
+            let mut j = parent[k];
+            while let Some(jj) = j {
+                h[ii * nv + jj] -= l * h[k * nv + jj];
+                j = parent[jj];
+            }
+            h[ii * nv + k] = l;
+            i = parent[ii];
+        }
+    }
+}
+
+/// Solve with the factor from `factor_lu`.
+pub(crate) fn solve_lu(model: &Model, h: &[f64], x: &mut [f64]) {
+    let nv = model.nv();
+    let parent = &model.dof_parent;
+    for k in (0..nv).rev() {
+        let mut i = parent[k];
+        while let Some(ii) = i {
+            x[ii] -= h[ii * nv + k] * x[k];
+            i = parent[ii];
+        }
+    }
+    for k in 0..nv {
+        let mut s = x[k];
+        let mut j = parent[k];
+        while let Some(jj) = j {
+            s -= h[k * nv + jj] * x[jj];
+            j = parent[jj];
+        }
+        x[k] = s / h[k * nv + k];
+    }
+}
+
+/// Solve with the step's matrix (`qld` after `forward`): LU for `implicit`, else `LᵀDL`.
+pub fn solve_step_matrix(model: &Model, qld: &[f64], x: &mut [f64]) {
+    if model.integrator == Integrator::Implicit {
+        solve_lu(model, qld, x);
+    } else {
+        solve_mass_matrix(model, qld, x);
     }
 }
 
@@ -512,8 +731,12 @@ fn forward_inner(model: &Model, data: &mut Data) {
     } else {
         Vec::new()
     };
-    factor_mass_matrix(model, data);
-    solve_mass_matrix(model, &data.qld, &mut data.qacc);
+    if model.integrator == Integrator::Implicit {
+        factor_lu(model, &mut data.qld);
+    } else {
+        factor_mass_matrix(model, data);
+    }
+    solve_step_matrix(model, &data.qld, &mut data.qacc);
     // A free rigid body also takes its gyroscopic torque implicitly, in a solve of its own.
     for (adr, a) in free {
         let mut x: [f64; 6] = std::array::from_fn(|k| data.qfrc_total[adr + k]);
@@ -810,7 +1033,7 @@ pub fn couple_contacts(model: &Model, data: &mut Data) {
             }
         }
         data.qacc.copy_from_slice(&data.qfrc_coupling);
-        solve_mass_matrix(model, &data.qld, &mut data.qacc);
+        solve_step_matrix(model, &data.qld, &mut data.qacc);
     }
 }
 
@@ -818,7 +1041,7 @@ pub fn couple_contacts(model: &Model, data: &mut Data) {
 pub fn step(model: &Model, data: &mut Data) {
     forward(model, data);
     match model.integrator {
-        Integrator::Euler | Integrator::ImplicitFast => {
+        Integrator::Euler | Integrator::ImplicitFast | Integrator::Implicit => {
             let (act_dot, qacc) = (data.act_dot.clone(), data.qacc.clone());
             advance(model, data, &act_dot, &qacc, None);
         }

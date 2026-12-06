@@ -59,6 +59,9 @@ impl GpuBatch {
         }) {
             return Err("springs in ball and free joints are CPU only".into());
         }
+        if model.integrator == crate::model::Integrator::Implicit {
+            return Err("implicit is not supported on the GPU (use Euler or ImplicitFast)".into());
+        }
         if model.integrator == crate::model::Integrator::RK4 {
             return Err("RK4 is not supported on the GPU (use Euler or ImplicitFast)".into());
         }
