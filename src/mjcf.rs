@@ -26,9 +26,12 @@
 //!   `sidesite`, pulleys) with stiffness, springlength, damping, frictionloss, range and
 //!   their solref/solimp → `Model::tendons`.
 //! - `<actuator>`: `motor`, `position`, `velocity`, `intvelocity`, `damper`, `cylinder`,
-//!   `muscle` and `general` on a joint or tendon → `Model::add_actuator` (gear, ranges,
+//!   `muscle` and `general` on a joint, tendon or site (`refsite`, six-number gear) →
+//!   `Model::add_actuator` (gear, ranges,
 //!   activation dynamics, `damping`/`armature` added to what they drive).
-//! - `<equality>`: `connect`, `weld`, `joint` and `tendon` → `Model::equalities`.
+//! - `<equality>`: `connect` and `weld` (between bodies or sites), `joint` and `tendon` →
+//!   `Model::equalities`.
+//! - `<frame>` (nested, with `childclass`) around geoms, sites and bodies.
 //! - `<sensor>`: every MuJoCo sensor in `sensor::SensorKind`, with `cutoff` and frame
 //!   sensors' `reftype`/`refname` (a geom's frame becomes a site `geom:<name>`).
 //! - `<option density viscosity wind>` and geom `fluidshape`/`fluidcoef` → `Model::fluid`
