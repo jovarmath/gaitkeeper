@@ -316,6 +316,13 @@ fn free_joint_defaults_match_mujoco() {
     check_contact("free_joint_defaults", 1e-8);
 }
 
+/// Connect and weld anchors, and a weld's relpose, on bodies whose joint is away from
+/// the body origin.
+#[test]
+fn equality_joint_pos_matches_mujoco() {
+    check_contact("equality_joint_pos", 1e-8);
+}
+
 /// Connect and weld between sites (rotated and off-centre, and to a world site).
 #[test]
 fn equality_sites_match_mujoco() {

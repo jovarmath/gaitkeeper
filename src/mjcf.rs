@@ -166,6 +166,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         autolimits: true,
         fitaabb: false,
         xf: ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
+        shifts: vec![[0.0; 3]],
         meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
         classes: HashMap::new(),
         meshes: HashMap::new(),
@@ -488,6 +489,9 @@ struct Builder<'a, 'o> {
     /// Pose of the `<frame>`s around the element being read, in its body's frame
     /// (identity outside frames): applied to the element's own pose.
     xf: (Vec3, Quat),
+    /// How far each body's frame was moved to its joint (`body`): a point given in the
+    /// body's MJCF frame is at `point − shift` in ours.
+    shifts: Vec<Vec3>,
     meshdir: PathBuf,
     classes: HashMap<String, Class<'a>>,
     meshes: HashMap<String, MeshAsset>,
@@ -883,6 +887,9 @@ impl<'a> Builder<'a, '_> {
             return err(format!("body '{name}': negative mass or inertia"));
         }
         let body = model.add_body(&name, parent, desc);
+        self.shifts.resize(body + 1, [0.0; 3]);
+        self.shifts[body] = shift;
+        model.bodies.origin[body] = scale(shift, -1.0);
         model.bodies.gravcomp[body] = match node.attribute("gravcomp") {
             Some(v) => parse_num(v)?,
             None => 0.0,
@@ -1817,7 +1824,8 @@ impl<'a> Builder<'a, '_> {
                         return err(format!("connect '{name}' needs body1"));
                     };
                     let b2 = body("body2")?.unwrap_or(0);
-                    let anchor = self.params(el, class, "anchor", [0.0; 3])?;
+                    // In body 1's MJCF frame.
+                    let anchor = sub(self.params(el, class, "anchor", [0.0; 3])?, self.shifts[b1]);
                     model.add_connect(b1, b2, anchor)
                 }
                 "weld" => {
@@ -1827,9 +1835,12 @@ impl<'a> Builder<'a, '_> {
                     let b2 = body("body2")?.unwrap_or(0);
                     let rp = self.params(el, class, "relpose", [0.0; 7])?;
                     // A zero quaternion (the default) means: the pose they start in.
-                    let relpose = (rp[3..].iter().any(|&x| x != 0.0))
-                        .then(|| ([rp[0], rp[1], rp[2]], [rp[3], rp[4], rp[5], rp[6]]));
-                    let anchor = self.params(el, class, "anchor", [0.0; 3])?;
+                    // The anchor is in body 2's MJCF frame, relpose's position in body 1's.
+                    let relpose = (rp[3..].iter().any(|&x| x != 0.0)).then(|| {
+                        let p = sub([rp[0], rp[1], rp[2]], self.shifts[b1]);
+                        (p, [rp[3], rp[4], rp[5], rp[6]])
+                    });
+                    let anchor = sub(self.params(el, class, "anchor", [0.0; 3])?, self.shifts[b2]);
                     let ts = self.num(el, class, "torquescale", 1.0)?;
                     model.add_weld(b1, b2, relpose, anchor, ts)
                 }

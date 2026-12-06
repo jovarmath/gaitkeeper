@@ -50,6 +50,10 @@ pub struct Bodies {
     /// cancelled by a force at its centre of mass (1 = floats; 0 by default). Goes into
     /// `qfrc_passive`, or `qfrc_actuator` for joints with `actgravcomp`.
     pub gravcomp: Vec<f64>,
+    /// Where the body's frame as given (in MJCF) sits in its frame here, which turns about
+    /// its joint (MJCF loading moves the frame to a joint away from the origin); zero for
+    /// bodies built in code. Frame sensors of the body (`xbody`) report it.
+    pub origin: Vec<[f64; 3]>,
 }
 
 #[derive(Debug, PartialEq, Clone, Default)]
@@ -1338,6 +1342,7 @@ impl Model {
         self.bodies.dof_adr.push(0);
         self.bodies.dof_num.push(0);
         self.bodies.gravcomp.push(0.0);
+        self.bodies.origin.push([0.0; 3]);
     }
 }
 

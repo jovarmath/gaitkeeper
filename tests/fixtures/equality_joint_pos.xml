@@ -1,0 +1,45 @@
+<!-- connect and weld anchors (and a weld's relpose) on bodies whose joint is not at the
+     body origin: the anchors are in the body's own frame, as frame sensors of the body. Checked against MuJoCo by
+     tests/mujoco_match.rs. -->
+<mujoco model="equality_joint_pos">
+  <option timestep="0.002"/>
+  <worldbody>
+    <body name="a" pos="0 0 1">
+      <joint type="hinge" axis="0 1 0" pos="0.05 0 0.02"/>
+      <geom type="capsule" fromto="0 0 0 0.3 0 0" size="0.02"/>
+      <body name="b" pos="0.3 0 0">
+        <joint type="hinge" axis="0 1 0" pos="0 0.01 -0.03"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02"/>
+      </body>
+    </body>
+    <body name="c" pos="0.35 0 1">
+      <joint type="hinge" axis="0 1 0" pos="-0.02 0 0.04"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02"/>
+    </body>
+    <body name="d" pos="0 0.5 1">
+      <joint type="hinge" axis="1 0 0" pos="0 0.03 0.01"/>
+      <geom type="box" size="0.05 0.04 0.03"/>
+    </body>
+    <body name="e" pos="0.12 0.52 1.0">
+      <joint type="ball" pos="0.01 -0.02 0.03"/>
+      <geom type="box" size="0.04 0.04 0.04"/>
+    </body>
+    <body name="f" pos="0 -0.5 1">
+      <joint type="slide" axis="1 0 0" pos="0.02 0.02 0"/>
+      <joint type="hinge" axis="0 0 1" pos="0.02 0.02 0"/>
+      <geom type="sphere" size="0.05"/>
+    </body>
+  </worldbody>
+  <equality>
+    <connect body1="b" body2="c" anchor="0.05 0 -0.3"/>
+    <weld body1="d" body2="e" anchor="0.02 0.01 0" torquescale="0.5"/>
+    <weld body1="f" anchor="0.01 0 0.02" relpose="0.03 -0.49 1.0 1 0 0 0.2"/>
+  </equality>
+  <sensor>
+    <framepos objtype="xbody" objname="b"/>
+    <framequat objtype="xbody" objname="b"/>
+    <framelinvel objtype="xbody" objname="b"/>
+    <framelinacc objtype="xbody" objname="e"/>
+    <framepos objtype="xbody" objname="e" reftype="xbody" refname="d"/>
+  </sensor>
+</mujoco>

@@ -327,7 +327,11 @@ impl Data {
 /// World position and orientation of a frame (needs `fwd_position`).
 pub fn frame_pose(model: &Model, data: &Data, f: Frame) -> (usize, Vec3, Quat) {
     match f {
-        Frame::Body(b) => (b, data.xpos[b], data.xquat[b]),
+        Frame::Body(b) => {
+            let o = model.bodies.origin[b];
+            let p = add(data.xpos[b], quat_rotate(data.xquat[b], o));
+            (b, p, data.xquat[b])
+        }
         Frame::Inertial(b) => (
             b,
             data.xipos[b],
