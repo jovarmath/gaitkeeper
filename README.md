@@ -13,6 +13,7 @@ with batched CPU and GPU backends for training, and Rerun visualization.
 | `src/dynamics.rs` | Mass matrix (CRBA), bias forces (RNEA), damping, joint limits, contact forces, implicit sparse LᵀDL solve, `step` (Euler, implicitfast, RK4). |
 | `src/actuator.rs` | MuJoCo's actuators: gain and bias, ranges, activation dynamics (filters, integrators), muscles. |
 | `src/tendon.rs` | Fixed and spatial tendons: lengths, wrapping, Jacobians, springs and damping. |
+| `src/fluid.rs` | Fluid forces (air, water, wind): MuJoCo's inertia-box and ellipsoid models. |
 | `src/collision.rs` | Where things touch: spheres against the ground, boxes and heightfields (penalty solver, GPU); any two shapes, with MuJoCo's pair rules (constraint solver). |
 | `src/narrowphase.rs` | MuJoCo's collision functions for planes, spheres, capsules, cylinders and boxes. |
 | `src/ccd.rs` | MuJoCo's general convex collision (GJK, EPA, face clipping) for the remaining pairs, ellipsoids, meshes and heightfield prisms. |
@@ -395,6 +396,11 @@ armature, several wrapping geoms in a row, ...) is listed in `Mjcf::warnings`. C
 (`friction`, `condim`, `priority`, `solref`, `solimp`, `margin`), joint `frictionloss`,
 `solreflimit`/`solimplimit`/`margin` and `<option cone impratio tolerance iterations>`
 are used by the constraint solver.
+Fluid forces (`<option density viscosity wind>`, geom `fluidshape="ellipsoid"` and
+`fluidcoef`) work as in MuJoCo: each body becomes its inertia-equivalent box, or each
+ellipsoid geom gets blunt and slender drag, angular drag, Kutta and Magnus lift and added
+mass, with their velocity derivatives in the implicitfast integrator (`src/fluid.rs`;
+`tests/fixtures/fluid*.xml` match MuJoCo to 1e-13 with every integrator).
 
 `tests/mujoco_match.rs` loads two models (Menagerie's Go2, and `tests/fixtures/features.xml`,
 which uses every supported feature) and compares with numbers from MuJoCo 4.1 itself, with

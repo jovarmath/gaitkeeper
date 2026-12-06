@@ -543,6 +543,8 @@ pub struct Model {
     pub magnetic: [f64; 3],
     /// How `step` moves time forward (see `Integrator`).
     pub integrator: Integrator,
+    /// The fluid the world is in: drag, lift, added mass (see `fluid`). None by default.
+    pub fluid: crate::fluid::Fluid,
     /// How contacts and joint limits are resolved (see `Solver`).
     pub solver: Solver,
     /// Let one robot's collision spheres touch each other (never a parent and its child).
@@ -587,6 +589,7 @@ impl Model {
             limit_timeconst: 0.02,
             magnetic: [0.0, -0.5, 0.0],
             integrator: Integrator::ImplicitFast,
+            fluid: Default::default(),
             self_collision: false,
             solver: Solver::Penalty,
             qpos0: Vec::new(),

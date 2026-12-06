@@ -62,6 +62,9 @@ impl GpuBatch {
         if model.integrator == crate::model::Integrator::RK4 {
             return Err("RK4 is not supported on the GPU (use Euler or ImplicitFast)".into());
         }
+        if model.fluid.is_on() {
+            return Err("fluid forces are CPU only".into());
+        }
         if model.actuators.na() > 0 || model.actuators.muscle.iter().any(Option::is_some) {
             return Err("actuators with dynamics or muscles are CPU only".into());
         }

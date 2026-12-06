@@ -31,10 +31,12 @@
 //! - `<equality>`: `connect`, `weld`, `joint` and `tendon` → `Model::equalities`.
 //! - `<sensor>`: every MuJoCo sensor in `sensor::SensorKind`, with `cutoff` and frame
 //!   sensors' `reftype`/`refname` (a geom's frame becomes a site `geom:<name>`).
+//! - `<option density viscosity wind>` and geom `fluidshape`/`fluidcoef` → `Model::fluid`
+//!   (MuJoCo's fluid forces, see `fluid`).
 //! - `<keyframe><key>` → `Mjcf::keyframes`.
 //!
 //! The physics is MuJoCo's: `tests/mujoco_match.rs` checks mass matrices, bias forces,
-//! contacts, limits, joint friction, tendons, equality constraints, actuators, integrators
+//! contacts, limits, joint friction, tendons, equality constraints, actuators, integrators, fluid forces
 //! and sensors against MuJoCo
 //! itself (with the default constraint solver; `MjcfOptions::constraint_solver = false`
 //! uses this library's penalty contact instead, which ignores equality constraints and
@@ -205,7 +207,17 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     // MuJoCo's default (models built in code default to ImplicitFast).
     let mut integrator = crate::model::Integrator::Euler;
     let mut magnetic = [0.0, -0.5, 0.0];
+    let mut fluid = crate::fluid::Fluid::default();
     for o in sections("option") {
+        if let Some(v) = o.attribute("density") {
+            fluid.density = parse_num(v)?;
+        }
+        if let Some(v) = o.attribute("viscosity") {
+            fluid.viscosity = parse_num(v)?;
+        }
+        if let Some(v) = o.attribute("wind") {
+            fluid.wind = vec3(v)?;
+        }
         match o.attribute("cone") {
             Some("elliptic") => copts.cone = crate::constraint::Cone::Elliptic,
             Some("pyramidal") | None => {}
@@ -223,17 +235,10 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         if let Some(n) = o.attribute("iterations") {
             copts.iterations = parse_num(n)? as usize;
         }
-        for (key, what) in [
-            ("noslip_iterations", "noslip"),
-            ("density", "fluid forces (density)"),
-            ("viscosity", "fluid forces (viscosity)"),
-            ("wind", "wind"),
-        ] {
-            if o.attribute(key)
-                .is_some_and(|v| nums(v).is_ok_and(|v| v.iter().any(|&x| x != 0.0)))
-            {
-                option_warnings.push(format!("option {what} is ignored"));
-            }
+        if o.attribute("noslip_iterations")
+            .is_some_and(|v| nums(v).is_ok_and(|v| v.iter().any(|&x| x != 0.0)))
+        {
+            option_warnings.push("option noslip is ignored".into());
         }
         match o.attribute("integrator") {
             None | Some("Euler") => {}
@@ -260,6 +265,9 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     model.gravity = gravity;
     model.integrator = integrator;
     model.magnetic = magnetic;
+    model.fluid.density = fluid.density;
+    model.fluid.viscosity = fluid.viscosity;
+    model.fluid.wind = fluid.wind;
     if opts.constraint_solver {
         model.solver = crate::Solver::Constraint(copts);
         // MuJoCo's rule: a robot's own parts touch each other (except parent and child),
@@ -1125,6 +1133,37 @@ impl<'a> Builder<'a, '_> {
             self.named_geoms.insert(n.to_string(), v);
         }
         let visible = self.num(g, class, "group", 0.0)? <= 2.0;
+
+        // Fluid forces from this geom's ellipsoid (else from the body's inertia box).
+        match self.get(g, class, "fluidshape") {
+            None | Some("none") => {}
+            Some("ellipsoid") if body != WORLD => {
+                let semi = match ty {
+                    "sphere" => [s(0); 3],
+                    "capsule" => [s(0), s(0), s(1) + s(0)],
+                    "cylinder" => [s(0), s(0), s(1)],
+                    _ => sz,
+                };
+                let coef = match self.get(g, class, "fluidcoef") {
+                    Some(c) => {
+                        let v = nums(c)?;
+                        if v.len() != 5 {
+                            return err(format!("fluidcoef needs 5 numbers: '{c}'"));
+                        }
+                        [v[0], v[1], v[2], v[3], v[4]]
+                    }
+                    None => crate::fluid::FLUIDCOEF,
+                };
+                model
+                    .fluid
+                    .ellipsoids
+                    .push(crate::fluid::FluidEllipsoid::new(
+                        body, cpos, cquat, semi, coef,
+                    ));
+            }
+            Some("ellipsoid") => {}
+            Some(o) => return err(format!("fluidshape '{o}'")),
+        }
 
         if collides {
             let surface = self.surface(g, class)?;

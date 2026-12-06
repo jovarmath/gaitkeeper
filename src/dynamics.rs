@@ -141,6 +141,19 @@ pub fn implicit_mass_matrix(model: &Model, data: &mut Data) {
                     add_jtbj(model, &mut data.qld, &m, -dt * b);
                 }
             }
+            // Fluid drag and lift; free rigid bodies take theirs in their own 6×6 solve
+            // (`free_body_blocks`), unsymmetrized.
+            for p in fluid_pieces(model, data) {
+                if crate::fluid::is_free_body(model, crate::fluid::root(model, p.body)) {
+                    continue;
+                }
+                // `dofs` runs from the body up: entry q is an ancestor of entry k ≤ q.
+                for k in 0..p.dofs.len() {
+                    for q in k..p.dofs.len() {
+                        data.qld[p.dofs[k] * nv + p.dofs[q]] -= dt * p.entry(k, q);
+                    }
+                }
+            }
         }
     }
     if !matches!(model.solver, crate::model::Solver::Penalty) {
@@ -266,6 +279,7 @@ pub fn passive_forces(model: &Model, data: &mut Data) {
     }
     joint_springs(model, data);
     crate::tendon::passive(model, data);
+    crate::fluid::forces(model, data);
     if matches!(model.solver, crate::model::Solver::Constraint(_)) {
         return; // limits are constraints there
     }
@@ -517,6 +531,7 @@ fn free_body_blocks(model: &Model, data: &Data) -> Vec<(usize, [[f64; 6]; 6])> {
     let nv = model.nv();
     let h = model.timestep;
     let mut out = Vec::new();
+    let fluid = fluid_pieces(model, data);
     for jnt in 0..model.njoints() {
         let body = model.joints.body[jnt];
         if model.joints.kind[jnt] != JointKind::Free || model.bodies.jnt_num[body] != 1 {
@@ -571,9 +586,34 @@ fn free_body_blocks(model: &Model, data: &Data) -> Vec<(usize, [[f64; 6]; 6])> {
                 a[3 + r][3 + c] += h * rot[3 * r + c];
             }
         }
+        // Fluid forces on the body (and anything fixed to it), as they are: unsymmetric.
+        for p in fluid
+            .iter()
+            .filter(|p| crate::fluid::root(model, p.body) == body)
+        {
+            let at = |d: usize| p.dofs.iter().position(|&x| x == d);
+            for (r, row) in a.iter_mut().enumerate() {
+                for (c, x) in row.iter_mut().enumerate() {
+                    if let (Some(i), Some(j)) = (at(adr + r), at(adr + c)) {
+                        *x -= h * p.entry(i, j);
+                    }
+                }
+            }
+        }
         out.push((adr, a));
     }
     out
+}
+
+/// The pieces of `∂ qfrc_fluid / ∂ q̇` (see `fluid::derivative_pieces`): symmetrized,
+/// except on free rigid bodies.
+fn fluid_pieces(model: &Model, data: &Data) -> Vec<crate::fluid::Piece> {
+    if !model.fluid.is_on() {
+        return Vec::new();
+    }
+    crate::fluid::derivative_pieces(model, data, |b| {
+        !crate::fluid::is_free_body(model, crate::fluid::root(model, b))
+    })
 }
 
 /// MuJoCo's `freeBias_vel_blocks`: the rotational columns of `∂ bias / ∂ q̇` of a free

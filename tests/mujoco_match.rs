@@ -249,6 +249,23 @@ fn go2_on_the_floor_matches_mujoco() {
 
 /// `traj_tol`: how far 400 steps may drift. Stiff contact (elliptic cones, impratio 100)
 /// amplifies rounding at every stick/slip switch; the forces themselves must agree to 1e-9.
+/// Fluid forces (inertia-box and ellipsoid models, wind) with each integrator: the
+/// passive forces at random states to rounding error, and 400-step trajectories.
+#[test]
+fn fluid_forces_match_mujoco_implicitfast() {
+    check_contact("fluid", 1e-8);
+}
+
+#[test]
+fn fluid_forces_match_mujoco_euler() {
+    check_contact("fluid_euler", 1e-8);
+}
+
+#[test]
+fn fluid_forces_match_mujoco_rk4() {
+    check_contact("fluid_rk4", 1e-8);
+}
+
 fn check_contact(name: &str, traj_tol: f64) {
     check_contact_until(name, traj_tol, usize::MAX);
 }

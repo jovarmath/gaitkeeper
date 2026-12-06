@@ -1,0 +1,55 @@
+<mujoco model="fluid">
+  <!-- Fluid forces against MuJoCo: the inertia-box and ellipsoid models, viscosity,
+       density, wind, implicitfast (with the fluid's velocity derivatives). -->
+  <option timestep="0.002" integrator="implicitfast" density="300" viscosity="0.02"
+          wind="0.6 -0.4 0.2"/>
+  <default>
+    <geom density="600"/>
+  </default>
+  <worldbody>
+    <!-- Inertia-box model: a free brick. -->
+    <body name="brick" pos="0 0 1" euler="10 0 25">
+      <freejoint/>
+      <geom type="box" size="0.1 0.05 0.02"/>
+    </body>
+    <!-- Ellipsoid model on a free rigid body (a fixed child included): Magnus and Kutta
+         lift, added mass, unsymmetric derivatives. -->
+    <body name="dart" pos="0.6 0 1" euler="20 30 10">
+      <freejoint/>
+      <geom type="capsule" size="0.03 0.12" fluidshape="ellipsoid"/>
+      <body name="fin" pos="0 0 -0.12">
+        <geom type="box" size="0.08 0.005 0.04" fluidshape="ellipsoid"
+              fluidcoef="0.4 0.2 1.2 1.5 0.5"/>
+      </body>
+    </body>
+    <!-- A swimmer: ellipsoids on hinged bodies (symmetrized derivatives); the box on s2
+         is not in the ellipsoid model and adds nothing. -->
+    <body name="s0" pos="-0.6 0 1">
+      <joint name="j0" type="ball" damping="0.02"/>
+      <geom type="ellipsoid" size="0.1 0.04 0.02" fluidshape="ellipsoid"/>
+      <body name="s1" pos="0.12 0 0">
+        <joint name="j1" axis="0 0 1" damping="0.01"/>
+        <geom type="cylinder" size="0.02 0.06" euler="0 90 0" pos="0.06 0 0"
+              fluidshape="ellipsoid"/>
+        <body name="s2" pos="0.14 0 0">
+          <joint name="j2" axis="0 1 0"/>
+          <geom type="sphere" size="0.04" fluidshape="ellipsoid"/>
+          <geom type="box" size="0.05 0.03 0.005" pos="0.06 0 0"/>
+        </body>
+      </body>
+    </body>
+    <!-- Inertia box on a body with two joints. -->
+    <body name="p0" pos="1.2 0 1.2">
+      <joint name="slide" type="slide" axis="1 0 0" damping="0.1"/>
+      <joint name="hinge" axis="0 1 0"/>
+      <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.03"/>
+      <body name="marker" pos="0 0 -0.3">
+        <site name="tip"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor joint="j1" gear="0.3" ctrlrange="-1 1"/>
+    <motor joint="j2" gear="0.2" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

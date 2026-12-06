@@ -6,6 +6,7 @@ pub mod constraint;
 pub mod data;
 pub mod dynamics;
 pub mod envs;
+pub mod fluid;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hfield;
