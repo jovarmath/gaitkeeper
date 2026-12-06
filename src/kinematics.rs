@@ -45,19 +45,30 @@ pub fn fwd_position(model: &Model, data: &mut Data) {
                     }
                 }
                 JointKind::Ball => {
+                    // About the joint's anchor: the body origin moves with the turn.
+                    let jp = j.pos[jnt];
+                    let anchor = add(pos, quat_rotate(quat, jp));
                     quat = quat_mul(
                         quat,
                         quat_normalize([q[qa], q[qa + 1], q[qa + 2], q[qa + 3]]),
                     );
                     for k in 0..3 {
-                        data.cdof[da + k] = motion_about_point(quat_rotate(quat, UNIT[k]), pos);
+                        data.cdof[da + k] = motion_about_point(quat_rotate(quat, UNIT[k]), anchor);
+                    }
+                    if jp != [0.0; 3] {
+                        pos = sub(anchor, quat_rotate(quat, jp));
                     }
                 }
                 JointKind::Hinge => {
+                    let jp = j.pos[jnt];
+                    let anchor = add(pos, quat_rotate(quat, jp));
                     let axis = quat_rotate(quat, j.axis[jnt]);
-                    data.cdof[da] = motion_about_point(axis, pos);
+                    data.cdof[da] = motion_about_point(axis, anchor);
                     let angle = q[qa] - j.reference[jnt];
                     quat = quat_mul(quat, quat_from_axis_angle(j.axis[jnt], angle));
+                    if jp != [0.0; 3] {
+                        pos = sub(anchor, quat_rotate(quat, jp));
+                    }
                 }
                 JointKind::Slide => {
                     let axis = quat_rotate(quat, j.axis[jnt]);

@@ -1,0 +1,27 @@
+<!-- <attach>: body 'arm' of attach_part.xml (radians, its own defaults, tendon, equality,
+     actuator) placed twice, with prefixes, in a model in degrees whose own defaults must not
+     leak into it. Checked against MuJoCo by tests/mujoco_match.rs. -->
+<mujoco model="attach">
+  <option timestep="0.002"/>
+  <default>
+    <joint damping="5"/>
+    <geom rgba="0 0 1 1"/>
+  </default>
+  <asset>
+    <model name="part" file="attach_part.xml"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 1"/>
+    <body name="base" pos="0 0 0.5" euler="0 0 30">
+      <joint name="slide" type="slide" axis="0 0 1"/>
+      <geom type="box" size="0.05 0.05 0.05"/>
+      <attach model="part" body="arm" prefix="a_"/>
+    </body>
+    <body name="base2" pos="0.5 0.5 0.5">
+      <attach model="part" body="arm" prefix="b_"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position joint="slide" kp="200" ctrlrange="-0.2 0.2"/>
+  </actuator>
+</mujoco>

@@ -93,6 +93,9 @@ pub struct Joints {
     /// The value of a hinge or slide at which its body sits as built (MuJoCo's joint
     /// `ref`): the body turns by `qpos − ref`. 0 by default.
     pub reference: Vec<f64>,
+    /// Where a hinge or ball joint turns, in its body's frame (MuJoCo's joint `pos`, made
+    /// relative to the body origin). 0 by default: about the body origin.
+    pub pos: Vec<[f64; 3]>,
 }
 
 /// MuJoCo's defaults for `solref` and `solimp`.
@@ -931,6 +934,7 @@ impl Model {
         self.joints.stiffness.push(0.0);
         self.joints.springref.push(0.0);
         self.joints.reference.push(0.0);
+        self.joints.pos.push([0.0; 3]);
         self.joints.kind.push(kind);
         self.joints.body.push(body);
         // This joints value starts where the previous joint ended.

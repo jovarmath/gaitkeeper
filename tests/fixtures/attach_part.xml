@@ -1,0 +1,43 @@
+<!-- A model attached by attach.xml (not a test on its own): radians, its own defaults,
+     a tendon, an equality and an actuator, all referring to names that get a prefix. -->
+<mujoco model="attach_part">
+  <compiler angle="radian" autolimits="true"/>
+  <default>
+    <joint damping="0.2" armature="0.01"/>
+    <geom type="capsule" size="0.02" rgba="0.8 0.3 0.3 1"/>
+    <default class="stiff">
+      <joint stiffness="3" range="-0.5 1.2"/>
+    </default>
+  </default>
+  <worldbody>
+    <body name="decoy" pos="5 5 5">
+      <geom type="sphere" size="0.1"/>
+    </body>
+    <body name="arm" pos="0 0 0" euler="0 0 0.5">
+      <joint name="j1" axis="0 1 0" class="stiff"/>
+      <geom fromto="0 0 0 0.3 0 0"/>
+      <site name="s1" pos="0.1 0 0.03"/>
+      <body name="fore" pos="0.3 0 0" euler="0.3 0 0">
+        <joint name="j2" axis="0 1 0" range="-1 1"/>
+        <geom fromto="0 0 0 0.25 0 0"/>
+        <site name="s2" pos="0.2 0 0.03"/>
+      </body>
+      <body name="aux" pos="0 0.1 0">
+        <joint name="j3" axis="0 1 0"/>
+        <geom fromto="0 0 0 0.2 0 0"/>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="t" stiffness="20" springlength="0.2">
+      <site site="s1"/>
+      <site site="s2"/>
+    </spatial>
+  </tendon>
+  <equality>
+    <joint joint1="j3" joint2="j1" polycoef="0 0.5 0 0 0"/>
+  </equality>
+  <actuator>
+    <motor name="m" joint="j2" gear="2" ctrlrange="-1 1"/>
+  </actuator>
+</mujoco>

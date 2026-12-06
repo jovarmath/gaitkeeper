@@ -9,6 +9,8 @@
 //! ```
 //!
 //! What is read, and how it maps:
+//! - `<attach>` (a body of a `<model>` asset, with its defaults, compiler settings,
+//!   tendons, equalities, actuators, sensors and contacts, under a name prefix).
 //! - `<include>`, `<compiler angle meshdir eulerseq autolimits>`, `<option timestep gravity
 //!   integrator cone impratio magnetic>`.
 //! - `<default>` classes (nested, with `class` and `childclass`), for every element below.
@@ -155,6 +157,7 @@ pub fn load_mjcf_file(path: impl AsRef<Path>, opts: &MjcfOptions) -> Result<Mjcf
 /// Load MJCF from a string; `dir` is where includes and meshes are looked up.
 pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mjcf> {
     let xml = expand_includes(xml, dir, 0)?;
+    let (xml, attached) = expand_attach(&xml, dir)?;
     let doc = roxmltree::Document::parse(&xml).map_err(|e| MjcfError(e.to_string()))?;
     let root = doc.root_element();
     if !root.has_tag_name("mujoco") {
@@ -164,13 +167,11 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
 
     // ---- Compiler settings ----
     let mut b = Builder {
-        angle: std::f64::consts::PI / 180.0, // MJCF angles are in degrees by default
-        eulerseq: *b"xyz",
-        autolimits: true,
+        compiler: Compiler::new(dir),
+        scopes: attached,
         fitaabb: false,
         xf: ([0.0; 3], [1.0, 0.0, 0.0, 0.0]),
         shifts: vec![[0.0; 3]],
-        meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
         classes: HashMap::new(),
         meshes: HashMap::new(),
         hfields: HashMap::new(),
@@ -185,28 +186,9 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         warnings: BTreeSet::new(),
     };
     for c in sections("compiler") {
-        if let Some(a) = c.attribute("angle") {
-            b.angle = match a {
-                "radian" => 1.0,
-                "degree" => std::f64::consts::PI / 180.0,
-                other => return err(format!("compiler angle '{other}'")),
-            };
-        }
-        if let Some(s) = c.attribute("eulerseq") {
-            let s = s.as_bytes();
-            if s.len() != 3 || !s.iter().all(|c| b"xyzXYZ".contains(c)) {
-                return err("compiler eulerseq must be 3 of x, y, z, X, Y, Z");
-            }
-            b.eulerseq = [s[0], s[1], s[2]];
-        }
+        b.compiler.read(c, dir)?;
         if let Some(a) = c.attribute("fitaabb") {
             b.fitaabb = a == "true";
-        }
-        if let Some(a) = c.attribute("autolimits") {
-            b.autolimits = a == "true";
-        }
-        if let Some(d) = c.attribute("meshdir").or(c.attribute("assetdir")) {
-            b.meshdir = dir.map(|p| p.join(d)).unwrap_or_else(|| d.into());
         }
     }
 
@@ -445,6 +427,238 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
     })
 }
 
+/// Attributes that name something, or refer to something by name: given the prefix of an
+/// attached model.
+const NAME_ATTRS: &[&str] = &[
+    "name",
+    "class",
+    "childclass",
+    "body",
+    "body1",
+    "body2",
+    "joint",
+    "joint1",
+    "joint2",
+    "jointinparent",
+    "site",
+    "refsite",
+    "sidesite",
+    "slidersite",
+    "cranksite",
+    "tendon",
+    "tendon1",
+    "tendon2",
+    "geom",
+    "geom1",
+    "geom2",
+    "mesh",
+    "material",
+    "hfield",
+    "texture",
+    "actuator",
+    "objname",
+    "refname",
+    "target",
+    "flex",
+    "skin",
+];
+
+/// Sections of an attached model that come along with its bodies.
+const ATTACH_SECTIONS: &[&str] = &[
+    "asset", "default", "tendon", "equality", "actuator", "sensor", "contact",
+];
+
+/// Write `n` (and what it holds) as XML, prefixing names and references with `prefix`;
+/// `class` is given to `n` if it has none (the attached model's own `main`).
+fn write_prefixed(n: Node, prefix: &str, class: Option<&str>, out: &mut String) {
+    use std::fmt::Write as _;
+    let esc = |v: &str| {
+        v.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    if n.is_text() {
+        out.push_str(&esc(n.text().unwrap_or("")));
+        return;
+    }
+    if !n.is_element() {
+        return;
+    }
+    let tag = n.tag_name().name();
+    let _ = write!(out, "<{tag}");
+    for a in n.attributes() {
+        let v = if NAME_ATTRS.contains(&a.name()) {
+            format!("{prefix}{}", a.value())
+        } else {
+            a.value().to_string()
+        };
+        let _ = write!(out, " {}=\"{}\"", a.name(), esc(&v));
+    }
+    // Assets named by their file get the prefix too.
+    if matches!(tag, "mesh" | "hfield" | "texture" | "skin")
+        && n.attribute("name").is_none()
+        && let Some(stem) = n.attribute("file").and_then(|f| Path::new(f).file_stem())
+    {
+        let _ = write!(out, " name=\"{prefix}{}\"", esc(&stem.to_string_lossy()));
+    }
+    if let Some(c) = class {
+        let key = if tag == "body" { "childclass" } else { "class" };
+        if n.attribute(key).is_none() {
+            let _ = write!(out, " {key}=\"{}\"", esc(c));
+        }
+    }
+    out.push('>');
+    for c in n.children() {
+        write_prefixed(c, prefix, None, out);
+    }
+    let _ = write!(out, "</{tag}>");
+}
+
+/// Replace every `<attach model="m" body="b" prefix="p"/>` with body `b` of the model
+/// `<asset><model name="m" file=".."/>` and what comes with it (assets, defaults,
+/// tendons, equalities, actuators, sensors, contacts), every name prefixed with `p`, as
+/// MuJoCo's model attaching. The attached model keeps its own defaults (as a class
+/// `p` + `main` of its own) and `<compiler>` settings: returned with the byte range they
+/// apply to.
+fn expand_attach(xml: &str, dir: Option<&Path>) -> Result<(String, Scopes)> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| MjcfError(e.to_string()))?;
+    let attaches: Vec<Node> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("attach"))
+        .collect();
+    if attaches.is_empty() {
+        return Ok((xml.to_string(), vec![]));
+    }
+    let models: HashMap<&str, &str> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("model") && n.parent().is_some_and(|p| p.has_tag_name("asset")))
+        .filter_map(|n| Some((n.attribute("name")?, n.attribute("file")?)))
+        .collect();
+    let close = xml
+        .rfind("</mujoco>")
+        .ok_or_else(|| MjcfError("<attach> needs a closing </mujoco>".into()))?;
+    let (mut out, mut extra, mut at) = (String::new(), Vec::new(), 0);
+    let mut scopes = Vec::new();
+    for att in attaches {
+        let get = |k: &str| {
+            att.attribute(k)
+                .ok_or_else(|| MjcfError(format!("<attach> without {k}")))
+        };
+        let (mname, bname, prefix) = (
+            get("model")?,
+            get("body")?,
+            att.attribute("prefix").unwrap_or(""),
+        );
+        let file = models.get(mname).ok_or_else(|| {
+            MjcfError(format!("<attach>: no <model name=\"{mname}\"> in <asset>"))
+        })?;
+        let path = dir.map(|d| d.join(file)).unwrap_or_else(|| file.into());
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| MjcfError(format!("cannot read model {}: {e}", path.display())))?;
+        let child_dir = path.parent();
+        let text = expand_includes(&text, child_dir, 0)?;
+        let sub = roxmltree::Document::parse(&text).map_err(|e| MjcfError(e.to_string()))?;
+        let root = sub.root_element();
+        let mut compiler = Compiler::new(child_dir);
+        for c in root.children().filter(|n| n.has_tag_name("compiler")) {
+            compiler.read(c, child_dir)?;
+        }
+        let main = format!("{prefix}main");
+        let body = root
+            .children()
+            .filter(|n| n.has_tag_name("worldbody"))
+            .flat_map(|w| w.descendants())
+            .find(|n| n.has_tag_name("body") && n.attribute("name") == Some(bname))
+            .ok_or_else(|| MjcfError(format!("<attach>: model '{mname}' has no body '{bname}'")))?;
+        out.push_str(&xml[at..att.range().start]);
+        let start = out.len();
+        write_prefixed(body, prefix, Some(&main), &mut out);
+        scopes.push((start..out.len(), compiler.clone()));
+        at = att.range().end;
+
+        let mut sections = String::new();
+        for sec in root
+            .children()
+            .filter(|n| ATTACH_SECTIONS.iter().any(|t| n.has_tag_name(*t)))
+        {
+            let tag = sec.tag_name().name();
+            if tag == "default" {
+                // Its main class, as a class of its own (no parent: not the scene's main).
+                let mut d = String::new();
+                for c in sec.children() {
+                    write_prefixed(c, prefix, None, &mut d);
+                }
+                sections.push_str(&format!("<default class=\"{main}\">{d}</default>"));
+                continue;
+            }
+            sections.push_str(&format!("<{tag}>"));
+            for c in sec.children().filter(|c| !c.has_tag_name("model")) {
+                write_prefixed(c, prefix, Some(&main), &mut sections);
+            }
+            sections.push_str(&format!("</{tag}>"));
+        }
+        extra.push((sections, compiler));
+    }
+    out.push_str(&xml[at..close]);
+    for (sections, compiler) in extra {
+        let start = out.len();
+        out.push_str(&sections);
+        scopes.push((start..out.len(), compiler));
+    }
+    out.push_str(&xml[close..]);
+    Ok((out, scopes))
+}
+
+/// Byte ranges of a document (attached models) and the `<compiler>` settings there.
+type Scopes = Vec<(std::ops::Range<usize>, Compiler)>;
+
+/// `<compiler>` settings that differ between a model and the models it attaches.
+#[derive(Debug, Clone)]
+struct Compiler {
+    /// Radians per angle unit.
+    angle: f64,
+    eulerseq: [u8; 3],
+    autolimits: bool,
+    meshdir: PathBuf,
+}
+
+impl Compiler {
+    fn new(dir: Option<&Path>) -> Self {
+        Compiler {
+            angle: std::f64::consts::PI / 180.0, // MJCF angles are in degrees by default
+            eulerseq: *b"xyz",
+            autolimits: true,
+            meshdir: dir.map(Path::to_path_buf).unwrap_or_default(),
+        }
+    }
+
+    /// Apply a `<compiler>` element; `dir` is its file's directory.
+    fn read(&mut self, c: Node, dir: Option<&Path>) -> Result<()> {
+        if let Some(a) = c.attribute("angle") {
+            self.angle = match a {
+                "radian" => 1.0,
+                "degree" => std::f64::consts::PI / 180.0,
+                other => return err(format!("compiler angle '{other}'")),
+            };
+        }
+        if let Some(s) = c.attribute("eulerseq") {
+            let s = s.as_bytes();
+            if s.len() != 3 || !s.iter().all(|c| b"xyzXYZ".contains(c)) {
+                return err("compiler eulerseq must be 3 of x, y, z, X, Y, Z");
+            }
+            self.eulerseq = [s[0], s[1], s[2]];
+        }
+        if let Some(a) = c.attribute("autolimits") {
+            self.autolimits = a == "true";
+        }
+        if let Some(d) = c.attribute("meshdir").or(c.attribute("assetdir")) {
+            self.meshdir = dir.map(|p| p.join(d)).unwrap_or_else(|| d.into());
+        }
+        Ok(())
+    }
+}
+
 /// Replace every `<include file="..."/>` with the contents of that file's `<mujoco>`.
 fn expand_includes(xml: &str, dir: Option<&Path>, depth: usize) -> Result<String> {
     if depth > 10 {
@@ -485,10 +699,6 @@ struct Class<'a> {
 }
 
 struct Builder<'a, 'o> {
-    /// Radians per angle unit.
-    angle: f64,
-    eulerseq: [u8; 3],
-    autolimits: bool,
     /// Fit primitives to meshes by their bounding box instead of their inertia box
     /// (`<compiler fitaabb>`).
     fitaabb: bool,
@@ -498,7 +708,10 @@ struct Builder<'a, 'o> {
     /// How far each body's frame was moved to its joint (`body`): a point given in the
     /// body's MJCF frame is at `point − shift` in ours.
     shifts: Vec<Vec3>,
-    meshdir: PathBuf,
+    /// The model's `<compiler>` settings...
+    compiler: Compiler,
+    /// ...and those of models placed with `<attach>`, by their byte range in the document.
+    scopes: Scopes,
     classes: HashMap<String, Class<'a>>,
     meshes: HashMap<String, MeshAsset>,
     hfields: HashMap<String, Arc<crate::hfield::HField>>,
@@ -533,6 +746,15 @@ struct MeshAsset {
 type GeomMass = (f64, Vec3, Quat, Vec3);
 
 impl<'a> Builder<'a, '_> {
+    /// The `<compiler>` settings that apply to `n`: its attached model's, else the model's.
+    fn at(&self, n: Node<'a, 'a>) -> &Compiler {
+        let p = n.range().start;
+        self.scopes
+            .iter()
+            .find(|(r, _)| r.contains(&p))
+            .map_or(&self.compiler, |(_, c)| c)
+    }
+
     /// Read a `<mesh>` asset (compiled later, when a geom uses it).
     fn mesh_asset(&mut self, m: Node<'a, 'a>) -> Result<()> {
         let class = m.attribute("class").unwrap_or("main");
@@ -594,7 +816,7 @@ impl<'a> Builder<'a, '_> {
         if file.is_none() && vertex.is_empty() {
             return Ok(());
         }
-        let file = file.map(|f| self.meshdir.join(f));
+        let file = file.map(|f| self.at(m).meshdir.join(f));
         self.meshes.insert(
             name,
             MeshAsset {
@@ -627,7 +849,7 @@ impl<'a> Builder<'a, '_> {
                 ));
                 return Ok(());
             }
-            Some(f) => crate::hfield::HField::load_custom(&self.meshdir.join(f))
+            Some(f) => crate::hfield::HField::load_custom(&self.at(h).meshdir.join(f))
                 .map_err(|e| MjcfError(format!("hfield '{name}': {e}")))?,
             None => {
                 let nrow = parse_num(h.attribute("nrow").unwrap_or("0"))? as usize;
@@ -788,18 +1010,21 @@ impl<'a> Builder<'a, '_> {
             if v.len() != 4 {
                 return err(format!("axisangle '{aa}' needs 4 numbers"));
             }
-            return Ok(quat_from_axis_angle([v[0], v[1], v[2]], v[3] * self.angle));
+            return Ok(quat_from_axis_angle(
+                [v[0], v[1], v[2]],
+                v[3] * self.at(el).angle,
+            ));
         }
         if let Some(e) = g("euler") {
             let v = vec3(e)?;
             let mut q = [1.0, 0.0, 0.0, 0.0];
-            for (k, &c) in self.eulerseq.iter().enumerate() {
+            for (k, &c) in self.at(el).eulerseq.iter().enumerate() {
                 let axis = match c.to_ascii_lowercase() {
                     b'x' => [1.0, 0.0, 0.0],
                     b'y' => [0.0, 1.0, 0.0],
                     _ => [0.0, 0.0, 1.0],
                 };
-                let r = quat_from_axis_angle(axis, v[k] * self.angle);
+                let r = quat_from_axis_angle(axis, v[k] * self.at(el).angle);
                 // Lowercase: about the rotating frame's axes; uppercase: about fixed axes.
                 q = if c.is_ascii_lowercase() {
                     quat_mul(q, r)
@@ -857,8 +1082,8 @@ impl<'a> Builder<'a, '_> {
         let mut items = Vec::new();
         self.items(node, class, identity, &mut items)?;
 
-        // Joints. Ours turn about the body origin, so a joint `pos` moves the body frame to
-        // the joint; everything in the body is then given relative to the new origin.
+        // Joints. The body frame moves to the first joint's `pos` (everything in the body is
+        // then given relative to the new origin); other joints keep theirs relative to it.
         let joints: Vec<Node> = node
             .children()
             .filter(|n| n.has_tag_name("joint") || n.has_tag_name("freejoint"))
@@ -872,13 +1097,8 @@ impl<'a> Builder<'a, '_> {
             if kind == JointKind::Free {
                 continue;
             }
-            let p = self.vec(j, class, "pos", [0.0; 3])?;
-            match shift {
-                None => shift = Some(p),
-                Some(s) if s != p => self.warn(format!(
-                    "body '{name}': joints at different positions; all turn about the first one's"
-                )),
-                _ => {}
+            if shift.is_none() {
+                shift = Some(self.vec(j, class, "pos", [0.0; 3])?);
             }
         }
         let shift = shift.unwrap_or([0.0; 3]);
@@ -935,6 +1155,10 @@ impl<'a> Builder<'a, '_> {
 
         for (&j, &kind) in joints.iter().zip(&kinds) {
             self.joint(model, body, j, kind, class, &name)?;
+            if kind != JointKind::Free {
+                let p = self.vec(j, class, "pos", [0.0; 3])?;
+                *model.joints.pos.last_mut().unwrap() = sub(p, shift);
+            }
         }
         if is_free {
             if parent != WORLD || joints.len() > 1 {
@@ -1041,7 +1265,7 @@ impl<'a> Builder<'a, '_> {
         let name = j.attribute("name").unwrap_or(body_name);
         model.set_joint_name(jnt, name);
         let unit = if kind == JointKind::Hinge {
-            self.angle
+            self.at(j).angle
         } else {
             1.0
         };
@@ -1066,7 +1290,7 @@ impl<'a> Builder<'a, '_> {
                 let limited = match self.get(j, class, "actuatorfrclimited") {
                     Some("true") => true,
                     Some("false") => false,
-                    _ => self.autolimits,
+                    _ => self.at(j).autolimits,
                 };
                 let [lo, hi] = <[f64; 2]>::try_from(nums(r)?)
                     .map_err(|_| MjcfError("joint actuatorfrcrange needs 2 numbers".into()))?;
@@ -1090,14 +1314,14 @@ impl<'a> Builder<'a, '_> {
             let limited = match self.get(j, class, "limited") {
                 Some("true") => true,
                 Some("false") => false,
-                _ => self.autolimits,
+                _ => self.at(j).autolimits,
             };
             let [lo, hi] = <[f64; 2]>::try_from(nums(r)?)
                 .map_err(|_| MjcfError(format!("joint '{name}': range needs 2 numbers")))?;
             match kind {
                 _ if !limited || lo >= hi => {}
                 JointKind::Hinge | JointKind::Ball => {
-                    model.set_joint_range(jnt, lo * self.angle, hi * self.angle)
+                    model.set_joint_range(jnt, lo * self.at(j).angle, hi * self.at(j).angle)
                 }
                 _ => model.set_joint_range(jnt, lo, hi),
             }
@@ -1716,7 +1940,7 @@ impl<'a> Builder<'a, '_> {
                 let on = match self.get(el, class, "limited") {
                     Some("true") => true,
                     Some("false") => false,
-                    _ => self.autolimits,
+                    _ => self.at(el).autolimits,
                 };
                 let [lo, hi] = <[f64; 2]>::try_from(nums(r)?)
                     .map_err(|_| MjcfError(format!("tendon '{name}': range needs 2 numbers")))?;
@@ -2011,7 +2235,7 @@ impl<'a> Builder<'a, '_> {
             let on = match self.get(a, class, limited_key) {
                 Some("true") => true,
                 Some("false") => false,
-                _ => self.autolimits,
+                _ => self.at(a).autolimits,
             };
             let v = nums(r)?;
             Ok((on && v.len() == 2 && v[0] < v[1]).then(|| [v[0], v[1]]))

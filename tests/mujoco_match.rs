@@ -323,6 +323,19 @@ fn equality_joint_pos_matches_mujoco() {
     check_contact("equality_joint_pos", 1e-8);
 }
 
+/// `<attach>`: a body of another model file, with its defaults, compiler settings,
+/// tendons, equalities and actuators, under a name prefix.
+#[test]
+fn attach_matches_mujoco() {
+    check_contact("attach", 1e-8);
+}
+
+/// Joints in one body at different positions: each turns about its own anchor.
+#[test]
+fn joints_apart_match_mujoco() {
+    check_contact("joints_apart", 1e-8);
+}
+
 /// Joint `ref`: bodies turn (or slide) by `qpos − ref`, and the model starts at `ref`.
 #[test]
 fn joint_ref_matches_mujoco() {

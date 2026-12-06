@@ -68,6 +68,9 @@ impl GpuBatch {
         if model.actuators.site.iter().any(Option::is_some) {
             return Err("site actuators are CPU only".into());
         }
+        if model.joints.pos.iter().any(|&p| p != [0.0; 3]) {
+            return Err("joints off their body's origin are CPU only".into());
+        }
         if model.joints.reference.iter().any(|&r| r != 0.0) {
             return Err("joint ref is CPU only".into());
         }
