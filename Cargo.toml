@@ -23,6 +23,13 @@ gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 rl = ["dep:burn"]
 # Sandbox control panel (an egui window beside the Rerun viewer).
 gui = ["viz", "dep:eframe"]
+# The simulator app (`gaitkeeper` binary): one window, 3D view drawn with wgpu, egui panels.
+studio = ["dep:eframe", "eframe/wgpu", "dep:bytemuck", "dep:pollster"]
+
+[[bin]]
+name = "gaitkeeper"
+path = "src/main.rs"
+required-features = ["studio"]
 
 [[example]]
 name = "double_pendulum"

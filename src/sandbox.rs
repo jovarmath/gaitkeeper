@@ -118,6 +118,13 @@ impl Sandbox {
         }
     }
 
+    /// Change the model in place (options such as the timestep or the solver), for this
+    /// model and every one rebuilt from it when items are added or removed.
+    pub fn edit_model(&mut self, f: impl Fn(&mut Model)) {
+        f(&mut self.base);
+        f(&mut self.model);
+    }
+
     /// The scene items added so far.
     pub fn items(&self) -> &[String] {
         &self.items

@@ -7,6 +7,8 @@ pub mod data;
 pub mod dynamics;
 pub mod envs;
 pub mod fluid;
+#[cfg(any(feature = "gui", feature = "studio"))]
+pub mod forms;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hfield;
@@ -26,6 +28,8 @@ pub mod rl;
 pub mod sandbox;
 pub mod scene;
 pub mod sensor;
+#[cfg(feature = "studio")]
+pub mod studio;
 pub mod tasks;
 pub mod tendon;
 pub mod urdf;
