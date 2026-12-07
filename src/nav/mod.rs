@@ -2,6 +2,7 @@
 //!
 //! - `noise`: Gazebo's sensor noise (white noise, bias, wandering bias, quantization).
 //! - `lidar`: 2D and 3D lidars, rolling scans with motion distortion, point clouds.
+//! - `gnss`: GNSS (Gazebo's NavSat) on a geodetic origin, with a sky that buildings block.
 //! - `drive`: a differential-drive robot, Gazebo's `DiffDrive` controller, wheel
 //!   odometry, an IMU.
 //! - `map`: occupancy grids (ROS's), worlds from maps and mazes, ground-truth maps, map
@@ -13,6 +14,7 @@
 
 pub mod drive;
 pub mod export;
+pub mod gnss;
 pub mod lidar;
 pub mod map;
 pub mod noise;

@@ -10,6 +10,7 @@ on, in Gazebo's and ROS's conventions:
 | `gpu_lidar` / `ray` sensor | `nav::lidar` (2D and 3D, intensity, rolling scans) |
 | `<noise type="gaussian">` | `nav::noise::Noise` (same fields) |
 | `imu` sensor | `nav::drive::ImuSensor` |
+| `navsat` sensor, `<spherical_coordinates>` | `nav::gnss` (plus satellites that buildings hide) |
 | `DiffDrive` system, `cmd_vel` | `nav::drive::DiffDrive` |
 | odometry from wheel joints | `nav::drive::WheelOdometry` |
 | pose publisher (ground truth) | `nav::ground_truth` |
@@ -154,6 +155,40 @@ tested against the exact answer.
 dynamic_bias_stddev, dynamic_bias_correlation_time, precision }`, the same fields as SDF's
 `<noise>`. The bias is drawn once per sensor with a random sign. The dynamic bias wanders
 as a Gauss–Markov process, and `precision` quantizes readings. A seed makes it repeatable.
+
+## GNSS
+
+`nav::gnss` is Gazebo's NavSat sensor. A `Geodetic` origin (latitude, longitude,
+elevation and heading, as SDF's `<spherical_coordinates>`) places the world on the WGS-84
+ellipsoid. The receiver then reports latitude, longitude, altitude and an east-north-up
+velocity, with noise in metres:
+
+```rust
+use gaitkeeper::prelude::*;
+use gaitkeeper::nav::drive::{DiffDriveDesc, add_diff_drive};
+use gaitkeeper::nav::gnss::{Fix, Geodetic, NavSat, NavSatSensor};
+
+let mut model = Model::new(0.002);
+model.ground = Some(Default::default());
+let robot = add_diff_drive(&mut model, "bot", [0.0, 0.0], 0.0, &DiffDriveDesc::default());
+let mut data = Data::new(&model);
+let origin = Geodetic::new(47.3769, 8.5417, 408.0, 0.0); // x east, y north
+let mut gps = NavSatSensor::new(NavSat::consumer(robot.imu_site, origin, 1), 1);
+step(&model, &mut data);
+let fix = gps.update(&model, &mut data).unwrap();
+assert_eq!(fix.fix, Fix::Fix);
+let where_it_thinks = origin.to_local(fix.latitude, fix.longitude, fix.altitude);
+# let _ = where_it_thinks;
+```
+
+Gazebo's receiver always has a perfect sky; this one does not. It tracks a constellation
+of satellites (`nav::gnss::sky`), and any satellite whose line of sight the world blocks is
+lost. Its errors scale with the dilution of precision (DOP) of the satellites still in
+view, and with fewer than four there is no fix. Under a roof the fix is gone. Beside a
+30 m wall, half the sky is hidden and the horizontal error grows threefold, as in a city
+street. `NavSat::consumer` errors wander slowly (most GNSS error is slow) and
+`NavSat::rtk` is accurate to centimetres. Multipath (signals bouncing off buildings) is
+not modelled.
 
 ## Scoring
 
