@@ -90,6 +90,8 @@ pub fn cast(
         }
         let shape = match gm.shape[g] {
             GeomShape::Box { half } => RayShape::Box(half),
+            // Finite where its size says so, as MuJoCo's ray casting.
+            GeomShape::Plane { half } => RayShape::Plane { half },
             GeomShape::Sphere { radius } => RayShape::Sphere(radius),
             GeomShape::Capsule {
                 radius,

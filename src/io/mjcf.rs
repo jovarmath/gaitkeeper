@@ -1722,6 +1722,7 @@ impl<'a> Builder<'a, '_> {
                 "box" => Some(GeomShape::Box {
                     half: [s(0), s(1), s(2)],
                 }),
+                "plane" => Some(GeomShape::Plane { half: [s(0), s(1)] }),
                 "capsule" => Some(GeomShape::Capsule {
                     radius: r,
                     half_length: half,
@@ -1752,6 +1753,17 @@ impl<'a> Builder<'a, '_> {
                 self.warn("heightfields only collide with the constraint solver".into());
             }
             match (ty, exact) {
+                ("plane", Some(shape)) => {
+                    // As MuJoCo: only where nothing moves it by forces (static or mocap).
+                    if model.body_last_dof(body).is_some() {
+                        return err(format!(
+                            "a plane can only be on a body that does not move (body '{}')",
+                            model.bodies.name[body]
+                        ));
+                    }
+                    // Penalty spheres touch it too.
+                    model.add_geom(body, pos, quat, shape, UsedBy::Both);
+                }
                 ("hfield", Some(shape)) => {
                     model.add_geom(body, pos, quat, shape, UsedBy::Constraint);
                 }
@@ -1860,8 +1872,11 @@ impl<'a> Builder<'a, '_> {
         let ty = self.get(g, class, "type").unwrap_or("sphere");
         if ty == "plane" {
             let (_, pos, quat) = self.geom_frame(g, class, [0.0; 3])?;
-            if quat_rotate(quat, [0.0, 0.0, 1.0])[2] < 1.0 - 1e-9 {
-                self.warn("tilted ground planes are not supported: using a flat one".into());
+            // The first level plane is the floor (`model.ground`: also the penalty solver's
+            // fast path); tilted ones and any others are plane geoms.
+            let level = quat_rotate(quat, [0.0, 0.0, 1.0])[2] >= 1.0 - 1e-12;
+            if !level || model.ground.is_some() {
+                return self.geom(model, WORLD, g, class, [0.0; 3], false, false);
             }
             let mut ground = self.opts.contact;
             ground.height = pos[2];

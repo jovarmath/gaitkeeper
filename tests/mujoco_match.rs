@@ -855,3 +855,39 @@ fn transition_derivatives_match_mujoco() {
         assert!(worst.iter().all(|&w| w < 1e-6), "{name} differs: {worst:?}");
     }
 }
+
+/// Tilted planes: a 20° ramp, a vertical wall and a plane on a mocap body, besides the level
+/// floor, with a box, sphere, cylinder, capsule and ellipsoid on them.
+#[test]
+fn tilted_planes_match_mujoco() {
+    check_contact("planes", 1e-8);
+}
+
+/// Rays (rangefinders) against the planes scene: MuJoCo's `mj_ray` distances from five
+/// points (straight down onto the ramp, sideways into the wall, onto the tray, the floor).
+#[test]
+fn rays_hit_tilted_planes_as_mujoco() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    let model = load_mjcf_file(format!("{dir}planes.xml"), &MjcfOptions::default())
+        .unwrap()
+        .model;
+    let mut data = Data::new(&model);
+    forward(&model, &mut data);
+    let rays: [([f64; 3], [f64; 3], f64); 5] = [
+        ([0.3, 0.1, 2.0], [0.0, 0.0, -1.0], 1.8091910702798606),
+        ([-0.5, -0.8, 1.0], [-1.0, 0.0, -0.2], 0.7138627319029901),
+        ([2.1, 0.2, 1.0], [0.0, 0.1, -1.0], 0.7552319875838036),
+        ([0.9, -2.0, 0.5], [0.0, 0.0, -1.0], 0.5),
+        ([-0.6, 0.5, 0.2], [-1.0, 0.1, 0.0], 0.6029925372672533),
+    ];
+    for (p, v, want) in rays {
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let v = v.map(|x| x / n);
+        let hit = gaitkeeper::physics::ray::cast(&model, &data, p, v, None).unwrap();
+        assert!(
+            (hit.dist - want).abs() < 1e-12,
+            "{p:?}: {} vs {want}",
+            hit.dist
+        );
+    }
+}

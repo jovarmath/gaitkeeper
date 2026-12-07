@@ -99,7 +99,7 @@ pub fn semiaxes(shape: &GeomShape) -> Vec3 {
         GeomShape::Ellipsoid { radii } => *radii,
         GeomShape::Box { half } => *half,
         GeomShape::Mesh(m) => m.box_half,
-        GeomShape::Heightfield { .. } | GeomShape::HField(_) => [0.0; 3],
+        GeomShape::Heightfield { .. } | GeomShape::HField(_) | GeomShape::Plane { .. } => [0.0; 3],
     }
 }
 

@@ -91,6 +91,14 @@ impl GpuBatch {
         if model.nmocap() > 0 {
             return Err("mocap bodies are CPU only".into());
         }
+        if model
+            .geoms
+            .shape
+            .iter()
+            .any(|g| matches!(g, crate::physics::model::GeomShape::Plane { .. }))
+        {
+            return Err("tilted planes are CPU only (the level ground works)".into());
+        }
         if model.fluid.is_on() {
             return Err("fluid forces are CPU only".into());
         }

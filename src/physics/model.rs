@@ -513,6 +513,13 @@ impl Default for GroundContact {
 /// cylinders are for the constraint solver (`UsedBy::Constraint`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeomShape {
+    /// An infinite plane through the geom frame's origin, its normal along the local z axis:
+    /// a tilted floor, a ramp, a wall. `half` is only how much of it to draw (0: a lot).
+    /// Only on bodies that do not move by forces (the world, or a mocap body), as in MuJoCo.
+    /// (`Model::ground` is the plain level floor.)
+    Plane {
+        half: [f64; 2],
+    },
     /// A box with these half sizes, centred on the geom frame.
     Box {
         half: [f64; 3],
@@ -1364,6 +1371,7 @@ impl Model {
             }
             GeomShape::Heightfield { .. } => panic!("use add_heightfield"),
             GeomShape::HField(_) => panic!("a heightfield is not a solid shape: use add_geom"),
+            GeomShape::Plane { .. } => panic!("a plane is not a solid shape: use add_geom"),
             GeomShape::Mesh(ref m) => {
                 // Corner points of its bounding box.
                 let a = m.aamm;

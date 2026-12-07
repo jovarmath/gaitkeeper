@@ -1,0 +1,42 @@
+<!-- Tilted planes (reference: scripts/mujoco_reference.py with contacts on): a level floor, a 20° ramp, a
+     vertical wall, and a tilted plane on a (still) mocap body, with shapes sliding and
+     rolling on them. -->
+<mujoco model="planes">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 0.1"/>
+    <geom name="ramp" type="plane" size="1 1 0.1" pos="0 0 0.3" euler="0 20 0"/>
+    <geom name="wall" type="plane" size="1 1 0.1" pos="-1.2 0 0" zaxis="1 0 0"/>
+    <body name="tray" mocap="true" pos="2 0 0.2" euler="10 0 0">
+      <geom name="tray_top" type="plane" size="0.5 0.5 0.1"/>
+    </body>
+    <body name="box" pos="0.2 0 0.7" euler="0 20 0">
+      <freejoint/>
+      <geom type="box" size="0.08 0.06 0.05" mass="1" friction="0.3"/>
+    </body>
+    <body name="ball" pos="-0.2 0.3 0.6">
+      <freejoint/>
+      <geom type="sphere" size="0.07" mass="0.5"/>
+    </body>
+    <body name="can" pos="0.1 -0.3 0.7" euler="90 0 0">
+      <freejoint/>
+      <geom type="cylinder" size="0.05 0.08" mass="0.4"/>
+    </body>
+    <body name="pill" pos="-0.8 0 0.3" euler="0 30 0">
+      <freejoint/>
+      <geom type="capsule" size="0.04 0.1" mass="0.3"/>
+    </body>
+    <body name="egg" pos="2 0.1 0.5">
+      <freejoint/>
+      <geom type="ellipsoid" size="0.06 0.05 0.04" mass="0.2"/>
+    </body>
+    <body name="leaner" pos="-1.14 -0.4 0.8">
+      <freejoint/>
+      <geom type="sphere" size="0.07" mass="0.5"/>
+    </body>
+    <body name="far" pos="1.5 -1.5 0.3">
+      <freejoint/>
+      <geom type="box" size="0.05 0.05 0.05" mass="0.5"/>
+    </body>
+  </worldbody>
+</mujoco>

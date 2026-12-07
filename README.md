@@ -297,6 +297,13 @@ The **world** they can touch:
   parts touch each other only with `model.self_collision = true` (never parent and child;
   MJCF models turn it on, as MuJoCo does, filtered by `contype`/`conaffinity`).
 
+### Tilted planes
+
+The first level `<geom type="plane">` is the ground (`model.ground`). Tilted planes and any
+others (a ramp, a wall, a plane on a mocap body) are plane geoms, `GeomShape::Plane`, for
+both solvers and for rays: infinite for contacts, finite for rays where they have a size
+(as MuJoCo). `tests/fixtures/planes.xml` matches MuJoCo to 2e-13.
+
 ### Two contact solvers
 
 `model.solver` picks how contacts and joint limits push back:

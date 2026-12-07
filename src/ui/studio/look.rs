@@ -201,6 +201,22 @@ pub fn parts(
         let (pos, quat) = (gm.pos[g], gm.quat[g]);
         let shape = match &gm.shape[g] {
             GeomShape::Box { half } => Some((cube, half.map(|x| x as f32))),
+            GeomShape::Plane { half } => {
+                // A thin slab just behind the surface (20 m across if no size is given).
+                let h = half.map(|x| if x > 0.0 { x as f32 } else { 10.0 });
+                let t = 0.002;
+                let n = crate::math::quat_rotate(quat, [0.0, 0.0, -t]);
+                out.push(part(
+                    b,
+                    std::array::from_fn(|k| pos[k] + n[k]),
+                    quat,
+                    [h[0], h[1], t as f32],
+                    cube,
+                    [0.55, 0.6, 0.65, 1.0],
+                    Layer::Look,
+                ));
+                continue;
+            }
             GeomShape::Sphere { radius } => Some((sphere, [*radius as f32; 3])),
             GeomShape::Ellipsoid { radii } => Some((sphere, radii.map(|x| x as f32))),
             GeomShape::Cylinder {

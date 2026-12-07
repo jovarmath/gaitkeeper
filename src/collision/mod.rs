@@ -85,6 +85,13 @@ pub fn sphere_plane(center: Vec3, r: f64, height: f64) -> Option<Hit> {
     (depth > 0.0).then_some(([center[0], center[1], height], [0.0, 0.0, 1.0], depth))
 }
 
+/// Sphere against the plane through `pos` with unit normal `n` (its front side).
+pub fn sphere_tilted_plane(center: Vec3, r: f64, pos: Vec3, n: Vec3) -> Option<Hit> {
+    let dist = dot(sub(center, pos), n);
+    let depth = r - dist;
+    (depth > 0.0).then(|| (sub(center, scale(n, dist)), n, depth))
+}
+
 /// Sphere against a box at `pos`, rotated by `quat`, with half sizes `half`.
 pub fn sphere_box(center: Vec3, r: f64, pos: Vec3, quat: [f64; 4], half: Vec3) -> Option<Hit> {
     let inv = [quat[0], -quat[1], -quat[2], -quat[3]];
@@ -289,6 +296,9 @@ pub fn sphere_contacts(model: &Model, data: &Data, s: usize, mut f: impl FnMut(C
         let r = r + m;
         let hit = match &gm.shape[g] {
             GeomShape::Box { half } => sphere_box(center, r, pos, quat, *half),
+            GeomShape::Plane { .. } => {
+                sphere_tilted_plane(center, r, pos, quat_rotate(quat, [0.0, 0.0, 1.0]))
+            }
             GeomShape::Heightfield {
                 nx,
                 ny,
@@ -380,6 +390,7 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
         let (pos, quat) = geom_pose(model, data, g);
         let (kind, size) = match gm.shape[g] {
             GeomShape::Box { half } => (Kind::Box, half),
+            GeomShape::Plane { .. } => (Kind::Plane, [0.0; 3]),
             GeomShape::Sphere { radius } => (Kind::Sphere, [radius, 0.0, 0.0]),
             GeomShape::Capsule {
                 radius,
@@ -659,6 +670,8 @@ fn collide_shapes(
                 });
             }
         }
+        // A heightfield and a plane never touch (as in MuJoCo).
+        (None, Some(p)) | (Some(p), None) if p.kind == Kind::Plane => {}
         (None, Some(p)) => heightfield_points(model, data, a, b, p, margin, gap, out),
         (Some(p), None) => heightfield_points(model, data, b, a, p, margin, gap, out),
         (None, None) => {}
@@ -1046,5 +1059,45 @@ mod tests {
                 .unwrap();
         assert!(n[0] < 0.0 && n[2] > 0.8);
         assert!(d > 0.0 && d < 0.1);
+    }
+
+    #[test]
+    fn penalty_balls_rest_on_a_tilted_plane() {
+        use crate::physics::model::{GeomShape, UsedBy};
+        // A 15° slope (normal tilted about y), very grippy: the ball settles on it and stays.
+        let mut model = Model::new(5e-4);
+        let a = 15f64.to_radians();
+        let q = [(a / 2.0).cos(), 0.0, (a / 2.0).sin(), 0.0];
+        let shape = GeomShape::Plane { half: [1.0; 2] };
+        model.add_geom(WORLD, [0.0; 3], q, shape, UsedBy::Both);
+        let ball = model.add_body(
+            "ball",
+            WORLD,
+            crate::BodyDesc {
+                mass: 1.0,
+                inertia: [4e-3; 3],
+                ..Default::default()
+            },
+        );
+        model.add_joint(ball, crate::JointKind::Free, [0.0, 0.0, 1.0]);
+        model.add_sphere(ball, [0.0; 3], 0.1);
+        model.qpos0[2] = 0.3;
+        model.dof_damping[3..6].fill(0.05); // rolling resistance, so it stops
+        let mut data = crate::Data::new(&model);
+        for _ in 0..8000 {
+            crate::step(&model, &mut data);
+        }
+        let n = quat_rotate(q, [0.0, 0.0, 1.0]);
+        let height = dot([data.qpos[0], data.qpos[1], data.qpos[2]], n);
+        assert!(
+            height > 0.09 && height < 0.1,
+            "centre {height} m off the slope"
+        );
+        assert!(
+            data.contacts
+                .iter()
+                .all(|c| c.contact.pair[0] == Collider::Geom(0))
+        );
+        assert!(!data.contacts.is_empty());
     }
 }
