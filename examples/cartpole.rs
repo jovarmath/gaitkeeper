@@ -2,21 +2,22 @@
 //!
 //! 1. The robot comes from a URDF file (`assets/cartpole.urdf`).
 //! 2. `Balance` is the task: what the policy sees, what it controls, what it is rewarded for.
-//! 3. PPO trains it (about a minute), then it plays in Rerun.
+//! 3. PPO trains it (about a minute), then the policy balances it in the gaitkeeper app.
 //!
-//!   cargo run --release --example cartpole --features rl,viz
-//!   cargo run --release --example cartpole --features rl,viz -- --iters 200 --save cartpole.rrd
-//!   cargo run --release --example cartpole --features rl,viz -- --play-only
-//!   cargo run --release --example cartpole --features rl,viz -- --play-only --push 1.5
+//!   cargo run --release --example cartpole --features rl,studio
+//!   cargo run --release --example cartpole --features rl,studio -- --iters 200
+//!   cargo run --release --example cartpole --features rl,studio -- --play-only
 //!
-//! Playback runs in real time until you stop it (Ctrl+C), giving the pole a shove every few
-//! seconds (`--push` = kick in rad/s, 0 = none). With `--save`, it records `--seconds` (30).
+//! In the app, shove the pole with Ctrl+drag and watch the policy catch it; tick "plots" for
+//! the pole angle over time, untick "driven by" to take the controls yourself.
 
 use burn::prelude::Device;
 use gaitkeeper::io::urdf::{Actuation, UrdfOptions, load_urdf_file};
 use gaitkeeper::train::envs::{Ctx, Outcome, Rng, Task, VecEnv};
+use gaitkeeper::train::policy::TaskPolicy;
 use gaitkeeper::train::rl::{Ppo, PpoConfig, train};
-use gaitkeeper::ui::viz::Viewer;
+use gaitkeeper::ui::studio::{self, Start};
+use gaitkeeper::world::sandbox::Sandbox;
 use gaitkeeper::{CpuBatch, Model};
 
 // ---------------------------------------------------------------------------
@@ -168,71 +169,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         train(&mut ppo, &mut env, iters, out)?;
     }
 
-    // Watch one copy: in real time until stopped, or record a fixed time with --save.
-    let save = get("--save");
-    let seconds: f64 = get("--seconds")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30.0);
-    let push: f64 = get("--push").and_then(|v| v.parse().ok()).unwrap_or(2.0);
-    let viewer = match &save {
-        Some(path) => Viewer::save(&model, path)?,
-        None => Viewer::spawn(&model).unwrap_or_else(|e| {
-            eprintln!("{e}\n\nOr skip the live viewer: add `--save out.rrd` and open it later.");
-            std::process::exit(1);
-        }),
-    };
+    // Watch it in the app: the trained policy balances the pole. Shove it: Ctrl+drag the
+    // pole (or the cart). Tick "plots" for the pole angle over time.
     let task = Balance {
-        max_steps: u32::MAX, // one endless episode (restarts only if it falls)
+        max_steps: u32::MAX,
         ..Balance::new(&model)
     };
-    let pole = task.pole;
-    let mut env = VecEnv::new(CpuBatch::new(model.clone(), 1), task, 42);
-    env.reset(&[0]);
+    let env = VecEnv::new(CpuBatch::new(model.clone(), 1), Balance::new(&model), 42);
     let ppo = Ppo::load(ppo_cfg, &env, Device::flex(), out)?;
-    let dt = env.control_dt();
-    let push_every = (3.0 / dt) as usize;
-    let start = std::time::Instant::now();
-    let live = save.is_none();
-    println!(
-        "balancing{}; push = {push} rad/s every 3 s",
-        if live { " live, Ctrl+C to stop" } else { "" }
-    );
-    let (mut worst, mut falls) = (0.0f32, 0);
-    let mut i = 0usize;
-    while live || (i as f64) * dt < seconds {
-        // A shove: suddenly spin the pole, alternating left and right.
-        if push > 0.0 && i > 0 && i.is_multiple_of(push_every) {
-            let dir = if (i / push_every).is_multiple_of(2) {
-                1.0
-            } else {
-                -1.0
-            };
-            env.sim.envs[0].qvel[pole] += dir * push;
-        }
-        let r = env.step(&ppo.act_deterministic(&env.obs));
-        worst = worst.max(r.info[0]);
-        if r.terminated[0] {
-            falls += 1;
-            println!("t = {:.1} s: fell over, restarting", i as f64 * dt);
-        }
-        let mut data = env.data(0).clone();
-        data.time = i as f64 * dt;
-        viewer.log(&model, &data)?;
-        i += 1;
-        if live {
-            // Keep pace with the clock, so what you see is real speed.
-            let ahead = i as f64 * dt - start.elapsed().as_secs_f64();
-            if ahead > 0.0 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(ahead));
-            }
-            if i.is_multiple_of((10.0 / dt) as usize) {
-                println!(
-                    "t = {:.0} s: {falls} falls, largest tilt {worst:.1}°",
-                    i as f64 * dt
-                );
-            }
-        }
-    }
-    println!("{seconds} s of balancing: {falls} falls, largest tilt {worst:.1}°");
+    let mut sandbox = Sandbox::new(model);
+    sandbox.set_controller(Box::new(TaskPolicy::new(task, ppo.policy())?));
+    studio::run(Start {
+        sandbox,
+        title: "cartpole".into(),
+        ctrl0: None,
+    })?;
     Ok(())
 }

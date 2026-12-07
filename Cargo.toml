@@ -33,11 +33,11 @@ required-features = ["studio"]
 
 [[example]]
 name = "double_pendulum"
-required-features = ["viz"]
+required-features = ["studio"]
 
 [[example]]
 name = "quadruped"
-required-features = ["viz"]
+required-features = ["studio"]
 
 [[example]]
 name = "train"
@@ -45,15 +45,14 @@ required-features = ["rl", "gpu"]
 
 [[example]]
 name = "cartpole"
-required-features = ["rl", "viz"]
+required-features = ["rl", "studio"]
 
 [[example]]
 name = "robot"
-required-features = ["viz"]
 
 [[example]]
 name = "play"
-required-features = ["rl", "viz"]
+required-features = ["rl", "studio"]
 
 [[example]]
 name = "export"

@@ -35,25 +35,24 @@ cargo run --release --example run_robot             # a quadruped trots with its
 cargo run --release --example run_robot --features studio   # ... and in the gaitkeeper app
 cargo run --release --example bench --features gpu
 
-# Visualization (install the viewer once: cargo install rerun-cli --version 0.45.0 --locked)
-cargo run --release --example double_pendulum --features viz
-cargo run --release --example double_pendulum --features viz -- --save out.rrd
-cargo run --release --example quadruped --features viz        # drop, stand, trot
+# In the gaitkeeper app (plots, rewind, contact forces, a command line)
+cargo run --release --example double_pendulum --features studio
+cargo run --release --example quadruped --features studio      # drop, stand, trot
 
 # A real robot (Unitree Go2, from its URDF with meshes) in a world with stairs, a ramp,
-# rough ground and objects, live in real time
+# rough ground and objects, trotting where you steer it
 ./scripts/fetch_go2.sh                                          # once: download meshes (26 MB)
-cargo run --release --example robot --features viz
-cargo run --release --example robot --features viz -- --urdf path/to/any_robot.urdf
+cargo run --release --example robot --features studio
+cargo run --release --example robot -- --seconds 15 --at "5 left"   # no window: printed
 
-# Change the world: your own scene file, or an empty floor plus items (see "Scenes" below)
-cargo run --release --example robot --features viz -- --world assets/scenes/playground.scene
-cargo run --release --example robot --features viz -- --world empty \
+# Any robot file in the app; change the world (see "Scenes" below)
+cargo run --release --features studio -- path/to/any_robot.urdf --world playground
+cargo run --release --features studio -- assets/robots/go2_description/urdf/go2_description.urdf \
     --add "stairs at=1,0 steps=8 rise=0.05" --add "ball pos=0,0,1.2 radius=0.15 mass=2"
 
-# The same, with a MuJoCo Menagerie model (MJCF)
+# A MuJoCo Menagerie model (MJCF)
 ./scripts/fetch_menagerie.sh unitree_go2                        # once
-cargo run --release --example robot --features viz -- --mjcf assets/menagerie/unitree_go2/scene.xml
+cargo run --release --features studio -- assets/menagerie/unitree_go2/scene.xml
 ```
 
 ## Your own robot and task
@@ -62,7 +61,7 @@ cargo run --release --example robot --features viz -- --mjcf assets/menagerie/un
 one file (trains in under a minute).
 
 ```bash
-cargo run --release --example cartpole --features rl,viz
+cargo run --release --example cartpole --features rl,studio
 ```
 
 **1. The robot.** From a URDF file:
@@ -120,7 +119,7 @@ policy is actually optimizing.
 # Train (physics + networks on the GPU). Progress in the terminal and policies/trot.csv.
 cargo run --release --example train --features rl,gpu -- --envs 4096 --iters 1000 --out policies/trot
 # Watch it, plus a gait report (time on the ground per foot)
-cargo run --release --example play --features rl,viz -- --policy policies/trot
+cargo run --release --example play --features rl,studio -- --policy policies/trot
 ```
 
 The policy outputs 12 joint-angle offsets at 50 Hz; position servos in the simulator
@@ -152,7 +151,7 @@ model.add_tendon_position_actuator(t, 40.0, 1.0, 100.0); // ctrl: target length
 ```
 
 `data.ten_length`, `ten_velocity` and `ten_j` (`∂L/∂q`) hold the result, and `ten_path` the
-string's path (drawn in the Rerun viewer). Lengths, Jacobians and wrapping are MuJoCo's
+string's path (drawn in the app). Lengths, Jacobians and wrapping are MuJoCo's
 (`mj_tendon`, `mju_wrap`) and match it to rounding error. Friction and limits need the
 constraint solver; springs, damping and actuators work with either. Not yet: tendon
 armature, several wrapping geoms in a row (MuJoCo's wrap chains) and spools. Tendons run on
@@ -294,41 +293,37 @@ about `model.limit_timeconst` (0.02 s) for any robot.
 ## Changing the world while it runs
 
 ```bash
-cargo run --release --example robot --features viz            # type commands in the terminal
-cargo run --release --example robot --features gui -- --gui   # plus a control panel
+cargo run --release --example robot --features studio
 ```
 
-In the terminal, type `help`. Any scene item adds it (`ball pos=0,0,2 radius=0.2`); also
+The app has forms for every kind of item, a throw button with speed/size/mass sliders, the
+list of what was added with remove buttons, and save/load. Under Messages, a command line
+takes the same as text: `help`; any scene item adds it (`ball pos=0,0,2 radius=0.2`); also
 `throw speed=8`, `list`, `remove ball1`, `clear`, `pause`, `play`, `reset`,
 `save my.scene` (to start from it next time with `--world my.scene`) and `load my.scene`.
 
-The `--gui` panel is a separate window, next to Rerun's: forms for every kind of item, a
-throw button with speed/size/mass sliders, the list of what was added with remove buttons,
-and save/load. Rerun itself is not modified: it can only display, so the panel sends text
-commands to the simulation, which logs the changes to Rerun.
-
 Underneath it is `sandbox::Sandbox` (no extra dependencies): the robot plus a list of scene
 items. A change rebuilds the model and carries every body's position and velocity over by
-name, so nothing jumps; the viewer re-sends only what changed. Drive it from your own code
-with `sb.command("...")`.
+name, so nothing jumps. Drive it from your own code with `sb.command("...")`, or at a set
+time with `sb.at(5.0, "...")`.
 
 ### Walking
 
 ```bash
-cargo run --release --example robot --features gui -- --gui --walk
-cargo run --release --example robot --features viz -- --walk --at "5 left" --at "9 straight" --save tour.rrd
+cargo run --release --example robot --features studio -- --walk --at "5 left" --at "9 straight"
+cargo run --release --features studio -- any_quadruped.urdf --walk     # any Unitree-named robot
 ```
 
-Four-legged robots with Unitree joint names (the Go2) trot: `walk [speed]`, `stop`, `left`,
-`right`, `straight` (or the Robot buttons in the panel; `--at "TIME COMMAND"` runs a command at
-a set simulated time). It is a hand-made open-loop trot (diagonal legs together, knee bent to
-lift the swinging foot) that holds its heading with the IMU. About 0.4 m/s on flat ground and
+Four-legged robots with Unitree joint names (the Go2, the built-in quadruped) trot:
+`walk [speed]`, `stop`, `left`, `right`, `straight` (or the Drive buttons in the app;
+`--at "TIME COMMAND"` runs a command at a set simulated time). It is `world::trot::Trot`, a
+hand-made open-loop trot (diagonal legs together, knee bent to lift the swinging foot) that
+holds its heading from the base's orientation. About 0.4 m/s on flat ground and
 it steers; it does **not** reliably handle obstacles: 6 cm stairs and walking into crates trip
 it, and whether it gets up an 11° ramp depends on small details. That needs feedback from the
 legs or a trained policy (see the RL section).
 
-If it falls over, the example notices (its IMU's up axis tips past ~70°), stops walking and,
-after 1.5 s, puts it back on its feet where it lies (`upright`, or 🙃 Stand up in the panel).
+If it falls over, type `upright` to put it back on its feet where it lies (or Reset).
 
 ## Sensors
 

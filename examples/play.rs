@@ -1,14 +1,16 @@
-//! Watch a trained quadruped policy in Rerun, and measure its gait.
+//! Watch a trained quadruped policy in the gaitkeeper app, after a report on its gait.
 //!
-//!   cargo run --release --example play --features rl,viz -- --policy policies/trot
-//!   cargo run --release --example play --features rl,viz -- --policy policies/trot --save trot.rrd
+//!   cargo run --release --example play --features rl,studio -- --policy policies/trot
+//!   cargo run --release --example play --features rl,studio -- --policy policies/trot --report-only
 
 use burn::prelude::Device;
+use gaitkeeper::CpuBatch;
 use gaitkeeper::train::envs::VecEnv;
+use gaitkeeper::train::policy::TaskPolicy;
 use gaitkeeper::train::rl::{Ppo, PpoConfig};
 use gaitkeeper::train::tasks::walk::{QuadrupedWalk, duty_factors};
-use gaitkeeper::ui::viz::Viewer;
-use gaitkeeper::{CpuBatch, forward};
+use gaitkeeper::ui::studio::{self, Start};
+use gaitkeeper::world::sandbox::Sandbox;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -21,23 +23,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = get("--policy").unwrap_or("policies/trot".into());
 
     // One env on the CPU; a long episode so it keeps walking.
-    let task = QuadrupedWalk {
+    let task = || QuadrupedWalk {
         max_episode_steps: 100_000,
         ..Default::default()
     };
-    let model = task.model();
-    let mut env = VecEnv::new(CpuBatch::new(model.clone(), 1), task, 1);
+    let model = task().model();
+    let mut env = VecEnv::new(CpuBatch::new(model.clone(), 1), task(), 1);
     env.reset(&[0]);
     let ppo = Ppo::load(PpoConfig::default(), &env, Device::flex(), &policy)?;
 
-    let viewer = match get("--save") {
-        Some(path) => Viewer::save(&model, &path)?,
-        None => Viewer::spawn(&model).unwrap_or_else(|e| {
-            eprintln!("{e}\n\nOr skip the live viewer: add `--save out.rrd` and open it later.");
-            std::process::exit(1);
-        }),
-    };
-
+    // ---- The report: 20 s of walking, measured ----
     let seconds = 20.0;
     let dt = env.control_dt();
     let (mut distance, mut states, mut gait) = (0.0, Vec::new(), (0.0, 0));
@@ -54,10 +49,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if i >= 100 {
             states.push(env.data(0).clone()); // skip the start-up for the gait report
         }
-        let mut data = env.data(0).clone();
-        forward(&model, &mut data); // contact forces too, for the arrows
-        data.time = i as f64 * dt;
-        viewer.log(&model, &data)?;
     }
     println!(
         "walked {distance:.1} m in {seconds} s ({:.2} m/s)",
@@ -75,5 +66,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "feet following the gait clock: {:.0}%",
         100.0 * gait.0 / gait.1.max(1) as f64
     );
+    if args.iter().any(|a| a == "--report-only") {
+        return Ok(());
+    }
+
+    // ---- Watch it: the policy drives the robot in the app ----
+    let mut sandbox = Sandbox::new(model);
+    sandbox.set_controller(Box::new(TaskPolicy::new(task(), ppo.policy())?));
+    studio::run(Start {
+        sandbox,
+        title: format!("policy {policy}"),
+        ctrl0: None,
+    })?;
     Ok(())
 }

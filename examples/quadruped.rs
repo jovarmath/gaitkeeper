@@ -1,11 +1,13 @@
-//! A quadruped drops onto the ground, stands, then trots with an open-loop gait.
+//! A quadruped drops onto the ground, stands, then trots with an open-loop gait, in the
+//! gaitkeeper app. Also the template for your own controller: implement `Controller` (how
+//! often to decide, and what to command), give it to the sandbox, open the app.
 //!
-//!   cargo run --release --example quadruped --features viz
-//!   cargo run --release --example quadruped --features viz -- --save quadruped.rrd
+//!   cargo run --release --example quadruped --features studio
 
 use gaitkeeper::models::{QUADRUPED_STAND, quadruped};
-use gaitkeeper::ui::viz::Viewer;
-use gaitkeeper::{Data, forward, step};
+use gaitkeeper::ui::studio::{self, Start};
+use gaitkeeper::world::sandbox::{Controller, Drive, Sandbox};
+use gaitkeeper::{Data, Model};
 use std::f64::consts::PI;
 
 /// Trot: steps per second, hip swing amplitude (rad), extra knee bend while swinging (rad).
@@ -34,42 +36,28 @@ fn gait_targets(t: f64) -> [f64; 12] {
     target
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = quadruped(2e-4);
-    let mut data = Data::new(&model);
+/// The gait as a controller: every physics step, the leg servos get the gait's targets.
+struct TimedTrot;
 
-    let args: Vec<String> = std::env::args().collect();
-    let viewer = match args.iter().position(|a| a == "--save") {
-        Some(i) => Viewer::save(&model, args.get(i + 1).map_or("quadruped.rrd", |s| s))?,
-        None => Viewer::spawn(&model).unwrap_or_else(|e| {
-            eprintln!("{e}\n\nOr skip the live viewer: add `-- --save out.rrd` and open it later.");
-            std::process::exit(1);
-        }),
-    };
-
-    let duration = 8.0;
-    let log_every = (1.0 / 60.0 / model.timestep).round() as usize;
-    let steps = (duration / model.timestep) as usize;
-    for i in 0..steps {
+impl Controller for TimedTrot {
+    fn period(&self, model: &Model) -> f64 {
+        model.timestep
+    }
+    fn control(&mut self, _: &Model, data: &mut Data, _: &Drive) {
         // The leg servos track these targets (see `models::quadruped`).
         data.ctrl.copy_from_slice(&gait_targets(data.time));
-
-        if i % log_every == 0 {
-            forward(&model, &mut data);
-            viewer.log(&model, &data)?;
-        }
-        if i % (steps / 8) == 0 {
-            let up = 1.0 - 2.0 * (data.qpos[4].powi(2) + data.qpos[5].powi(2)); // torso z-axis · world z
-            println!(
-                "t={:>4.1}s  torso x={:+.3} m  height={:.3} m  uprightness={:.3}",
-                data.time, data.qpos[0], data.qpos[2], up
-            );
-        }
-        step(&model, &mut data);
     }
-    println!(
-        "t={:>4.1}s  torso x={:+.3} m  height={:.3} m",
-        data.time, data.qpos[0], data.qpos[2]
-    );
-    Ok(())
+    fn name(&self) -> String {
+        "timed trot".into()
+    }
+}
+
+fn main() -> Result<(), String> {
+    let mut sandbox = Sandbox::new(quadruped(2e-4));
+    sandbox.set_controller(Box::new(TimedTrot));
+    studio::run(Start {
+        sandbox,
+        title: "quadruped".into(),
+        ctrl0: None,
+    })
 }

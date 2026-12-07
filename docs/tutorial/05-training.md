@@ -138,7 +138,7 @@ The table `train` prints, one row per iteration:
 ```text
 # the quadruped trot (train::tasks::walk), physics and networks on the GPU
 cargo run --release --example train --features rl,gpu -- --envs 4096 --iters 1000 --out policies/trot
-cargo run --release --example play  --features rl,viz -- --policy policies/trot
+cargo run --release --example play  --features rl,studio -- --policy policies/trot
 ```
 
 `examples/cartpole.rs` is a complete program in one file, robot from URDF to trained
