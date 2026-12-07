@@ -243,6 +243,27 @@ It matches MuJoCo's to 1e-12 on seven fixtures (contacts with both cones, equali
 joint and tendon friction; `scripts/inverse_reference.py`), and undoes `forward`. `qacc` is
 continuous time (MuJoCo's `invdiscrete` flag is not supported yet).
 
+## Derivatives of a step
+
+`physics::derivative::transition_fd` (MuJoCo's `mjd_transitionFD`) linearizes one step
+around the current state, for planners, model-predictive control (iLQR) and LQR:
+`dx' = A dx + B du` and, for the sensors, `dy = C dx + D du`, with `x = [qpos, qvel, act]`
+and positions in their tangent space (`2 nv + na` entries):
+
+```rust
+use gaitkeeper::physics::derivative::transition_fd;
+let t = transition_fd(&model, &data, 1e-6, true); // eps, centered
+let a_ij = t.a(i, j);                               // ∂x'_i / ∂x_j
+```
+
+By finite differences, as MuJoCo: every perturbed step starts from the same state and warm
+start, a control at its limit is differenced from the inside. On seven fixtures (contacts
+with both cones, equalities, limits, activations, sensors) it matches MuJoCo's A, B, C, D to
+1e-8 (`scripts/derivative_reference.py`), except where MuJoCo's own is wrong: it reports a
+kinetic-energy sensor as independent of the velocities (its `mj_step` disagrees; ours gives
+`M qvel`). RK4 works too (MuJoCo refuses it). The perturbed steps run in parallel: for the
+Go2 on the floor 0.7 ms on 12 cores, 3.4 ms on one, against MuJoCo's 3.7 ms.
+
 ## Contact, terrain and objects
 
 Robots touch the world through **collision shapes** on their bodies: spheres

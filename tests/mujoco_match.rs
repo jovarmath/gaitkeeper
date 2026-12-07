@@ -772,3 +772,86 @@ fn inverse_undoes_forward() {
         assert!(e < 1e-7, "{name}: {e:.1e}");
     }
 }
+
+/// Step derivatives by finite differences (`scripts/derivative_reference.py`): A, B, C, D
+/// against MuJoCo's `mjd_transitionFD`, forward and centered, at states along a trajectory:
+/// contacts (both cones), equalities, limits, activations, sensors, ball and free joints.
+#[test]
+fn transition_derivatives_match_mujoco() {
+    use gaitkeeper::physics::derivative::transition_fd;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    for name in [
+        "go2_floor",
+        "actuators_euler",
+        "sensors",
+        "ball_limits",
+        "contact_elliptic",
+        "equality",
+        "features",
+    ] {
+        let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
+        let mut model = mjcf.model;
+        if let gaitkeeper::Solver::Constraint(o) = &mut model.solver {
+            o.tolerance = 1e-15;
+            o.iterations = 1000;
+            o.ls_tolerance = 1e-15;
+        }
+        let refs: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{dir}derivative_{name}.json")).unwrap(),
+        )
+        .unwrap();
+        let mut data = Data::new(&model);
+        assert_eq!(data.sensordata.len(), refs["ns"].as_u64().unwrap() as usize);
+        let mut worst = [0.0f64; 4];
+        for s in refs["samples"].as_array().unwrap() {
+            data.time = s["time"].as_f64().unwrap();
+            data.qpos.copy_from_slice(&vec(&s["qpos"]));
+            data.qvel.copy_from_slice(&vec(&s["qvel"]));
+            data.act.copy_from_slice(&vec(&s["act"]));
+            data.ctrl.copy_from_slice(&vec(&s["ctrl"]));
+            data.qacc_warmstart
+                .copy_from_slice(&vec(&s["qacc_warmstart"]));
+            let t = transition_fd(&model, &data, 1e-6, s["centered"].as_bool().unwrap());
+            let mut theirs_c = vec(&s["C"]);
+            // MuJoCo's mjd_transitionFD reports a kinetic-energy sensor as not depending on
+            // the velocities (its own mj_forward and mj_step say otherwise: −0.16895 for the
+            // first DOF at the second state, as here). Those entries are checked against the
+            // exact dKE/dqvel = M qvel instead.
+            let nv = model.nv();
+            let mut d0 = data.clone();
+            forward(&model, &mut d0);
+            for k in 0..model.sensors.name.len() {
+                if model.sensors.kind[k] != gaitkeeper::physics::sensor::SensorKind::KineticEnergy {
+                    continue;
+                }
+                let row = model.sensors.adr[k];
+                for j in 0..nv {
+                    let m_qvel: f64 = (0..nv).map(|i| d0.qm[j * nv + i] * d0.qvel[i]).sum();
+                    let ours = t.c(row, nv + j);
+                    // (forward differences are off by ½ eps M_jj)
+                    assert!(
+                        (ours - m_qvel).abs() < 1e-5,
+                        "dKE/dqvel{j}: {ours} vs {m_qvel}"
+                    );
+                    theirs_c[row * t.n + nv + j] = ours;
+                }
+            }
+            for (k, (ours, theirs)) in [
+                (&t.a, vec(&s["A"])),
+                (&t.b, vec(&s["B"])),
+                (&t.c, theirs_c),
+                (&t.d, vec(&s["D"])),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                worst[k] = worst[k].max(rel_err(ours, &theirs));
+            }
+        }
+        println!(
+            "{name}: A {:.1e}  B {:.1e}  C {:.1e}  D {:.1e}",
+            worst[0], worst[1], worst[2], worst[3]
+        );
+        assert!(worst.iter().all(|&w| w < 1e-6), "{name} differs: {worst:?}");
+    }
+}

@@ -4,11 +4,12 @@
 //! `actuator` and `tendon` forces, `fluid` drag, the mass matrix and bias forces
 //! (`dynamics`), contacts from `crate::collision`, the `constraint` solver (contacts,
 //! limits, equality and friction), the optional `noslip` pass, and integration.
-//! `sensor` and `ray` read the result.
+//! `sensor` and `ray` read the result; `derivative` linearizes a step.
 
 pub mod actuator;
 pub mod constraint;
 pub mod data;
+pub mod derivative;
 pub mod dynamics;
 pub mod fluid;
 pub mod kinematics;
