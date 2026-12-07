@@ -609,9 +609,7 @@ mod tests {
     fn intensity_follows_reflectivity_and_incidence_and_weak_returns_drop() {
         let (mut m, site, _) = room();
         // White walls.
-        for g in 0..4 {
-            m.geoms.rgba[g] = [1.0, 1.0, 1.0, 1.0];
-        }
+        m.geoms.rgba[..4].fill([1.0, 1.0, 1.0, 1.0]);
         let mut d = Data::new(&m);
         let mut l = exact(Lidar::planar(site, 1, 10.0));
         // Straight at the +x wall (2 m), and off it by acos 0.8 (2.5 m away).
