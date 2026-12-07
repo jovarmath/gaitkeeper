@@ -90,6 +90,8 @@ mod book {
     struct SimToReal;
     #[doc = include_str!("../docs/book/src/ch10-control.md")]
     struct Control;
+    #[doc = include_str!("../docs/book/src/ch14-lidar-slam-navigation.md")]
+    struct LidarSlamNavigation;
     #[doc = include_str!("../docs/book/src/ch11-how-it-works.md")]
     struct HowItWorks;
     #[doc = include_str!("../docs/book/src/ch12-mujoco.md")]

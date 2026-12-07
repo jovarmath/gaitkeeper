@@ -34,6 +34,7 @@ cargo clippy --all-features
 | `bench` | (`gpu`) | steps per second, CPU and GPU, phase by phase |
 | `vs_mujoco` | | step time against MuJoCo on any MJCF scenes |
 | `menagerie` | | every MuJoCo Menagerie robot against MuJoCo (`./scripts/fetch_menagerie.sh`) |
+| `nav_maze` | | a robot drives a random maze with lidar, IMU and odometry; writes a SLAM dataset and scores odometry (`[OUT] [--3d] [--seed N]`) |
 
 Run with `cargo run --release --example NAME --features FEATURES -- ARGS`.
 

@@ -409,6 +409,27 @@ legs or a trained policy (see the RL section).
 
 If it falls over, type `upright` to put it back on its feet where it lies (or Reset).
 
+## Lidar, SLAM and navigation
+
+`gaitkeeper::nav` has what mobile-robot testing in Gazebo is built on:
+
+- 2D and 3D lidars with Gazebo's noise, and rolling scans that carry real motion
+  distortion;
+- an IMU;
+- a differential-drive robot with Gazebo's DiffDrive controller and wheel odometry that
+  drifts like a real one;
+- ground truth;
+- worlds from maps (ROS `map_server` files) or random mazes, and ground-truth maps of any
+  world;
+- ATE/RPE scoring as `evo` computes it;
+- TUM, KITTI, PCD and PLY files.
+
+```
+cargo run --release --example nav_maze -- out/ --3d   # drive a maze, write a dataset, score odometry
+```
+
+See the book's chapter "Lidar, SLAM and navigation".
+
 ## Sensors
 
 `model.add_site(name, body, pos, quat, shape, size)` puts a named frame on a body;

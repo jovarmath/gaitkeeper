@@ -1,0 +1,194 @@
+# Lidar, SLAM and navigation
+
+Gazebo is where most mobile-robot software is tested: a robot with a lidar drives through
+a world, and SLAM and navigation stacks run on what its sensors report, while the
+simulator knows the truth. `gaitkeeper::nav` has the parts of Gazebo that work is built
+on, in Gazebo's and ROS's conventions:
+
+| Gazebo / ROS | gaitkeeper |
+|---|---|
+| `gpu_lidar` / `ray` sensor | `nav::lidar` (2D and 3D, plus rolling scans) |
+| `<noise type="gaussian">` | `nav::noise::Noise` (same fields) |
+| `imu` sensor | `nav::drive::ImuSensor` |
+| `DiffDrive` system, `cmd_vel` | `nav::drive::DiffDrive` |
+| odometry from wheel joints | `nav::drive::WheelOdometry` |
+| pose publisher (ground truth) | `nav::ground_truth` |
+| `map_server` maps, `nav_msgs/OccupancyGrid` | `nav::map::OccupancyGrid` |
+| `evo` (ATE, RPE), TUM and KITTI files | `nav::trajectory` |
+| PCD, KITTI `.bin` clouds | `nav::export` |
+
+`cargo run --release --example nav_maze` puts it all together. A robot drives an A*
+path through a random maze, recording scans, IMU readings and trajectories, then scores
+its odometry. It runs 39 times faster than real time with a 2D lidar, and 12 times with a
+16-beam 3D one (6.6 ms per 28,800-ray scan on 12 cores).
+
+## A world from a map
+
+A world can come from a map. Occupied cells become walls, merged into as few boxes as
+possible:
+
+```rust
+use gaitkeeper::prelude::*;
+use gaitkeeper::nav::map::OccupancyGrid;
+
+let map = OccupancyGrid::from_ascii(
+    "##########\n\
+     #........#\n\
+     #..##....#\n\
+     #..##..#.#\n\
+     #.......##\n\
+     ##########",
+    0.25,        // m per cell
+    [0.0, 0.0],  // where the lower-left corner is
+);
+let mut model = Model::new(0.002);
+model.ground = Some(Default::default());
+map.build_walls(&mut model, 0.5); // 0.5 m tall
+# let _ = model;
+```
+
+Maps also come from images: `OccupancyGrid::load_ros("map.yaml")` reads Nav2's
+`map_server` files, PGM or PNG. `OccupancyGrid::maze(cols, rows, corridor, wall,
+resolution, seed)` generates a random maze, a fresh test course for every seed. Any world,
+MJCF ones included, can be sliced into its ground-truth map:
+
+```rust,ignore
+let truth = OccupancyGrid::from_world(&model, &data, origin, size, resolution, z, &[robot.base]);
+truth.save_ros("truth"); // truth.pgm + truth.yaml, for Nav2 or to compare with
+```
+
+## A robot, driven as ROS drives it
+
+`add_diff_drive` builds a TurtleBot-sized robot: two driven wheels, frictionless casters,
+and sites for a lidar and an IMU. `DiffDrive` takes the velocity command (ROS's `cmd_vel`)
+and limits it to the robot's speeds and accelerations, as Gazebo's `DiffDrive` does:
+
+```rust
+use gaitkeeper::prelude::*;
+use gaitkeeper::nav::drive::{DiffDrive, DiffDriveDesc, WheelOdometry, add_diff_drive};
+use gaitkeeper::nav::ground_truth;
+
+let mut model = Model::new(0.002);
+model.ground = Some(Default::default());
+let desc = DiffDriveDesc::default();
+let robot = add_diff_drive(&mut model, "bot", [0.0, 0.0], 0.0, &desc);
+let mut data = Data::new(&model);
+
+let mut drive = DiffDrive::new(&robot, &desc);
+// Odometry that believes the wheels are 1% bigger than they are: it will drift.
+let mut odom = WheelOdometry::new(&robot, desc.wheel_radius * 1.01, desc.wheel_separation);
+drive.set_command(0.3, 0.5); // 0.3 m/s forward, turning left at 0.5 rad/s
+for _ in 0..1000 {
+    drive.apply(&model, &mut data);
+    step(&model, &mut data);
+    odom.update(&model, &data);
+}
+let truth = ground_truth(&model, &mut data, robot.base);
+println!("odometry {:?}, truth ({:.3}, {:.3})", odom.pose, truth.pos[0], truth.pos[1]);
+```
+
+Odometry drifts as a real robot's does. Its errors come from slip (soft contacts creep),
+from the encoder resolution (`ticks_per_turn`), and from a wheel radius or separation that
+is not quite right. The robot driving straight matches the same robot in MuJoCo to half a
+millimetre over a metre.
+
+## Sensors
+
+Each sensor is a value with its own noise and rate. Call `update` after every step, and
+it returns a reading when one is due. Readings are of the robot at `data.time`, which is
+also when `ground_truth` reads it, so truth and measurement line up exactly.
+
+```rust
+use gaitkeeper::prelude::*;
+use gaitkeeper::nav::drive::{DiffDriveDesc, Imu, ImuSensor, add_diff_drive};
+use gaitkeeper::nav::lidar::{Lidar, LidarSensor};
+
+let mut model = Model::new(0.002);
+model.ground = Some(Default::default());
+let robot = add_diff_drive(&mut model, "bot", [0.0, 0.0], 0.0, &DiffDriveDesc::default());
+let mut data = Data::new(&model);
+
+let mut lidar = LidarSensor::new(Lidar::planar(robot.lidar_site, 360, 8.0), 1);
+let mut imu = ImuSensor::new(Imu::mems(robot.imu_site), 1);
+for _ in 0..200 {
+    step(&model, &mut data);
+    if let Some(scan) = lidar.update(&model, &mut data) {
+        let (angle_min, angle_increment, ranges) = scan.laser_scan(0); // a LaserScan
+        # let _ = (angle_min, angle_increment, ranges);
+    }
+    if let Some(reading) = imu.update(&model, &mut data) {
+        // At rest: about +9.8 m/s² up (accelerometers feel the floor pushing).
+        # let _ = reading;
+    }
+}
+```
+
+**Lidar.** `Lidar` sets the beams over azimuth and elevation, the range limits, the noise
+and the rate. `Lidar::planar` is a 360° 2D scanner like an RPLidar, and `Lidar::vlp16`
+is a 16-beam 3D lidar like a Velodyne VLP-16. Ranges follow ROS (REP 117): `+∞` means no
+return within range, `−∞` means closer than the minimum. A scan comes in four forms:
+
+- `ranges`: the raw numbers;
+- `points()`: points in the sensor frame, each with its ring, time and the body it hit,
+  which works as a segmentation label;
+- `points_world()`: the true, deskewed world cloud;
+- `laser_scan(row)`: a ROS `LaserScan`.
+
+**Rolling scans.** Gazebo measures a whole scan at one instant. A real spinning lidar
+takes a whole revolution, so a robot that moves during the scan bends the walls in it,
+and a SLAM system has to undo that (deskewing). With `rolling: true` (the VLP-16 default),
+each column is measured at its own time as the simulation steps. Every point then carries
+its time, and the scan records the sensor's true pose at each column, so deskewing can be
+tested against the exact answer.
+
+**Noise** is Gazebo's: `Noise { mean, stddev, bias_mean, bias_stddev,
+dynamic_bias_stddev, dynamic_bias_correlation_time, precision }`, the same fields as SDF's
+`<noise>`. The bias is drawn once per sensor with a random sign. The dynamic bias wanders
+as a Gauss–Markov process, and `precision` quantizes readings. A seed makes it repeatable.
+
+## Scoring
+
+SLAM output is scored against the truth the way the community scores it. These match
+what the `evo` tool computes:
+
+```rust
+use gaitkeeper::nav::trajectory::{Align, Trajectory, ate, rpe};
+# fn run(est: &Trajectory, truth: &Trajectory) {
+let a = ate(est, truth, Align::Rigid, 0.01);    // aligned first: SLAM's map frame is its own
+let (trans, rot) = rpe(est, truth, 1.0, 0.01);  // drift per second
+println!("ATE {:.3} m, RPE {:.3} m/s, {:.2}°/s", a.rmse, trans.rmse, rot.rmse.to_degrees());
+# }
+```
+
+`Align::Similarity` also fits a scale, for monocular SLAM. Trajectories read and write
+the TUM format (`time x y z qx qy qz qw`) and write KITTI's, so `evo` and the benchmarks'
+own tools can score them too. Maps are scored with `nav::map::score(&map, &truth,
+tolerance)`, which gives precision, recall and IoU of the occupied cells, and coverage
+(how much of the free space was explored).
+
+## Recording for other tools
+
+`nav::export` writes clouds as binary PCD (`x y z ring time`, as a Velodyne driver does),
+KITTI's velodyne `.bin` and PLY. Maps are written as `map_server` PGM + YAML, and
+trajectories as TUM. The example writes a whole dataset:
+
+```text
+cargo run --release --example nav_maze -- out/ --3d --seed 7
+out/map.yaml, out/map.pgm      ground-truth map
+out/truth.tum, out/odom.tum    trajectories
+out/scans/000000.pcd ...       every scan
+out/imu.csv                    every IMU reading
+```
+
+## What Gazebo has that this does not (yet)
+
+- **ROS 2 topics.** Gazebo's `ros_gz_bridge` publishes live; here data is returned
+  from calls and written to files. A bridge (`rclrs`, or writing MCAP bags that
+  `ros2 bag play` replays) is the natural next step.
+- **Lidar intensity** (retro-reflectivity) and multi-echo returns: ranges only.
+- **Moving people** (Gazebo's actors). Mocap bodies can be moved by hand meanwhile.
+- **SDF worlds.** Worlds come from MJCF, URDF, code or maps.
+- **The robot's other links.** Beams pass through the body the lidar is mounted on
+  (`Lidar::exclude` chooses which) but can hit the robot's other links, as on a real
+  robot. Choose a minimum range or mounting height that clears them.
+- **Heightfields** are left out of `from_world` maps: they are floors, not walls.
