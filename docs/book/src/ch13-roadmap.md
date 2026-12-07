@@ -19,27 +19,137 @@ against them, and say if the shape is wrong before it is built. Calling one pani
 real thing, it leaves the `planned` feature, and this chapter moves it to a chapter of
 its own. Code written against the planned API should keep compiling.
 
-## The plan, in order
+## The plan: a complete port of MuJoCo, then beyond
 
-| # | Feature | Status | API |
-|---|---|---|---|
-| 1 | Cables and rods | coming soon | `Model::add_cable`, `physics::flex::CableDesc` |
-| 2 | Recordings to file | coming soon | `world::recording::{Recorder, Recording}` |
-| 3 | Tracking cameras | coming soon | `physics::camera::CameraMode`, `Model::set_camera_mode` |
-| 4 | Tendon armature | coming soon | `Model::set_tendon_armature` |
-| 5 | Discrete inverse dynamics | coming soon | `physics::dynamics::inverse_discrete` |
-| 6 | Plugins | coming soon | `physics::plugin::Plugin`, `Model::add_plugin` |
-| 7 | Soft bodies (flex) | coming soon | `Model::add_flex`, `physics::flex::FlexDesc` |
-| 8 | Constraint solver on the GPU | coming soon | `train::gpu::{GpuContact, GpuBatch::with_contact}` |
-| 9 | Python bindings | coming soon | a `gaitkeeper` Python package |
-| – | MuJoCo details with no new API | coming soon | wrap chains, per-island Newton/CG, `maxhullvert`, `<replicate>` |
+The goal is all of MuJoCo first: every function of its API (the appendix "The MuJoCo API
+in gaitkeeper" maps all 550) and every kind of thing its models can hold. Then improve on
+it. The work comes in five phases, ordered so each builds on the last and the most
+useful pieces come early.
 
-Cables come first because they need nothing new underneath (they are bodies and joints)
-and they are what robots carry most: hoses, tethers, cable-driven fingers. The GPU solver
-is late because it is the largest, and it is worth most once everything else it must
-support exists.
+**Phase A: the rest of MuJoCo's API (no new physics).** Small pieces that control,
+planning and tools need.
 
-## 1. Cables and rods
+| Feature | MuJoCo | gaitkeeper (planned) |
+|---|---|---|
+| Jacobians of points, bodies, sites, subtrees; `J̇`; angular momentum matrix | `mj_jac*`, `mj_angmomMat` | `physics::jacobian` |
+| The mass matrix whole, `M·v`; applied forces; object velocities and accelerations | `mj_fullM`, `mj_mulM`, `mj_applyFT`, `mj_object*` | `physics::support` |
+| Distances between geoms, point in site, total mass, length ranges, `setConst` | `mj_geomDistance`, `mj_insideSite`, `mj_*Totalmass`, `mj_setLengthRange`, `mj_setConst` | `physics::support` |
+| The split step, partial pipelines, forward/inverse check | `mj_step1/2`, `mj_*Skip`, `mj_compareFwdInv` | `physics::support` |
+| Many rays at once; your own contacts | `mj_multiRay`, `mj_addContact` | `physics::support` |
+| Per-body applied forces; per-`Data` equality switches | `xfrc_applied`, `eq_active` | `Data::set_xfrc_applied`, `set_eq_active` |
+| The state as a vector | `mj_getState`, `mj_setState`, `mjtState` | `physics::state` |
+| Keyframes in the model; custom numeric, text, tuple; user data | `mj_resetDataKeyframe`, `<custom>`, `nuserdata` | `physics::custom` |
+| Every `<flag>`; contact override; friction and softness mixing | `mjtDisableBit`, `mjtEnableBit`, `fricmix`, `solmix` | `physics::options` |
+| Warnings, timers, solver statistics | `mjWARN_*`, `mjTIMER_*`, `mjSolverStat` | `physics::diagnostics` |
+| Perturbing bodies by hand | `mjv_applyPerturb*` | `physics::perturb` |
+| Inverse-dynamics derivatives; quaternion derivatives; box QP | `mjd_inverseFD`, `mjd_subQuat`, `mjd_quatIntegrate`, `mju_boxQP` | `derivative::inverse_fd`, ..., `math::box_qp` |
+| Discrete inverse dynamics | `invdiscrete` | `dynamics::inverse_discrete` |
+
+**Phase B: every kind of thing a model can hold.**
+
+| Feature | MuJoCo | gaitkeeper (planned) |
+|---|---|---|
+| DC motor, PID and orientation actuators | `dcmotor`, `pid`, `orientation`; `mjDYN_DCMOTOR`, `mjDYN_PID`, `mjGAIN_SO3` | `ActuatorKind::{DcMotor, Pid, Orientation}`, `ActuatorDyn::{DcMotor, Pid, User}` |
+| Joint-in-parent, slider-crank and SO3 transmissions | `mjTRN_JOINTINPARENT`, `mjTRN_SLIDERCRANK`, `mjTRN_SO3` | `Transmission::{JointInParent, SliderCrank, So3}` |
+| Sensors: camera projection, inside site, geom distance, normal and from-to, contact, tactile, plugin, user | `mjSENS_*` | `SensorKind::{CamProjection, InsideSite, GeomDist, GeomNormal, GeomFromTo, Contact, Tactile, Plugin, User}` |
+| Control and sensor delays | actuator `delay`, sensor `delay`/`interval`, `mj_readCtrl` | `physics::history` |
+| Tendon armature; several wrapping geoms in a row | tendon `armature`, wrap chains | `Model::set_tendon_armature`; no new API |
+| Camera modes, projections, intrinsics, normal and distance images | `mjtCamLight`, `mjtProjection`, `focal`, `mjCAMOUT_*` | `CameraMode`, `Projection`, `Intrinsics`, `camera::normal_image` |
+| Lights; textures, materials, skins | `<light>`, `<texture>`, `<material>`, `<skin>` | `physics::light`, `physics::appearance` |
+| Mesh hull vertex limit; `<replicate>` | `maxhullvert`, `<replicate>` | no new API |
+
+**Phase C: editing and saving models.**
+
+| Feature | MuJoCo | gaitkeeper (planned) |
+|---|---|---|
+| Edit a model as a tree, attach models, compile, recompile keeping the state | `mjSpec`, `mjs_*`, `mj_compile`, `mj_recompile`, `mjs_attach` | `io::spec::Spec` |
+| Save MJCF; a binary model that loads instantly | `mj_saveXML`, `mj_saveModel`, `mj_loadModel` | `io::save` |
+| Models whose files come from memory | `mjVFS`, asset cache, resource providers | `io::assets` |
+| A scene to draw, for any renderer; picking | `mjv_updateScene`, `mjv_select` | `ui::scene` |
+
+**Phase D: the new physics.**
+
+| Feature | MuJoCo | gaitkeeper (planned) |
+|---|---|---|
+| Cables and rods | `<composite type="cable">`, elasticity plugin | `Model::add_cable` |
+| Soft bodies: lines, shells, solids; edge and strain constraints; plasticity | `<flexcomp>`, `<flex>`, `mjEQ_FLEX`, `mjEQ_FLEXSTRAIN`, `mjSTATE_PLASTIC` | `Model::add_flex`, `EqualityKind::{Flex, FlexStrain}` |
+| The discrete integrator, with IPC contact for flexes | `integrator="discrete"`, `mjENBL_IPC` | `Integrator::Discrete`, `Flags::ipc` |
+| Plugins and callbacks; MuJoCo's own plugins | `mjpPlugin`, `mjcb_*`, elasticity/PID/SDF plugins | `physics::plugin::{Plugin, PluginRegistry}` |
+| Shapes from signed distance functions | `mjGEOM_SDF` | `GeomShape::Sdf`, `plugin::Sdf` |
+| Sleeping bodies; per-island Newton and CG; speculative contacts | `mjENBL_SLEEP`, `mj_island`, `mjENBL_SPECULATIVE` | `physics::sleep`; `Flags` |
+
+**Phase E: beyond MuJoCo.**
+
+| Feature | Compared with | gaitkeeper (planned) |
+|---|---|---|
+| The constraint solver on the GPU | MJX, MuJoCo Warp | `GpuBatch::with_contact` |
+| Analytic derivatives of a step | MJX's autodiff | `derivative::transition_analytic` |
+| Recordings: save, replay, resume any frame | (none in MuJoCo) | `world::recording` |
+| Python bindings | MuJoCo's Python package | a `gaitkeeper` package |
+
+The detailed plans for the larger items follow (phases D and E, and the Phase B
+items that need explaining). A caution for code using the planned
+API: a new enum variant (say `SensorKind::Contact`) panics in the functions that handle
+it, except where the code already had a catch-all `_` arm, which may treat it as
+something else until it is implemented. Don't build models with planned variants yet.
+
+### A first look at phase A
+
+Inverse kinematics with `jac_site`: one damped least-squares step moving a site towards a
+target.
+
+```rust,no_run
+use gaitkeeper::prelude::*;
+use gaitkeeper::physics::jacobian::jac_site;
+
+# let model = gaitkeeper::models::pendulum_chain(3, 1e-3);
+# let mut data = Data::new(&model);
+# let tip = 0;
+let target = [0.5, 0.0, 0.8];
+forward(&model, &mut data);
+let (jacp, _) = jac_site(&model, &data, tip);
+let (_, p, _) = gaitkeeper::physics::sensor::frame_pose(
+    &model, &data, gaitkeeper::physics::sensor::Frame::Site(tip));
+let err = [target[0] - p[0], target[1] - p[1], target[2] - p[2]];
+let nv = model.nv();
+// dq = Jᵀ (J Jᵀ + λ I)⁻¹ e, here with a plain transpose step for brevity.
+let dq: Vec<f64> = (0..nv)
+    .map(|c| (0..3).map(|r| jacp[r * nv + c] * err[r]).sum::<f64>() * 0.5)
+    .collect();
+gaitkeeper::physics::dynamics::integrate_pos(&model, &mut data.qpos, &dq, 1.0);
+```
+
+Saving and restoring part of the state, for a planner's rollouts:
+
+```rust,no_run
+use gaitkeeper::prelude::*;
+use gaitkeeper::physics::state::{StateSpec, get_state, set_state};
+# let model = gaitkeeper::models::pendulum_chain(2, 1e-3);
+# let mut data = Data::new(&model);
+let start = get_state(&model, &data, StateSpec::INTEGRATION);
+for _ in 0..100 {
+    step(&model, &mut data); // try something
+}
+set_state(&model, &mut data, &start, StateSpec::INTEGRATION); // and go back
+```
+
+Editing a model, phase C:
+
+```rust,no_run
+use gaitkeeper::io::spec::{ObjectKind, Spec};
+let mut spec = Spec::from_mjcf_file("unitree_go2/scene.xml")?;
+let base = spec.find(ObjectKind::Body, "base").unwrap();
+let mast = spec.add_body(base, "mast")?;
+spec.set(mast, "pos", "0 0 0.1")?;
+let pole = spec.add(mast, ObjectKind::Geom, "pole")?;
+spec.set(pole, "type", "cylinder")?;
+spec.set(pole, "size", "0.01 0.2")?;
+let model = spec.compile()?.model;
+# let _ = model;
+# Ok::<(), String>(())
+```
+
+## Cables and rods
 
 A chain of rigid segments joined by ball joints, with bending and twisting stiffness from
 the material's Young's and shear moduli (discrete elastic rods), as MuJoCo's
@@ -65,7 +175,7 @@ let tip = *rope.bodies.last().unwrap();
 # let _ = tip;
 ```
 
-## 2. Recordings
+## Recordings
 
 Save a run, open it later in the app with plots and rewind, or restore any frame exactly
 and carry on from there. Training can record the episodes worth seeing (falls, best
@@ -89,7 +199,7 @@ back.restore(500, &mut data); // exactly as it was half a second in
 # Ok::<(), String>(())
 ```
 
-## 3. Tracking cameras
+## Tracking cameras
 
 MuJoCo's camera modes: a chase camera that follows a robot without rolling with it, or a
 camera that keeps looking at a target body. Depth images, colour pictures and the
@@ -105,7 +215,7 @@ let watcher = model.add_camera("watcher", WORLD, [3.0, 3.0, 1.0], [1.0, 0.0, 0.0
 model.set_camera_mode(watcher, CameraMode::TargetBody(trunk));
 ```
 
-## 4. Tendon armature
+## Tendon armature
 
 A motor's rotor inertia felt along a tendon (a spool driving a cable): added to the mass
 matrix as `armature · Jᵀ J`, as MuJoCo, so stiff tendon drives stay stable.
@@ -116,7 +226,7 @@ matrix as `armature · Jᵀ J`, as MuJoCo, so stiff tendon drives stay stable.
 model.set_tendon_armature(tendon, 0.05);
 ```
 
-## 5. Discrete inverse dynamics
+## Discrete inverse dynamics
 
 `inverse` reads `qacc` as continuous time. `inverse_discrete` reads it as the change one
 `step` makes, `(qvel_next − qvel) / h`, under the model's integrator with its implicit
@@ -134,7 +244,7 @@ let forces = &data.qfrc_inverse;
 # let _ = forces;
 ```
 
-## 6. Plugins
+## Plugins
 
 Your own physics inside the step: passive forces (custom springs, friction, soft-body
 elasticity), actuator models (a learned actuator network), sensors. A plugin is a Rust
@@ -164,7 +274,7 @@ let mut model = gaitkeeper::models::pendulum_chain(1, 1e-3);
 model.add_plugin(Arc::new(Drag(0.1)));
 ```
 
-## 7. Soft bodies
+## Soft bodies
 
 Cloth, membranes, sponges, soft grippers: vertices as point masses (as MuJoCo, each a body
 with three slide joints), with edges, triangles or tetrahedra between them; linear
@@ -185,7 +295,7 @@ let points = flex_vertices(&model, &data, id);
 # let _ = points;
 ```
 
-## 8. The constraint solver on the GPU
+## The constraint solver on the GPU
 
 Today `GpuBatch` runs penalty contact: spheres against the ground and boxes. The plan is
 MuJoCo's constraint solver on the GPU, so policies train on thousands of environments
@@ -201,7 +311,7 @@ use gaitkeeper::train::gpu::{GpuBatch, GpuContact};
 let batch = GpuBatch::with_contact(model, 4096, GpuContact::Constraint(Default::default()))?;
 ```
 
-## 9. Python bindings
+## Python bindings
 
 A `gaitkeeper` Python package (PyO3, NumPy arrays without copies) with MuJoCo's shape of
 API, so Python training code and notebooks can use it:
@@ -217,7 +327,7 @@ print(data.qpos)            # a NumPy view of the Rust array
 
 Batched environments (`VecEnv`) follow the Gymnasium vector API.
 
-## MuJoCo details with no new API
+## Details with no new API
 
 These change behaviour, not the API, so they need nothing above:
 

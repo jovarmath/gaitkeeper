@@ -174,6 +174,8 @@ fn symmetric_part(model: &Model, data: &mut Data) {
                 }
             }
         }
+        #[cfg(feature = "planned")]
+        _ => crate::planned::not_yet("the discrete integrator"),
     }
     if !matches!(model.solver, crate::physics::model::Solver::Penalty) {
         return;
@@ -1281,6 +1283,8 @@ pub fn step(model: &Model, data: &mut Data) {
             advance(model, data, &act_dot, &qacc, None);
         }
         Integrator::RK4 => rk4(model, data),
+        #[cfg(feature = "planned")]
+        _ => crate::planned::not_yet("the discrete integrator"),
     }
 }
 

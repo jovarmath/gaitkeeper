@@ -264,6 +264,24 @@ pub fn sym_eigen(mut a: [[f64; 3]; 3]) -> (Vec3, [[f64; 3]; 3]) {
     ([a[0][0], a[1][1], a[2][2]], v)
 }
 
+/// **Coming soon** (feature `planned`): minimize `½ xᵀ H x + xᵀ g` subject to
+/// `lower ≤ x ≤ upper` (MuJoCo's `mju_boxQP`, a projected Newton method), the core of
+/// box-constrained iLQR and MPC. `H` is `n × n` row-major. Returns `x` and the rank of the
+/// free subspace, or `None` if `H` is not positive definite there.
+#[cfg(feature = "planned")]
+pub fn box_qp(h: &[f64], g: &[f64], lower: Option<&[f64]>, upper: Option<&[f64]>) -> Option<(Vec<f64>, usize)> {
+    let _ = (h, g, lower, upper);
+    crate::planned::not_yet("box_qp")
+}
+
+/// **Coming soon** (feature `planned`): MuJoCo's low-discrepancy and noise helpers
+/// (`mju_Halton`, `mju_standardNormal`), for reproducible randomization.
+#[cfg(feature = "planned")]
+pub fn halton(index: usize, base: usize) -> f64 {
+    let _ = (index, base);
+    crate::planned::not_yet("halton")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,3 +370,4 @@ mod tests {
         assert!(r.iter().zip(col0).all(|(a, b)| (a - b).abs() < 1e-10));
     }
 }
+

@@ -10,11 +10,18 @@ training, taking a policy to a real robot, control, and how it all works
 
 ## Coming soon
 
-Planned, in this order, each to match MuJoCo and be checked against it: cables and rods,
-recordings to file, tracking cameras, tendon armature, discrete inverse dynamics,
-plugins, soft bodies (flex), the constraint solver on the GPU, and Python bindings. Their
-API is already in the crate behind the `planned` feature (it compiles; calls panic until
-each lands). The plan and the API: [book chapter 13](docs/book/src/ch13-roadmap.md).
+The plan is a complete port of MuJoCo, then improving on it. Of the 550 functions in
+MuJoCo's API, 76 are done, 238 are done the Rust way (memory, math, OpenGL and UI have
+Rust equivalents) and 236 are planned, along with the model features still missing (DC
+motor, PID and orientation actuators, nine sensor kinds, three transmissions, control
+and sensor delays, lights, materials, every `<flag>`). In phases: the rest of the API
+(Jacobians, state, support functions), every model feature, model editing (`mjSpec`) and
+saving, the new physics (cables, soft bodies, the discrete integrator, plugins, SDF
+shapes, sleeping), then beyond MuJoCo (the constraint solver on the GPU, analytic
+derivatives, recordings, Python). Every planned API is already in the crate behind the
+`planned` feature: it compiles, and calls panic until each lands. See
+[book chapter 13](docs/book/src/ch13-roadmap.md) and the
+[API map](docs/book/src/appendix-mujoco-api.md).
 
 ## Layout
 

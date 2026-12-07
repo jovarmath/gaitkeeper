@@ -100,6 +100,8 @@ pub fn semiaxes(shape: &GeomShape) -> Vec3 {
         GeomShape::Box { half } => *half,
         GeomShape::Mesh(m) => m.box_half,
         GeomShape::Heightfield { .. } | GeomShape::HField(_) | GeomShape::Plane { .. } => [0.0; 3],
+        #[cfg(feature = "planned")]
+        _ => crate::planned::not_yet("SDF geoms"),
     }
 }
 

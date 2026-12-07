@@ -404,6 +404,8 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
             GeomShape::Heightfield { .. } => (Kind::Plane, [0.0; 3]), // marker, see below
             GeomShape::Mesh(_) => (Kind::Mesh, [0.0; 3]),
             GeomShape::HField(_) => (Kind::HField, [0.0; 3]),
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("SDF geoms"),
         };
         let mesh = match &gm.shape[g] {
             GeomShape::Mesh(m) => Some(&**m),

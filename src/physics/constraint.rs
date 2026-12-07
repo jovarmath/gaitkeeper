@@ -870,6 +870,8 @@ pub fn make_rows(model: &Model, data: &mut Data, opts: &ConstraintOptions) -> Ro
                 rows.push(RowKind::Equality, e, &jac, cpos, 0.0, da);
                 None
             }
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("flex equality constraints"),
         };
         group(
             &mut rows,
@@ -1267,6 +1269,8 @@ fn jdot_v(model: &Model, data: &Data, rows: &mut Rows) {
             EqualityKind::Connect => false,
             EqualityKind::Weld => true,
             EqualityKind::Joint | EqualityKind::Tendon => continue,
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("flex equality constraints"),
         };
         let dat = data.eq_data[e];
         let (b1, b2) = (eqs.obj1[e], eqs.obj2[e].unwrap_or(0));

@@ -98,4 +98,6 @@ mod book {
     struct Roadmap;
     #[doc = include_str!("../docs/book/src/appendix-commands.md")]
     struct Commands;
+    #[doc = include_str!("../docs/book/src/appendix-mujoco-api.md")]
+    struct MujocoApi;
 }

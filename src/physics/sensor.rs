@@ -144,6 +144,94 @@ pub enum SensorKind {
     KineticEnergy,
     /// Simulation time. 1 number.
     Clock,
+    /// **Coming soon.** Where a site appears in a camera's image, in pixels (MuJoCo's
+    /// `camprojection`). 2 numbers.
+    #[cfg(feature = "planned")]
+    CamProjection { site: usize, camera: usize },
+    /// **Coming soon.** 1 if a frame's origin is inside a site's volume, else 0 (MuJoCo's
+    /// `insidesite`). 1 number.
+    #[cfg(feature = "planned")]
+    InsideSite { frame: Frame, site: usize },
+    /// **Coming soon.** Signed distance between two geoms (or the closest of two bodies'),
+    /// up to `cutoff` (MuJoCo's `geomdist`). 1 number.
+    #[cfg(feature = "planned")]
+    GeomDist(GeomPair),
+    /// **Coming soon.** The unit normal between them (`geomnormal`). 3 numbers.
+    #[cfg(feature = "planned")]
+    GeomNormal(GeomPair),
+    /// **Coming soon.** The closest points, from and to (`geomfromto`). 6 numbers.
+    #[cfg(feature = "planned")]
+    GeomFromTo(GeomPair),
+    /// **Coming soon.** Contacts matching a filter, reduced and reported field by field
+    /// (MuJoCo's `contact` sensor).
+    #[cfg(feature = "planned")]
+    Contact(ContactSensor),
+    /// **Coming soon.** A tactile skin: contact pressure at the vertices of a mesh on a geom
+    /// (MuJoCo's `tactile`).
+    #[cfg(feature = "planned")]
+    Tactile { geom: usize, mesh: usize },
+    /// **Coming soon.** A reading written by a plugin (`physics::plugin`). `dim` numbers.
+    #[cfg(feature = "planned")]
+    Plugin { plugin: usize, dim: usize },
+    /// **Coming soon.** A reading written by your code (MuJoCo's `user` sensor). `dim` numbers.
+    #[cfg(feature = "planned")]
+    User { dim: usize },
+}
+
+/// **Coming soon.** What a distance sensor measures between: geoms or bodies (their
+/// closest geoms), and the largest distance it reports.
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeomPair {
+    pub a: GeomOrBody,
+    pub b: GeomOrBody,
+    pub cutoff: f64,
+}
+
+#[cfg(feature = "planned")]
+impl Eq for GeomPair {}
+
+/// **Coming soon.**
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeomOrBody {
+    Geom(usize),
+    Body(usize),
+}
+
+/// **Coming soon.** MuJoCo's contact sensor: which contacts (`geom1`/`body1`/`subtree1`
+/// against the same for 2, or anything), how many (`num`), how they are reduced (none,
+/// min distance, max force, net force), and which fields each reports.
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContactSensor {
+    pub side1: Option<ContactMatch>,
+    pub side2: Option<ContactMatch>,
+    pub num: usize,
+    pub reduce: ContactReduce,
+    /// MuJoCo's `mjtConDataField` bits: found, force, torque, dist, pos, normal, tangent,
+    /// linvel, angvel.
+    pub fields: u32,
+}
+
+/// **Coming soon.**
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactMatch {
+    Geom(usize),
+    Body(usize),
+    Subtree(usize),
+    Site(usize),
+}
+
+/// **Coming soon.**
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactReduce {
+    None,
+    MinDistance,
+    MaxForce,
+    NetForce,
 }
 
 impl SensorKind {
@@ -596,6 +684,8 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
                 out[0] = 0.5 * e;
             }
             Clock => out[0] = data.time,
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this sensor kind"),
         }
         let n = kind.dim();
         let cut = s.cutoff[i];
@@ -800,6 +890,8 @@ fn interaction_forces(model: &Model, data: &Data, acc: &[Spatial]) -> Vec<Spatia
                 r += 1;
             }
             EqualityKind::Joint => r += 1,
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("flex equality constraints"),
         }
     }
     if nt > 0 {

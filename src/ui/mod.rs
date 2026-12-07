@@ -9,5 +9,7 @@
 pub mod camera;
 #[cfg(feature = "studio")]
 pub mod forms;
+#[cfg(feature = "planned")]
+pub mod scene;
 #[cfg(feature = "studio")]
 pub mod studio;

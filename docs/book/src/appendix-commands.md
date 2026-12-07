@@ -62,3 +62,5 @@ cargo run --release --features studio -- [MODEL.xml | MODEL.urdf] [options]
 
 Python scripts run with `uv run --no-project --with mujoco python SCRIPT`, which installs
 nothing into the project.
+
+Next: [Appendix: the MuJoCo API in gaitkeeper](appendix-mujoco-api.md).

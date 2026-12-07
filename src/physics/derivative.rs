@@ -161,6 +161,42 @@ pub fn transition_fd(model: &Model, data: &Data, eps: f64, centered: bool) -> Tr
     t
 }
 
+/// **Coming soon** (feature `planned`): derivatives of inverse dynamics by finite
+/// differences (MuJoCo's `mjd_inverseFD`): `∂qfrc_inverse / ∂(qpos, qvel, qacc)`, and of
+/// the sensors, row-major blocks `[DfDq, DfDv, DfDa, DsDq, DsDv, DsDa, DmDq]` (the last:
+/// the mass matrix's derivative times `qacc`, optional).
+#[cfg(feature = "planned")]
+pub fn inverse_fd(model: &Model, data: &Data, eps: f64, flg_actuation: bool) -> Vec<Vec<f64>> {
+    let _ = (model, data, eps, flg_actuation);
+    crate::planned::not_yet("inverse_fd")
+}
+
+/// **Coming soon** (feature `planned`): analytic derivatives of a step, where MuJoCo has
+/// them and beyond (`mjd_smooth_vel` and the rest of `engine_derivative`): exact,
+/// cheaper than finite differences, and ready for gradient-based optimization.
+#[cfg(feature = "planned")]
+pub fn transition_analytic(model: &Model, data: &Data) -> Transition {
+    let _ = (model, data);
+    crate::planned::not_yet("transition_analytic")
+}
+
+/// **Coming soon** (feature `planned`): Jacobians of `quat_sub` with respect to each
+/// quaternion (`mjd_subQuat`): two `3 × 3` matrices.
+#[cfg(feature = "planned")]
+pub fn sub_quat_derivative(qa: [f64; 4], qb: [f64; 4]) -> [[f64; 9]; 2] {
+    let _ = (qa, qb);
+    crate::planned::not_yet("sub_quat_derivative")
+}
+
+/// **Coming soon** (feature `planned`): Jacobians of integrating a quaternion by
+/// angular velocity `vel` times `scale` (`mjd_quatIntegrate`): with respect to the
+/// quaternion and the velocity, `3 × 3` each.
+#[cfg(feature = "planned")]
+pub fn quat_integrate_derivative(vel: [f64; 3], scale: f64) -> [[f64; 9]; 2] {
+    let _ = (vel, scale);
+    crate::planned::not_yet("quat_integrate_derivative")
+}
+
 type Outcome = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
 /// The velocity that takes `q1` to `q2` in time `dt` (MuJoCo's `mj_differentiatePos`):

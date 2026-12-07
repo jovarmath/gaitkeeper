@@ -231,6 +231,9 @@ pub fn parts(
                 half_length,
             } => Some((meshes.capsule(r, dev, *radius, *half_length), [1.0; 3])),
             GeomShape::Mesh(m) => Some((meshes.convex(r, dev, m), [1.0; 3])),
+            // Not drawn until SDF geoms are implemented.
+            #[cfg(feature = "planned")]
+            GeomShape::Sdf(_) => None,
             GeomShape::HField(h) => Some((meshes.hfield(r, dev, h), [1.0; 3])),
             GeomShape::Heightfield {
                 nx,

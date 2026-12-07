@@ -45,6 +45,8 @@ pub fn actuation(model: &Model, data: &mut Data) {
                 site_moment[i] = Some(m);
                 (0.0, vel)
             }
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this transmission"),
         };
         // With backlash the actuator sits on the motor side of the gap (see below).
         let play = data.actuator_play.get(i).copied().unwrap_or(0.0);
@@ -64,6 +66,8 @@ pub fn actuation(model: &Model, data: &mut Data) {
                 (ctrl[i] - act) / tau.max(MINVAL)
             }
             ActuatorDyn::Muscle(prm) => muscle_dynamics(ctrl[i], act, prm),
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this actuator dynamics type"),
         };
     }
 
@@ -130,6 +134,8 @@ pub fn actuation(model: &Model, data: &mut Data) {
                     *q += m * force;
                 }
             }
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this transmission"),
         }
     }
     // Gravity compensation through the actuators, then the joints' total force limits.
@@ -269,6 +275,8 @@ pub fn moment(model: &Model, data: &Data, i: usize) -> Vec<f64> {
         }
         Transmission::Site(s) => m = site_transmission(model, data, &s).1,
         Transmission::Body(b) => m = adhesion_moment(model, data, b),
+        #[cfg(feature = "planned")]
+        _ => crate::planned::not_yet("this transmission"),
     }
     m
 }

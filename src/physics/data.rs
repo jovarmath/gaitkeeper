@@ -256,6 +256,8 @@ impl Data {
                     crate::physics::actuator::site_transmission(model, &self, &s).0
                 }
                 crate::physics::model::Transmission::Body(_) => 0.0,
+                #[cfg(feature = "planned")]
+                _ => crate::planned::not_yet("this transmission"),
             };
             let len = a.gear[i] * q;
             match a.act_adr(i) {

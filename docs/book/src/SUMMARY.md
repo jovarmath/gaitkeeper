@@ -28,3 +28,4 @@
 ---
 
 [Appendix: commands and features](appendix-commands.md)
+[Appendix: the MuJoCo API in gaitkeeper](appendix-mujoco-api.md)

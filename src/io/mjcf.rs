@@ -2386,6 +2386,8 @@ impl<'a> Builder<'a, '_> {
             Transmission::Joint(j) => model.joints.range[j],
             Transmission::Tendon(t) => model.tendons.range[t],
             Transmission::Site(_) | Transmission::Body(_) => None,
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this transmission"),
         };
         let gear = match self.get(a, class, "gear") {
             Some(g) => nums(g)?.first().copied().unwrap_or(1.0),
@@ -2575,6 +2577,8 @@ impl<'a> Builder<'a, '_> {
                     }
                 }
             }
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this actuator kind"),
         }
         // Damping and armature the actuator adds to what it drives (gear² times).
         let (damping, armature) = (num("damping", 0.0)?, num("armature", 0.0)?);
@@ -2599,6 +2603,8 @@ impl<'a> Builder<'a, '_> {
                     ));
                 }
             }
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this transmission"),
         }
         if self.muscle_fallback.take() {
             self.warn(

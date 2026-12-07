@@ -259,6 +259,18 @@ pub enum ActuatorKind {
     Muscle,
     /// Anything else in MuJoCo's general form.
     General,
+    /// **Coming soon.** A DC motor (MuJoCo 4's `dcmotor`): voltage in, with winding
+    /// resistance and inductance, back-EMF, cogging and LuGre friction.
+    #[cfg(feature = "planned")]
+    DcMotor,
+    /// **Coming soon.** A PID servo (MuJoCo 4's `pid`): position and velocity setpoints,
+    /// integral and slew-rate states.
+    #[cfg(feature = "planned")]
+    Pid,
+    /// **Coming soon.** A geodesic servo on a ball or free joint's orientation (MuJoCo 4's
+    /// `orientation` on an SO3 transmission): 3 or 4 controls (exponential map or quaternion).
+    #[cfg(feature = "planned")]
+    Orientation,
 }
 
 /// What an actuator drives.
@@ -273,6 +285,22 @@ pub enum Transmission {
     /// Adhesion of a body (MuJoCo's `mjTRN_BODY`): pulls it along the normals of its
     /// contacts (their average; length 0). Needs contacts found before actuation.
     Body(usize),
+    /// **Coming soon.** A ball or free joint driven about an axis given in its parent's
+    /// frame (MuJoCo's `jointinparent`).
+    #[cfg(feature = "planned")]
+    JointInParent(usize),
+    /// **Coming soon.** A slider-crank linkage (MuJoCo's `slidercrank`): a slider site pushed
+    /// along its z axis by a rod of length `rod` to a crank site.
+    #[cfg(feature = "planned")]
+    SliderCrank {
+        slider: usize,
+        crank: usize,
+        rod: f64,
+    },
+    /// **Coming soon.** Torque on the relative orientation of a ball or free joint (MuJoCo's
+    /// `mjTRN_SO3`, 3 force outputs), for `ActuatorKind::Orientation`.
+    #[cfg(feature = "planned")]
+    So3(usize),
 }
 
 /// A site transmission (MuJoCo's `mjTRN_SITE`): the actuator pushes with force `gear[..3]`
@@ -301,6 +329,16 @@ pub enum ActuatorDyn {
     FilterExact(f64),
     /// Muscle activation: time constants `[activation, deactivation, smoothing width]`.
     Muscle([f64; 3]),
+    /// **Coming soon.** DC motor electrical dynamics (MuJoCo's `mjDYN_DCMOTOR`; parameters in
+    /// MuJoCo's `dynprm` layout).
+    #[cfg(feature = "planned")]
+    DcMotor([f64; 10]),
+    /// **Coming soon.** PID controller states, slew and integral (MuJoCo's `mjDYN_PID`).
+    #[cfg(feature = "planned")]
+    Pid([f64; 10]),
+    /// **Coming soon.** Dynamics from a plugin (MuJoCo's `mjDYN_USER` / `mjcb_act_dyn`).
+    #[cfg(feature = "planned")]
+    User(usize),
 }
 
 /// A muscle's force-length-velocity curves (MuJoCo's muscle model): peak force `force`
@@ -481,6 +519,11 @@ pub enum Integrator {
     /// (MuJoCo's `implicit`): the most stable for fast-spinning, many-jointed systems. Its
     /// matrix is not symmetric, so it is factored as `LU` (along the tree, no fill-in).
     Implicit,
+    /// **Coming soon.** MuJoCo 4's `discrete` integrator: the step as a discrete map, the
+    /// constraint problem solved in the effective (implicit) metric; with IPC contact for
+    /// flexes (`Flags::ipc`).
+    #[cfg(feature = "planned")]
+    Discrete,
 }
 
 /// A flat ground at `z = height`, with soft "penalty" contact.
@@ -562,6 +605,11 @@ pub enum GeomShape {
     /// MuJoCo's heightfield (see `hfield::HField`): exact prism collision, constraint
     /// solver only. Unlike `Heightfield` it is centred on the geom and follows its rotation.
     HField(std::sync::Arc<crate::collision::hfield::HField>),
+    /// **Coming soon.** A shape given by a signed distance function from a plugin
+    /// (`physics::plugin::Sdf`; MuJoCo's `mjGEOM_SDF`), collided by gradient descent as
+    /// MuJoCo does.
+    #[cfg(feature = "planned")]
+    Sdf(usize),
 }
 
 /// Geometry collision spheres can touch. On the world body it is static terrain (stairs,
@@ -628,6 +676,13 @@ pub enum EqualityKind {
     Joint,
     /// The same for tendon lengths (offsets from their length at `qpos0`).
     Tendon,
+    /// **Coming soon.** Every edge of a flex keeps its length (MuJoCo's `mjEQ_FLEX`).
+    #[cfg(feature = "planned")]
+    Flex,
+    /// **Coming soon.** Strain of a trilinear or quadratic flex held (MuJoCo's
+    /// `mjEQ_FLEXSTRAIN`, B-bar).
+    #[cfg(feature = "planned")]
+    FlexStrain,
 }
 
 /// Equality constraints, one entry per constraint. `data` has MuJoCo's `eq_data` layout:
@@ -1093,6 +1148,8 @@ impl Model {
                 assert!(b < self.nbody(), "no body {b}");
                 usize::MAX
             }
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("this transmission"),
         };
         for r in [desc.ctrlrange, desc.forcerange, desc.actrange]
             .into_iter()
@@ -1415,6 +1472,8 @@ impl Model {
                 let center = [pos[0] + c[0], pos[1] + c[1], pos[2] + c[2]];
                 self.add_box_points(body, center, quat, half, point_radius);
             }
+            #[cfg(feature = "planned")]
+            _ => crate::planned::not_yet("SDF geoms"),
         }
         self.only_for(s0, UsedBy::Penalty);
         let g = self.push_geom(body, pos, quat, shape, [0.6, 0.6, 0.6, 1.0]);

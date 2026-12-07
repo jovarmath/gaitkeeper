@@ -109,8 +109,57 @@ pub enum CameraMode {
     TargetBodyCom(usize),
 }
 
+/// **Coming soon** (feature `planned`): how a camera maps the world to its picture
+/// (MuJoCo's `mjtProjection`).
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Projection {
+    #[default]
+    Perspective,
+    /// Parallel rays; `fovy` is then the picture's height in metres.
+    Orthographic,
+    /// A fisheye lens (Kannala-Brandt model, coefficients `k`).
+    Fisheye { k: [f64; 4] },
+}
+
+/// **Coming soon** (feature `planned`): a camera's lens as a real camera's datasheet gives
+/// it (MuJoCo's `focal`, `principal`, `sensorsize`, `resolution`), instead of `fovy`.
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Intrinsics {
+    /// Focal length (m), x and y.
+    pub focal: [f64; 2],
+    /// Principal point offset (m).
+    pub principal: [f64; 2],
+    /// Sensor size (m).
+    pub sensor_size: [f64; 2],
+    /// Pixels.
+    pub resolution: [usize; 2],
+}
+
+/// **Coming soon** (feature `planned`): each pixel's surface normal (camera frame) and
+/// distance along its ray (not along the axis), as MuJoCo 4's camera outputs `normal` and
+/// `dist`.
+#[cfg(feature = "planned")]
+pub fn normal_image(model: &Model, data: &Data, cam: usize, width: usize, height: usize) -> (Vec<[f32; 3]>, Vec<f32>) {
+    let _ = (model, data, cam, width, height);
+    crate::planned::not_yet("normal_image")
+}
+
 #[cfg(feature = "planned")]
 impl Model {
+    /// **Coming soon.**
+    pub fn set_camera_projection(&mut self, cam: usize, projection: Projection) {
+        let _ = (cam, projection);
+        crate::planned::not_yet("Model::set_camera_projection")
+    }
+
+    /// **Coming soon.**
+    pub fn set_camera_intrinsics(&mut self, cam: usize, intrinsics: Intrinsics) {
+        let _ = (cam, intrinsics);
+        crate::planned::not_yet("Model::set_camera_intrinsics")
+    }
+
     /// **Coming soon.** Set how camera `cam` moves.
     pub fn set_camera_mode(&mut self, cam: usize, mode: CameraMode) {
         let _ = (cam, mode);
