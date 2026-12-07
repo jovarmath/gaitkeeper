@@ -10,8 +10,11 @@
 //! - `gnss.csv`: every GNSS fix (the maze is placed in Zurich);
 //! - with `--camera`: `rgb/`, `depth/`, `seg/`: RGB-D and segmentation at 2 frames a second;
 //!
-//! and scores the drive (success, SPL, collisions, clearance, people) and the odometry
-//! against the truth (ATE, RPE). `--people N` puts N people walking the maze, who do not avoid the robot (nor it them).
+//! - `mapped_truth.*`, `mapped_odom.*`: occupancy maps built from the scans at the true
+//!   and at the odometry's poses;
+//!
+//! and scores the drive (success, SPL, collisions, clearance, people), the odometry
+//! against the truth (ATE, RPE), and both maps against the maze. `--people N` puts N people walking the maze, who do not avoid the robot (nor it them).
 //!
 //!     cargo run --release --example nav_maze -- [out_dir] [--3d] [--camera] [--people N] [--seed N]
 
@@ -22,7 +25,8 @@ use gaitkeeper::nav::drive::{
 };
 use gaitkeeper::nav::gnss::{Fix, Geodetic, NavSat, NavSatSensor};
 use gaitkeeper::nav::lidar::{Lidar, LidarSensor};
-use gaitkeeper::nav::map::OccupancyGrid;
+use gaitkeeper::nav::map::{OccupancyGrid, score};
+use gaitkeeper::nav::mapping::OccupancyMapper;
 use gaitkeeper::nav::scenario::NavMonitor;
 use gaitkeeper::nav::trajectory::{Align, Trajectory, ate, rpe};
 use gaitkeeper::nav::{Pose, export, ground_truth};
@@ -129,6 +133,15 @@ fn main() -> std::io::Result<()> {
         seed,
     );
     let mut frames = 0;
+    let size = [maze.width as f64 * res, maze.height as f64 * res];
+    let mut map_true = OccupancyMapper::new(maze.origin, size, 0.05);
+    let mut map_odom = map_true.clone();
+    // Where the lidar sits on the base, to place scans at the odometry's pose.
+    let (lidar_pos, lidar_quat) = (
+        model.sites.pos[robot.lidar_site],
+        model.sites.quat[robot.lidar_site],
+    );
+    let base_z = ground_truth(&model, &mut data, robot.base).pos[2];
     let mut watch = NavMonitor::new(&model, robot.base, goal, 0.05, 0.12).with_people(&people);
     watch.optimal = Some(
         path.windows(2)
@@ -185,6 +198,11 @@ fn main() -> std::io::Result<()> {
         let t0 = std::time::Instant::now();
         if let Some(scan) = lidar.update(&model, &mut data) {
             scan_time += t0.elapsed().as_secs_f64();
+            map_true.insert_scan(&scan);
+            let b = Pose::from_2d(o);
+            let p = gaitkeeper::math::quat_rotate(b.quat, lidar_pos);
+            let q = gaitkeeper::math::quat_mul(b.quat, lidar_quat);
+            map_odom.insert_scan_at(&scan, [b.pos[0] + p[0], b.pos[1] + p[1], base_z + p[2]], q);
             export::write_pcd(out.join(format!("scans/{scans:06}.pcd")), &scan.points())?;
             scans += 1;
         } else {
@@ -276,6 +294,22 @@ fn main() -> std::io::Result<()> {
         rt.rmse,
         rr.rmse.to_degrees()
     );
+    for (name, m) in [("true poses", &map_true), ("odometry", &map_odom)] {
+        let g = m.to_grid();
+        let s = score(&g, &maze, 1);
+        println!(
+            "map from {name}: precision {:.2}, recall {:.2}, explored {:.0}%",
+            s.precision,
+            s.recall,
+            100.0 * s.coverage
+        );
+        let stem = if name == "odometry" {
+            "mapped_odom"
+        } else {
+            "mapped_truth"
+        };
+        g.save_ros(out.join(stem))?;
+    }
     println!("written to {}", out.display());
     Ok(())
 }

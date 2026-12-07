@@ -19,6 +19,7 @@ on, in Gazebo's and ROS's conventions:
 | actors (people walking trajectories) | `nav::actors::Person` (legs that step) |
 | navigation benchmarks (BARN, Arena-Rosnav, SocNavBench) | `nav::scenario::NavMonitor` |
 | `evo` (ATE, RPE), TUM and KITTI files | `nav::trajectory` |
+| occupancy mapping (GMapping's and Cartographer's grids) | `nav::mapping` |
 | PCD, KITTI `.bin` clouds | `nav::export` |
 
 `cargo run --release --example nav_maze` puts it all together. A robot drives an A*
@@ -272,6 +273,14 @@ println!("ATE {:.3} m, RPE {:.3} m/s, {:.2}°/s", a.rmse, trans.rmse, rot.rmse.t
 # }
 ```
 
+**Maps.** `nav::mapping::OccupancyMapper` is the mapping half of a 2D SLAM system: rays
+from scans, accumulated as log odds. `insert_scan` places each scan at the sensor's true
+pose, giving the map a perfect SLAM would build. `insert_scan_at` places it at an
+estimated pose, giving the map that estimate would build. In the maze, scans at the true
+poses map the walls with precision 1.00. The same scans at wheel odometry's poses, which
+drift by 0.13 m, give 0.75, with doubled and smeared walls. That gap is what a SLAM
+system's scan matching and loop closure have to close.
+
 `Align::Similarity` also fits a scale, for monocular SLAM. Trajectories read and write
 the TUM format (`time x y z qx qy qz qw`) and write KITTI's, so `evo` and the benchmarks'
 own tools can score them too. Maps are scored with `nav::map::score(&map, &truth,
@@ -291,6 +300,7 @@ out/truth.tum, out/odom.tum    trajectories
 out/scans/000000.pcd ...       every scan
 out/imu.csv                    every IMU reading
 out/gnss.csv                   every GNSS fix
+out/mapped_truth.*, mapped_odom.*   maps from the scans at true and odometry poses
 out/rgb, depth, seg/           camera frames (--camera)
 ```
 

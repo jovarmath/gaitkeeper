@@ -10,6 +10,7 @@
 //! - `map`: occupancy grids (ROS's), worlds from maps and mazes, ground-truth maps, map
 //!   scores, A* paths.
 //! - `scenario`: navigation scores (success, SPL, collisions, clearance, people).
+//! - `mapping`: occupancy mapping from scans (log odds), true or estimated poses.
 //! - `trajectory`: ATE and RPE (as `evo`), TUM and KITTI trajectory files.
 //! - `export`: point clouds as PCD, KITTI `.bin` and PLY.
 //!
@@ -22,6 +23,7 @@ pub mod export;
 pub mod gnss;
 pub mod lidar;
 pub mod map;
+pub mod mapping;
 pub mod noise;
 pub mod scenario;
 pub mod trajectory;
