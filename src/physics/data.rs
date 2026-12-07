@@ -94,6 +94,8 @@ pub struct Data {
     pub actuator_acc0: Vec<f64>,
     /// Ground contact forces mapped onto the joints, length `nv`.
     pub qfrc_contact: Vec<f64>,
+    /// Inverse dynamics (`inverse`): the joint forces that give `qacc`, length `nv`.
+    pub qfrc_inverse: Vec<f64>,
     /// Where each mocap body is (`Model::set_mocap`), in world coordinates: set these to
     /// move them. They start at the bodies' own poses.
     pub mocap_pos: Vec<Vec3>,
@@ -193,6 +195,7 @@ impl Data {
             act_dot: vec![0.0; model.actuators.na()],
             actuator_acc0: Vec::new(),
             qfrc_contact: vec![0.0; nv],
+            qfrc_inverse: vec![0.0; nv],
             mocap_pos: Self::mocap0(model).0,
             mocap_quat: Self::mocap0(model).1,
             sphere_xpos: vec![[0.0; 3]; ns],

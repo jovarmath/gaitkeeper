@@ -38,7 +38,7 @@ pub mod ui;
 pub mod world;
 
 pub use physics::data::Data;
-pub use physics::dynamics::{energy, forward, step};
+pub use physics::dynamics::{energy, forward, inverse, step};
 pub use physics::model::{
     ActuatorDesc, ActuatorDyn, ActuatorKind, BodyDesc, GeomShape, GroundContact, Integrator,
     JointKind, Model, Solver, Surface, Transmission, VisualShape, WORLD,

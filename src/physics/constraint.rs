@@ -251,7 +251,7 @@ impl Rows {
     }
 
     /// `out = J x`.
-    fn mul(&self, x: &[f64], out: &mut [f64]) {
+    pub(crate) fn mul(&self, x: &[f64], out: &mut [f64]) {
         for (i, o) in out.iter_mut().enumerate() {
             let (c, v) = self.row(i);
             *o = c.iter().zip(v).map(|(&c, v)| v * x[c]).sum();
@@ -259,7 +259,7 @@ impl Rows {
     }
 
     /// `out += Jᵀ f`.
-    fn mul_t_add(&self, f: &[f64], out: &mut [f64]) {
+    pub(crate) fn mul_t_add(&self, f: &[f64], out: &mut [f64]) {
         for (i, &fi) in f.iter().enumerate() {
             if fi != 0.0 {
                 let (c, v) = self.row(i);
@@ -1336,7 +1336,7 @@ fn deriv_quat(q: [f64; 4], w: Vec3) -> [f64; 4] {
 
 /// The constraint cost at `jar = J a − aref`: each row's force into `force`, and each
 /// active block of the cost's Hessian (in row space) to `block(first row, rows, values)`.
-fn evaluate(
+pub(crate) fn evaluate(
     rows: &Rows,
     jar: &[f64],
     force: &mut [f64],

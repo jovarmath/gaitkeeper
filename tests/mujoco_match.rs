@@ -694,3 +694,81 @@ fn mocap_bodies_match_mujoco() {
         data.qpos[0]
     );
 }
+
+/// Inverse dynamics (`scripts/inverse_reference.py`): at states along a trajectory with an
+/// acceleration near the real one, the joint forces that give it (`qfrc_inverse`) and the
+/// constraint forces it implies: contacts (pyramidal and elliptic), equalities, limits,
+/// joint and tendon friction.
+#[test]
+fn inverse_dynamics_matches_mujoco() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    for name in [
+        "contact",
+        "contact_elliptic",
+        "equality",
+        "ball_limits",
+        "go2_floor",
+        "noslip",
+        "tendon",
+    ] {
+        let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
+        let model = mjcf.model;
+        let refs: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{dir}inverse_{name}.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
+        let mut data = Data::new(&model);
+        let (mut worst, mut worst_c) = (0.0f64, 0.0f64);
+        for s in refs["samples"].as_array().unwrap() {
+            data.qpos.copy_from_slice(&vec(&s["qpos"]));
+            data.qvel.copy_from_slice(&vec(&s["qvel"]));
+            data.qacc.copy_from_slice(&vec(&s["qacc"]));
+            gaitkeeper::inverse(&model, &mut data);
+            assert_eq!(
+                data.efc.len(),
+                s["nefc"].as_u64().unwrap() as usize,
+                "{name}: constraint rows"
+            );
+            worst = worst.max(rel_err(&data.qfrc_inverse, &vec(&s["qfrc_inverse"])));
+            worst_c = worst_c.max(rel_err(&data.qfrc_contact, &vec(&s["qfrc_constraint"])));
+        }
+        println!("{name}: qfrc_inverse {worst:.1e}, constraint forces {worst_c:.1e}");
+        assert!(worst < 1e-9 && worst_c < 1e-9, "{name} differs");
+    }
+}
+
+/// Forward then inverse gives back the forces that went in: whatever the controls, contacts
+/// and constraints, inverse(forward's acceleration) = applied + actuator forces, as far as
+/// the forward solve converged (on the Go2 it stops at 4e-8; MuJoCo's round trip of the same
+/// state is off by the same 3.9e-8).
+#[test]
+fn inverse_undoes_forward() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    for name in ["go2_floor", "contact_elliptic", "equality"] {
+        let mjcf = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
+        let mut model = mjcf.model;
+        if let gaitkeeper::Solver::Constraint(o) = &mut model.solver {
+            o.tolerance = 1e-15;
+            o.iterations = 1000;
+            o.ls_tolerance = 1e-15;
+        }
+        let mut data = Data::new(&model);
+        for i in 0..300 {
+            for (k, c) in data.ctrl.iter_mut().enumerate() {
+                *c = 0.3 * ((i * 7 + k * 13) as f64 * 0.1).sin();
+            }
+            data.qfrc_applied[0] = 2.0 * (i as f64 * 0.05).cos();
+            step(&model, &mut data);
+        }
+        forward(&model, &mut data);
+        let want: Vec<f64> = (0..model.nv())
+            .map(|d| data.qfrc_applied[d] + data.qfrc_actuator[d])
+            .collect();
+        data.qacc = data.qacc_solver.clone();
+        gaitkeeper::inverse(&model, &mut data);
+        let e = rel_err(&data.qfrc_inverse, &want);
+        println!("{name}: inverse(forward) − applied − actuator: {e:.1e}");
+        assert!(e < 1e-7, "{name}: {e:.1e}");
+    }
+}

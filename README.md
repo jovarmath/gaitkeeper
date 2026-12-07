@@ -224,6 +224,25 @@ data.mocap_pos[id] = [0.2 * data.time.sin(), 0.0, 1.0];
 `tests/fixtures/mocap.xml` (a pusher sweeping a crate, a hand carrying a welded capsule and
 a pendulum) matches MuJoCo to 1e-10 over 1000 steps.
 
+## Inverse dynamics
+
+`gaitkeeper::inverse` (MuJoCo's `mj_inverse`) answers the opposite question to `forward`:
+given `qpos`, `qvel` and a wanted `qacc`, which joint forces produce it
+(`data.qfrc_inverse`)? Contacts, limits and equalities included: with soft constraints the
+force each one exerts follows from the acceleration (`data.qfrc_contact`, `data.efc`). Use
+it for the torques a motion needs (feedforward, motor sizing) or the contact forces of a
+recorded motion.
+
+```rust
+data.qacc.copy_from_slice(&wanted);
+gaitkeeper::inverse(&model, &mut data);
+let torques = &data.qfrc_inverse; // = what the actuators and applied forces must supply
+```
+
+It matches MuJoCo's to 1e-12 on seven fixtures (contacts with both cones, equalities, limits,
+joint and tendon friction; `scripts/inverse_reference.py`), and undoes `forward`. `qacc` is
+continuous time (MuJoCo's `invdiscrete` flag is not supported yet).
+
 ## Contact, terrain and objects
 
 Robots touch the world through **collision shapes** on their bodies: spheres

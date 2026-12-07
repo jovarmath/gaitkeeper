@@ -877,6 +877,70 @@ fn forward_inner(model: &Model, data: &mut Data) {
     couple_contacts(model, data);
 }
 
+/// Inverse dynamics (MuJoCo's `mj_inverse`): the joint forces that make the robot move with
+/// acceleration `data.qacc` at its `qpos` and `qvel`, into `data.qfrc_inverse`.
+///
+/// `qfrc_inverse = M qacc + bias − passive − constraint`, where the constraint forces are
+/// the ones that acceleration implies: with the constraint solver's soft contacts, limits and
+/// equalities, each row's force follows from how fast it is being violated (MuJoCo's
+/// `mj_invConstraint`; with penalty contacts, from the state alone). So it is what the
+/// actuators and applied forces must supply together: after `forward`,
+/// `inverse` of `data.qacc_solver` (MuJoCo's `qacc`) gives back
+/// `qfrc_applied + qfrc_actuator`. `data.qfrc_contact` gets the constraint forces and
+/// `data.efc` the rows. `qacc` is continuous time (MuJoCo without `invdiscrete`).
+///
+/// Uses: torques a motion needs (feedforward for a controller, motor sizing), the
+/// contact forces of a recorded motion, checking a model.
+pub fn inverse(model: &Model, data: &mut Data) {
+    use crate::physics::model::Solver;
+    let nv = model.nv();
+    fwd_position(model, data);
+    fwd_velocity(model, data);
+    crate::physics::tendon::tendon_kinematics(model, data);
+    mass_matrix(model, data);
+    bias_forces(model, data);
+    passive_forces(model, data);
+    data.qfrc_contact.fill(0.0);
+    match model.solver {
+        Solver::Penalty => contact_forces(model, data),
+        Solver::Constraint(opts) => {
+            detect_contacts(model, data);
+            copy_tree(model, &mut data.qld, &data.qm);
+            factor_mass_matrix(model, data);
+            let mut rows = crate::physics::constraint::make_rows(model, data, &opts);
+            let n = rows.len();
+            let mut jar = vec![0.0; n];
+            rows.mul(&data.qacc, &mut jar);
+            for (j, a) in jar.iter_mut().zip(&rows.aref) {
+                *j -= a;
+            }
+            let mut force = vec![0.0; n];
+            crate::physics::constraint::evaluate(&rows, &jar, &mut force, |_, _, _| {});
+            rows.mul_t_add(&force, &mut data.qfrc_contact);
+            rows.force = force;
+            data.sphere_force.fill([0.0; 3]);
+            for k in 0..data.contacts.len() {
+                use crate::collision::Collider;
+                let f = crate::physics::constraint::contact_force(&rows, k);
+                let c = data.contacts[k].contact;
+                data.contacts[k].force = f;
+                if let Collider::Sphere(s) = c.pair[1] {
+                    data.sphere_force[s] = add(data.sphere_force[s], f);
+                }
+                if let Collider::Sphere(s) = c.pair[0] {
+                    data.sphere_force[s] = sub(data.sphere_force[s], f);
+                }
+            }
+            data.efc = rows;
+        }
+    }
+    for i in 0..nv {
+        let m_qacc: f64 = (0..nv).map(|j| data.qm[i * nv + j] * data.qacc[j]).sum();
+        data.qfrc_inverse[i] =
+            m_qacc + data.qfrc_bias[i] - data.qfrc_passive[i] - data.qfrc_contact[i];
+    }
+}
+
 /// For each free joint whose body carries nothing else that moves (MuJoCo's free rigid
 /// subtree), the 6×6 block `M − h·∂f/∂q̇` of its DOFs including the derivative of the
 /// gyroscopic and centrifugal bias (MuJoCo's `mjd_freeMhat`). Needs the unfactored `qld`.
@@ -1815,5 +1879,30 @@ mod tests {
             k0 + p0,
             k1 + p1
         );
+    }
+
+    #[test]
+    fn inverse_undoes_forward_with_penalty_contacts() {
+        // The quadruped standing on its feet (penalty contacts), servos holding it.
+        let mut model = crate::models::quadruped(1e-3);
+        model.dof_damping.fill(0.0);
+        let mut data = Data::new(&model);
+        for _ in 0..800 {
+            step(&model, &mut data);
+        }
+        data.qfrc_applied[3] = 5.0;
+        forward(&model, &mut data);
+        assert!(data.contacts.iter().any(|c| c.force[2] > 1.0), "standing");
+        // The continuous acceleration (forward's takes contact damping implicitly).
+        let mut qacc = data.qfrc_total.clone();
+        copy_tree(&model, &mut data.qld, &data.qm);
+        factor_mass_matrix(&model, &mut data);
+        solve_mass_matrix(&model, &data.qld, &mut qacc);
+        data.qacc = qacc;
+        inverse(&model, &mut data);
+        for d in 0..model.nv() {
+            let want = data.qfrc_applied[d] + data.qfrc_actuator[d];
+            assert!((data.qfrc_inverse[d] - want).abs() < 1e-9, "dof {d}");
+        }
     }
 }
