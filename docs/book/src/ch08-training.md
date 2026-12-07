@@ -1,6 +1,6 @@
-# 5. Training
+# Training
 
-Chapter 4's `Hold` task, learned instead of hand-written. Needs the `rl` feature
+Chapter 7's `Hold` task, learned instead of hand-written. Needs the `rl` feature
 (`gaitkeeper = { ..., features = ["rl"] }`), which brings in
 [Burn](https://burn.dev) for the networks; programs also depend on `burn` for its
 `Device`.
@@ -101,7 +101,7 @@ mean distance from the target: 0.098 rad
 ```
 
 Most of the learning happens in the first 15 iterations. The result is a little better than
-chapter 4's hand-written controller (0.94 against 0.92 reward per step).
+chapter 7's hand-written controller (0.94 against 0.92 reward per step).
 
 The table `train` prints, one row per iteration:
 
@@ -144,4 +144,4 @@ cargo run --release --example play  --features rl,studio -- --policy policies/tr
 `examples/cartpole.rs` is a complete program in one file, robot from URDF to trained
 policy (under a minute): the template for your own.
 
-Next: [sim to real](06-sim-to-real.md).
+Next: [Sim to real](ch09-sim-to-real.md).

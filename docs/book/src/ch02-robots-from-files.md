@@ -1,4 +1,4 @@
-# 2. Robots from files
+# Robots from files
 
 Building bodies by hand is fine for a pendulum; real robots come as files. gaitkeeper reads
 both common formats into the same `Model`.
@@ -52,7 +52,7 @@ assert!((data.qpos[0] - 0.3).abs() < 0.15, "{}", data.qpos[0]);
 ```
 
 `MjcfOptions { constraint_solver: true }` uses MuJoCo's constraint solver for contacts and
-limits, which is what MJCF files are made for. Each Menagerie model is checked against
+limits, which is what MJCF files are made for (chapter 4). Each Menagerie model is checked against
 MuJoCo itself (`examples/menagerie.rs`): positions agree after hundreds of steps, and the
 step takes about the same time (0.83× MuJoCo's on average).
 
@@ -94,22 +94,4 @@ Everything has a name and an index; code uses indices, so look them up once:
 | `model.site_id("imu")` | site index |
 | `data.sensor(&model, "gyro")` | a sensor's reading |
 
-## Two contact solvers
-
-`model.solver` says how contacts and joint limits push back:
-
-- **`Solver::Constraint(..)`**: MuJoCo's soft constraints, solved together every step.
-  Firm contacts at ordinary timesteps (2 ms), friction cones, every shape pair (boxes,
-  capsules, meshes, heightfields). Use this for anything that matters; MJCF files get it
-  with `constraint_solver: true`.
-- **`Solver::Penalty`**: a spring and damper per contact; the only thing touching is
-  collision *spheres* against the ground and boxes. Simple, very fast, and what the GPU
-  backend runs; needs smaller timesteps for stiff contact.
-
-```rust
-use gaitkeeper::prelude::*;
-let mut model = gaitkeeper::models::quadruped(2e-3); // built with penalty contact
-model.solver = gaitkeeper::Solver::Constraint(Default::default());
-```
-
-Next: [worlds](03-worlds.md).
+Next: [Worlds](ch03-worlds.md).

@@ -1,4 +1,4 @@
-# 3. Worlds
+# Worlds
 
 A robot needs somewhere to be: a floor, stairs, things to push. Three ways to build one,
 from code to text to live.
@@ -81,23 +81,6 @@ assert_eq!(sb.data.time, 0.0);
 
 `sb.command("help")` lists the commands.
 
-## The studio app
+Chapter 6 shows the same sandbox in the studio app.
 
-`gaitkeeper` is the simulator as an app: a 3D view, panels for the simulation, the
-selected body, every actuator's control, adding scene items, physics settings.
-
-```text
-cargo run --release --features studio                               # built-in quadruped
-cargo run --release --features studio -- path/to/scene.xml          # any MJCF
-cargo run --release --features studio -- robot.urdf --fixed         # a URDF arm
-cargo run --release --features studio -- scene.xml --world playground --add "ball pos=1,0,1"
-cargo run --release --features studio -- scene.xml --screenshot shot.png   # no window
-```
-
-In the view: drag to turn, right-drag (or Shift+drag) to slide, scroll to zoom, double-click a body to
-select it, Ctrl+drag to pull it. Tick **plots** to plot energy, joint positions and
-velocities, controls, actuator forces, sensors or tendon lengths over time; the last 30 s
-are kept, and the **rewind** slider (or a click in a plot) puts the world back at any
-moment of them.
-
-Next: [tasks](04-tasks.md).
+Next: [Contact and constraints](ch04-contact.md).

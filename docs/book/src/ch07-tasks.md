@@ -1,8 +1,8 @@
-# 4. Tasks
+# Tasks
 
 To train a controller you say three things: what it **sees**, what it **controls**, and what
 counts as **doing well**. In gaitkeeper that is a `Task`. `VecEnv` then runs the task in
-many copies of the world at once, for a learner (chapter 5) or for your own tests.
+many copies of the world at once, for a learner (chapter 8) or for your own tests.
 
 ## The loop
 
@@ -133,4 +133,4 @@ assert!(pd > nothing + 0.3);
 `train::tasks::walk::QuadrupedWalk` is a complete locomotion task (velocity tracking, gait
 clock, foot-slip and smoothness terms) to read next to this one.
 
-Next: [training](05-training.md).
+Next: [Training](ch08-training.md).

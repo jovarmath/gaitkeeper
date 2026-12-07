@@ -1,4 +1,4 @@
-# 6. Sim to real
+# Sim to real
 
 A policy that is perfect in simulation can fail on the robot. The simulator's robot is not
 the real one: masses and motors differ by a few percent, the floor is more or less
@@ -82,7 +82,7 @@ episode: `Randomization { backlash: Some([0.0, 0.01]), .. }`.
 ## Checking a controller under all of it
 
 Turning these on is two calls on the `VecEnv`. Before training, it is worth seeing how a
-controller you already have copes. Here, chapter 4's PD controller:
+controller you already have copes. Here, chapter 7's PD controller:
 
 ```rust
 use gaitkeeper::prelude::*;
@@ -183,7 +183,7 @@ errors. Its gravity term (`0.49 sin q`) assumes the nominal mass, so heavier arm
 policy trained with the same `randomize` and `realism` settings learns to cope with
 exactly these conditions. For a walking robot the differences are much larger.
 
-## 4. Taking the policy to the robot
+## 5. Taking the policy to the robot
 
 `Ppo::policy()` gives the trained actor on its own (`train::policy::Policy`): the
 observation scaling from training, the layers, and the clamp to [-1, 1]. Save it in either
@@ -250,3 +250,5 @@ action = policy.run(["action"], {"obs": obs.reshape(1, -1).astype(np.float32)})[
    than in training (as in the check above).
 5. On the robot: the same observation code, the same action scaling, actuator limits on,
    and a way to stop it at once.
+
+Next: [Control: inverse dynamics and derivatives](ch10-control.md).

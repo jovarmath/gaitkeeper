@@ -14,8 +14,8 @@
 //! | [`ui`] | the studio app (feature `studio`) |
 //!
 //! The common types are at the root (`gaitkeeper::Model`, `gaitkeeper::step`, ...), and
-//! `use gaitkeeper::prelude::*` brings in what most programs need. Tutorials are in
-//! `docs/tutorial/`.
+//! `use gaitkeeper::prelude::*` brings in what most programs need. The book, `docs/book/`,
+//! teaches it chapter by chapter (`mdbook serve docs/book`).
 //!
 //! ```
 //! use gaitkeeper::prelude::*;
@@ -59,22 +59,38 @@ pub mod prelude {
     };
 }
 
-/// The tutorial chapters (`docs/tutorial/`): `cargo test` compiles and runs their code.
+/// The book (`docs/book/`): `cargo test` compiles and runs the code in every chapter.
 #[cfg(doctest)]
-mod tutorial {
-    #[doc = include_str!("../docs/tutorial/README.md")]
-    struct Index;
-    #[doc = include_str!("../docs/tutorial/01-first-simulation.md")]
+mod book {
+    #[doc = include_str!("../docs/book/src/introduction.md")]
+    struct Introduction;
+    #[doc = include_str!("../docs/book/src/getting-started.md")]
+    struct GettingStarted;
+    #[doc = include_str!("../docs/book/src/ch01-first-simulation.md")]
     struct FirstSimulation;
-    #[doc = include_str!("../docs/tutorial/02-robots-from-files.md")]
+    #[doc = include_str!("../docs/book/src/ch02-robots-from-files.md")]
     struct RobotsFromFiles;
-    #[doc = include_str!("../docs/tutorial/03-worlds.md")]
+    #[doc = include_str!("../docs/book/src/ch03-worlds.md")]
     struct Worlds;
-    #[doc = include_str!("../docs/tutorial/04-tasks.md")]
+    #[doc = include_str!("../docs/book/src/ch04-contact.md")]
+    struct Contact;
+    #[doc = include_str!("../docs/book/src/ch05-sensors-and-cameras.md")]
+    struct SensorsAndCameras;
+    #[doc = include_str!("../docs/book/src/ch06-studio.md")]
+    struct Studio;
+    #[doc = include_str!("../docs/book/src/ch07-tasks.md")]
     struct Tasks;
     #[cfg(feature = "rl")]
-    #[doc = include_str!("../docs/tutorial/05-training.md")]
+    #[doc = include_str!("../docs/book/src/ch08-training.md")]
     struct Training;
-    #[doc = include_str!("../docs/tutorial/06-sim-to-real.md")]
+    #[doc = include_str!("../docs/book/src/ch09-sim-to-real.md")]
     struct SimToReal;
+    #[doc = include_str!("../docs/book/src/ch10-control.md")]
+    struct Control;
+    #[doc = include_str!("../docs/book/src/ch11-how-it-works.md")]
+    struct HowItWorks;
+    #[doc = include_str!("../docs/book/src/ch12-mujoco.md")]
+    struct MatchingMujoco;
+    #[doc = include_str!("../docs/book/src/appendix-commands.md")]
+    struct Commands;
 }

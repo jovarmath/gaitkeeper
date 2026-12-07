@@ -1,0 +1,6 @@
+[book]
+title = "The gaitkeeper Book"
+description = "Simulate robots, train controllers, and take them to hardware, in Rust."
+language = "en"
+src = "src"
+

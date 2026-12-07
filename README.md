@@ -3,13 +3,15 @@
 A small rigid-body physics simulator in Rust (MuJoCo-style `Model` / `Data`),
 with batched CPU and GPU backends for training, and its own app to watch and steer it.
 
-**New here? Start with the [tutorial](docs/tutorial/README.md)**: first simulation, robots
-from files, worlds, tasks, training, and taking a policy to a real robot.
+**New here? Read [the gaitkeeper book](docs/book/src/introduction.md)**: a first
+simulation, robots from files, worlds, contact, sensors and cameras, the app, tasks,
+training, taking a policy to a real robot, control, and how it all works
+(`mdbook serve docs/book` for the web version).
 
 ## Layout
 
 The code is in layers; each uses only the ones above it. Start with the
-[tutorial](docs/tutorial/README.md).
+[book](docs/book/src/introduction.md).
 
 | Folder | What it holds |
 |---|---|
@@ -23,7 +25,7 @@ The code is in layers; each uses only the ones above it. Start with the
 | `src/ui/` | `studio/`: the `gaitkeeper` app (feature `studio`). `forms.rs`: its forms for adding things. |
 | `src/main.rs` | The `gaitkeeper` command. |
 | `tests/mujoco_match.rs` | Checks our dynamics against MuJoCo itself (see below). |
-| `docs/tutorial/` | Step-by-step tutorials. |
+| `docs/book/` | The gaitkeeper book (mdBook), every code block compiled by `cargo test`. |
 
 ## Commands
 
@@ -413,7 +415,7 @@ If it falls over, type `upright` to put it back on its feet where it lies (or Re
 - subtree centre of mass, its velocity and angular momentum; potential and kinetic
   energy; clock.
 
-Readings are exact and CPU only; for training, `VecEnv::realism` adds noise, bias, delay and dropouts (tutorial chapter 6). The robot example adds
+Readings are exact and CPU only; for training, `VecEnv::realism` adds noise, bias, delay and dropouts (book chapter 9). The robot example adds
 an IMU on the base (`imu_quat`, `imu_gyro`, `imu_vel`).
 
 ### Cameras
