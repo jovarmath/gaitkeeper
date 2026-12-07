@@ -7,7 +7,7 @@ on, in Gazebo's and ROS's conventions:
 
 | Gazebo / ROS | gaitkeeper |
 |---|---|
-| `gpu_lidar` / `ray` sensor | `nav::lidar` (2D and 3D, plus rolling scans) |
+| `gpu_lidar` / `ray` sensor | `nav::lidar` (2D and 3D, intensity, rolling scans) |
 | `<noise type="gaussian">` | `nav::noise::Noise` (same fields) |
 | `imu` sensor | `nav::drive::ImuSensor` |
 | `DiffDrive` system, `cmd_vel` | `nav::drive::DiffDrive` |
@@ -129,10 +129,19 @@ is a 16-beam 3D lidar like a Velodyne VLP-16. Ranges follow ROS (REP 117): `+∞
 return within range, `−∞` means closer than the minimum. A scan comes in four forms:
 
 - `ranges`: the raw numbers;
-- `points()`: points in the sensor frame, each with its ring, time and the body it hit,
-  which works as a segmentation label;
+- `points()`: points in the sensor frame, each with its intensity, ring, time and the
+  body it hit, which works as a segmentation label;
 - `points_world()`: the true, deskewed world cloud;
 - `laser_scan(row)`: a ROS `LaserScan`.
+
+**Intensity and dropouts.** Each return carries an intensity: the surface's
+reflectivity times the cosine of the angle it is hit at (a Lambertian surface, as
+calibrated lidars report it). A geom's reflectivity is its colour's brightness unless
+`Lidar::reflectivity` sets it, and the ground uses `ground_reflectivity`. With `rated`
+set to the datasheet's figure (`Lidar::os1_64` is rated 120 m at 80%), a return weaker
+than the rated one is lost. Dark, far and grazing surfaces then vanish from scans, as
+they do on a real lidar. Sensors whose rows are unevenly spaced take an elevation table:
+`Lidar::vlp16(site).with_elevations(table)`.
 
 **Rolling scans.** Gazebo measures a whole scan at one instant. A real spinning lidar
 takes a whole revolution, so a robot that moves during the scan bends the walls in it,
@@ -168,8 +177,8 @@ tolerance)`, which gives precision, recall and IoU of the occupied cells, and co
 
 ## Recording for other tools
 
-`nav::export` writes clouds as binary PCD (`x y z ring time`, as a Velodyne driver does),
-KITTI's velodyne `.bin` and PLY. Maps are written as `map_server` PGM + YAML, and
+`nav::export` writes clouds as binary PCD (`x y z intensity ring time`, as a Velodyne
+driver does), KITTI's velodyne `.bin` (with intensity as reflectance) and PLY. Maps are written as `map_server` PGM + YAML, and
 trajectories as TUM. The example writes a whole dataset:
 
 ```text
@@ -185,7 +194,7 @@ out/imu.csv                    every IMU reading
 - **ROS 2 topics.** Gazebo's `ros_gz_bridge` publishes live; here data is returned
   from calls and written to files. A bridge (`rclrs`, or writing MCAP bags that
   `ros2 bag play` replays) is the natural next step.
-- **Lidar intensity** (retro-reflectivity) and multi-echo returns: ranges only.
+- **Multi-echo returns** and retro-reflectors: one Lambertian return per beam.
 - **Moving people** (Gazebo's actors). Mocap bodies can be moved by hand meanwhile.
 - **SDF worlds.** Worlds come from MJCF, URDF, code or maps.
 - **The robot's other links.** Beams pass through the body the lidar is mounted on

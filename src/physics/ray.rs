@@ -68,6 +68,8 @@ struct Item {
     pos: Vec3,
     mat: [f64; 9],
     body: usize,
+    /// The geom it is (`None`: the ground or a collision sphere).
+    geom: Option<usize>,
     /// Bounding sphere radius around `pos` (infinite: always tested).
     rbound: f64,
 }
@@ -92,6 +94,7 @@ impl Scene {
                 pos: [0.0, 0.0, g.height],
                 mat: identity,
                 body: crate::WORLD,
+                geom: None,
                 rbound: f64::INFINITY,
             });
         }
@@ -106,6 +109,7 @@ impl Scene {
                 pos: add(data.xpos[b], quat_rotate(data.xquat[b], sp.pos[s])),
                 mat: identity,
                 body: b,
+                geom: None,
                 rbound: sp.radius[s],
             });
         }
@@ -148,6 +152,7 @@ impl Scene {
                 pos,
                 mat: quat_to_mat(quat),
                 body: b,
+                geom: Some(g),
                 rbound,
             });
         }
@@ -156,9 +161,80 @@ impl Scene {
 
     /// The first hit of the ray from `pnt` along `vec` (`model` as given to `new`).
     pub fn cast(&self, model: &Model, pnt: Vec3, vec: Vec3) -> Option<RayHit> {
-        let mut best: Option<RayHit> = None;
+        self.first(model, pnt, vec).map(|(h, _)| h)
+    }
+
+    /// The first hit with what a sensor needs to know of the surface: where, its normal
+    /// (facing the ray) and which geom (for its colour or reflectivity).
+    pub fn cast_surface(&self, model: &Model, pnt: Vec3, vec: Vec3) -> Option<SurfaceHit> {
+        let (hit, k) = self.first(model, pnt, vec)?;
+        let it = &self.items[k];
+        let point = add(pnt, scale(vec, hit.dist));
+        let (local, _) = ray_map(it.pos, &it.mat, point, vec);
+        let n_local = match it.what {
+            What::Shape(shape) => shape_normal(shape, local),
+            What::Mesh(g) => match &model.geoms.shape[g] {
+                GeomShape::Mesh(m) => {
+                    // The face plane the point lies on: the one it is least behind.
+                    let mut best = (f64::NEG_INFINITY, [0.0, 0.0, 1.0]);
+                    for (poly, n) in m.polygons.iter().zip(&m.poly_normal) {
+                        let v = m.vert[poly[0]];
+                        let d = dot(*n, sub(local, [v[0] as f64, v[1] as f64, v[2] as f64]));
+                        if d > best.0 {
+                            best = (d, *n);
+                        }
+                    }
+                    best.1
+                }
+                _ => unreachable!(),
+            },
+            What::HField(_) => {
+                // From two neighbouring rays: the surface's slope there.
+                let e = 1e-4 * (1.0 + hit.dist * norm(vec));
+                let (u, v) = perpendiculars(vec);
+                let p1 = self.first(model, add(pnt, scale(u, e)), vec);
+                let p2 = self.first(model, add(pnt, scale(v, e)), vec);
+                let n = match (p1, p2) {
+                    (Some((h1, _)), Some((h2, _))) => {
+                        let a = sub(add(add(pnt, scale(u, e)), scale(vec, h1.dist)), point);
+                        let b = sub(add(add(pnt, scale(v, e)), scale(vec, h2.dist)), point);
+                        cross(a, b)
+                    }
+                    _ => scale(vec, -1.0),
+                };
+                // Already in the world frame: back to local, to be turned again below.
+                ray_map([0.0; 3], &it.mat, n, n).0
+            }
+        };
+        let m = &it.mat;
+        let mut normal = [
+            m[0] * n_local[0] + m[1] * n_local[1] + m[2] * n_local[2],
+            m[3] * n_local[0] + m[4] * n_local[1] + m[5] * n_local[2],
+            m[6] * n_local[0] + m[7] * n_local[1] + m[8] * n_local[2],
+        ];
+        let len = norm(normal);
+        normal = if len > 0.0 {
+            scale(normal, 1.0 / len)
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        if dot(normal, vec) > 0.0 {
+            normal = scale(normal, -1.0);
+        }
+        Some(SurfaceHit {
+            dist: hit.dist,
+            body: hit.body,
+            geom: it.geom,
+            point,
+            normal,
+        })
+    }
+
+    /// The first hit and the item hit.
+    fn first(&self, model: &Model, pnt: Vec3, vec: Vec3) -> Option<(RayHit, usize)> {
+        let mut best: Option<(RayHit, usize)> = None;
         let vv = dot(vec, vec);
-        for it in &self.items {
+        for (k, it) in self.items.iter().enumerate() {
             // Skip shapes the ray surely misses: its line passes outside their bounding
             // sphere (with room for rounding), or they lie behind the start.
             if it.rbound.is_finite() && vv > 0.0 {
@@ -181,11 +257,14 @@ impl Scene {
                     _ => unreachable!(),
                 },
             };
-            if dist >= 0.0 && best.is_none_or(|b| dist < b.dist) {
-                best = Some(RayHit {
-                    dist,
-                    body: it.body,
-                });
+            if dist >= 0.0 && best.is_none_or(|(b, _)| dist < b.dist) {
+                best = Some((
+                    RayHit {
+                        dist,
+                        body: it.body,
+                    },
+                    k,
+                ));
             }
         }
         best
@@ -194,6 +273,62 @@ impl Scene {
 
 fn norm(v: Vec3) -> f64 {
     dot(v, v).sqrt()
+}
+
+/// A ray's hit on a surface (see `Scene::cast_surface`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceHit {
+    /// Distance along the ray, in units of the direction vector's length.
+    pub dist: f64,
+    pub body: usize,
+    /// The geom hit (`None`: the ground or a collision sphere).
+    pub geom: Option<usize>,
+    /// Where, and the surface's unit normal there, facing back along the ray.
+    pub point: Vec3,
+    pub normal: Vec3,
+}
+
+/// Two unit vectors perpendicular to `v` and to each other.
+fn perpendiculars(v: Vec3) -> (Vec3, Vec3) {
+    let a = if v[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = cross(v, a);
+    let u = scale(u, 1.0 / norm(u));
+    let w = cross(v, u);
+    (u, scale(w, 1.0 / norm(w)))
+}
+
+/// The outward normal of a shape at point `p` on its surface (its own frame; unscaled).
+fn shape_normal(shape: RayShape, p: Vec3) -> Vec3 {
+    match shape {
+        RayShape::Plane { .. } => [0.0, 0.0, 1.0],
+        RayShape::Sphere(_) => p,
+        RayShape::Capsule(_, h) => [p[0], p[1], p[2] - p[2].clamp(-h, h)],
+        RayShape::Ellipsoid(s) => [
+            p[0] / (s[0] * s[0]),
+            p[1] / (s[1] * s[1]),
+            p[2] / (s[2] * s[2]),
+        ],
+        RayShape::Cylinder(r, h) => {
+            // The cap or the side, whichever the point is nearer.
+            if h - p[2].abs() < r - p[0].hypot(p[1]) {
+                [0.0, 0.0, p[2].signum()]
+            } else {
+                [p[0], p[1], 0.0]
+            }
+        }
+        RayShape::Box(s) => {
+            let k = (0..3)
+                .max_by(|&i, &j| (p[i].abs() / s[i]).total_cmp(&(p[j].abs() / s[j])))
+                .unwrap();
+            let mut n = [0.0; 3];
+            n[k] = p[k].signum();
+            n
+        }
+    }
 }
 
 /// Where the ray `pnt + x·vec` (x ≥ 0) first meets a shape at `pos` with orientation `mat`
@@ -561,6 +696,7 @@ pub fn ray_hfield(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const WORLD_BODY: usize = crate::WORLD;
 
     const I: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
@@ -590,5 +726,107 @@ mod tests {
             ),
             -1.0
         );
+    }
+
+    #[test]
+    fn surface_hits_give_the_normal_facing_the_ray() {
+        use crate::physics::model::UsedBy;
+        use crate::{Data, forward};
+        let mut m = Model::new(0.002);
+        m.ground = Some(Default::default());
+        let tilt = crate::math::quat_from_axis_angle([0.0, 0.0, 1.0], 0.5);
+        let shapes = [
+            GeomShape::Box {
+                half: [0.2, 0.3, 0.4],
+            },
+            GeomShape::Sphere { radius: 0.3 },
+            GeomShape::Capsule {
+                radius: 0.2,
+                half_length: 0.3,
+            },
+            GeomShape::Cylinder {
+                radius: 0.25,
+                half_length: 0.3,
+            },
+            GeomShape::Ellipsoid {
+                radii: [0.2, 0.3, 0.4],
+            },
+        ];
+        for (k, shape) in shapes.into_iter().enumerate() {
+            m.add_geom(
+                WORLD_BODY,
+                [2.0 * k as f64, 0.0, 1.0],
+                tilt,
+                shape,
+                UsedBy::Constraint,
+            );
+        }
+        let mut d = Data::new(&m);
+        forward(&m, &mut d);
+        let sc = Scene::new(&m, &d, None);
+        let close = |a: Vec3, b: Vec3| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9);
+        // Straight down onto each top (box, sphere, capsule, cylinder cap, ellipsoid): up.
+        for k in 0..5 {
+            let h = sc
+                .cast_surface(&m, [2.0 * k as f64, 0.0, 3.0], [0.0, 0.0, -1.0])
+                .unwrap();
+            assert!(close(h.normal, [0.0, 0.0, 1.0]), "{k}: {:?}", h.normal);
+            assert_eq!(h.geom, Some(k));
+        }
+        // Sideways at the box: its face, turned with it.
+        let h = sc
+            .cast_surface(&m, [-2.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+            .unwrap();
+        assert!(
+            close(h.normal, [-(0.5f64).cos(), -(0.5f64).sin(), 0.0]),
+            "{:?}",
+            h.normal
+        );
+        // The cylinder's side, at its axis' height: radial.
+        let h = sc
+            .cast_surface(&m, [6.0, -3.0, 1.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        assert!(close(h.normal, [0.0, -1.0, 0.0]), "{:?}", h.normal);
+        // The sphere off-centre: along the radius.
+        let h = sc
+            .cast_surface(&m, [2.1, -3.0, 1.1], [0.0, 1.0, 0.0])
+            .unwrap();
+        let r = sub(h.point, [2.0, 0.0, 1.0]);
+        assert!(close(h.normal, scale(r, 1.0 / norm(r))));
+        // The ground, between the shapes.
+        let h = sc
+            .cast_surface(&m, [1.0, 0.0, 3.0], [0.3, 0.0, -1.0])
+            .unwrap();
+        assert_eq!(h.geom, None);
+        assert!(close(h.normal, [0.0, 0.0, 1.0]) && h.point[2].abs() < 1e-12);
+        // And `cast` agrees on where.
+        let c = sc.cast(&m, [1.0, 0.0, 3.0], [0.3, 0.0, -1.0]).unwrap();
+        assert_eq!(c.dist, h.dist);
+    }
+
+    #[test]
+    fn mesh_hits_give_the_face_normal() {
+        use crate::collision::mesh::ConvexMesh;
+        use crate::{Data, forward};
+        let mut m = Model::new(0.002);
+        // A unit cube as a mesh.
+        let mut v = Vec::new();
+        for z in [0.0, 1.0] {
+            for y in [0.0, 1.0] {
+                for x in [0.0, 1.0] {
+                    v.extend_from_slice(&[x, y, z]);
+                }
+            }
+        }
+        let cube = ConvexMesh::compile("cube", &v, &[], &Default::default()).unwrap();
+        m.add_mesh(WORLD_BODY, [0.0; 3], [1.0, 0.0, 0.0, 0.0], cube, 0.01);
+        let mut d = Data::new(&m);
+        forward(&m, &mut d);
+        let sc = Scene::new(&m, &d, None);
+        let h = sc
+            .cast_surface(&m, [0.3, -2.0, 0.6], [0.0, 1.0, 0.0])
+            .unwrap();
+        assert!((h.dist - 2.0).abs() < 1e-6, "{}", h.dist);
+        assert!((h.normal[1] + 1.0).abs() < 1e-6, "{:?}", h.normal);
     }
 }

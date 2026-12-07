@@ -95,6 +95,17 @@ pub struct Lidar {
     pub rolling: bool,
     /// The body whose shapes the beams pass through: by default the site's own body.
     pub exclude: Option<usize>,
+    /// The elevation of every row (rad), for sensors whose rows are not evenly spaced
+    /// (most 3D lidars bunch them near the horizon); replaces `vertical`.
+    pub elevations: Option<Vec<f64>>,
+    /// Reflectivity (0..1) of geoms by index; others reflect their colour's brightness,
+    /// the ground and collision spheres `ground_reflectivity`.
+    pub reflectivity: Vec<(usize, f64)>,
+    pub ground_reflectivity: f64,
+    /// The datasheet's rated range: `(range, reflectivity)`, e.g. 100 m at 0.8. A return
+    /// is lost when weaker than that one (`ρ cos θ / d²` below `ρ_rated / d_rated²`): dark,
+    /// far and grazing surfaces vanish as on a real lidar. `None`: every hit returns.
+    pub rated: Option<(f64, f64)>,
 }
 
 impl Lidar {
@@ -115,6 +126,10 @@ impl Lidar {
             rate: 10.0,
             rolling: false,
             exclude: None,
+            elevations: None,
+            reflectivity: Vec::new(),
+            ground_reflectivity: 0.3,
+            rated: None,
         }
     }
 
@@ -139,13 +154,70 @@ impl Lidar {
             rate: 10.0,
             rolling: true,
             exclude: None,
+            elevations: None,
+            reflectivity: Vec::new(),
+            ground_reflectivity: 0.3,
+            rated: None,
         }
+    }
+
+    /// An Ouster OS1-64-like lidar: 64 rows over ±22.5°, 1024 columns, 0.3 to 120 m
+    /// (rated 120 m at 80%), 2 cm noise, 10 scans a second, rolling.
+    pub fn os1_64(site: usize) -> Self {
+        let step = std::f64::consts::TAU / 1024.0;
+        let mut l = Self::vlp16(site);
+        l.horizontal = Beams {
+            samples: 1024,
+            min: 0.0,
+            max: std::f64::consts::TAU - step,
+        };
+        l.vertical = Beams {
+            samples: 64,
+            min: (-22.5f64).to_radians(),
+            max: 22.5f64.to_radians(),
+        };
+        l.range = [0.3, 120.0];
+        l.noise = Noise::gaussian(0.02);
+        l.rated = Some((120.0, 0.8));
+        l
+    }
+
+    /// The same lidar with rows at these elevations (rad), bottom to top.
+    pub fn with_elevations(mut self, elevations: Vec<f64>) -> Self {
+        self.elevations = Some(elevations);
+        self
+    }
+
+    /// Rows.
+    pub fn rows(&self) -> usize {
+        self.elevations
+            .as_ref()
+            .map_or(self.vertical.samples, Vec::len)
+    }
+
+    /// The elevation of row `r`.
+    pub fn elevation(&self, r: usize) -> f64 {
+        self.elevations
+            .as_ref()
+            .map_or_else(|| self.vertical.angle(r), |e| e[r])
     }
 
     /// The direction of row `r`, column `c`, in the sensor's frame.
     pub fn direction(&self, r: usize, c: usize) -> Vec3 {
-        let (az, el) = (self.horizontal.angle(c), self.vertical.angle(r));
+        let (az, el) = (self.horizontal.angle(c), self.elevation(r));
         [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()]
+    }
+
+    /// How strongly geom `geom` (or the ground: `None`) reflects.
+    pub fn reflectivity_of(&self, model: &Model, geom: Option<usize>) -> f64 {
+        let Some(g) = geom else {
+            return self.ground_reflectivity;
+        };
+        if let Some(&(_, r)) = self.reflectivity.iter().find(|(k, _)| *k == g) {
+            return r;
+        }
+        let [r, gr, b, _] = model.geoms.rgba[g];
+        (0.2126 * r + 0.7152 * gr + 0.0722 * b) as f64
     }
 }
 
@@ -160,6 +232,9 @@ pub struct Point {
     pub time: f32,
     /// The body it hit (`WORLD` for the ground and static world).
     pub body: u32,
+    /// Calibrated reflectivity: the surface's, times the cosine of the incidence angle
+    /// (0..1).
+    pub intensity: f32,
 }
 
 /// One full scan.
@@ -175,6 +250,8 @@ pub struct Scan {
     pub ranges: Vec<f32>,
     /// The body each beam hit; `u32::MAX` with no return.
     pub bodies: Vec<u32>,
+    /// Each return's intensity (see `Point::intensity`); 0 with no return.
+    pub intensities: Vec<f32>,
     /// When each column was measured, after `time` (all 0 unless rolling).
     pub column_time: Vec<f64>,
     /// The sensor's true world pose when each column was measured.
@@ -216,6 +293,7 @@ impl Scan {
                         ring: r as u16,
                         time: self.column_time[c] as f32,
                         body: self.bodies[r * self.columns() + c],
+                        intensity: self.intensities[r * self.columns() + c],
                     });
                 }
             }
@@ -283,14 +361,15 @@ impl LidarSensor {
 
     fn empty_scan(&self, time: f64) -> Scan {
         let l = &self.lidar;
-        let (rows, cols) = (l.vertical.samples, l.horizontal.samples);
+        let (rows, cols) = (l.rows(), l.horizontal.samples);
         let period = 1.0 / l.rate;
         Scan {
             time,
             azimuths: l.horizontal.angles(),
-            elevations: l.vertical.angles(),
+            elevations: (0..rows).map(|r| l.elevation(r)).collect(),
             ranges: vec![f32::INFINITY; rows * cols],
             bodies: vec![u32::MAX; rows * cols],
+            intensities: vec![0.0; rows * cols],
             column_time: (0..cols)
                 .map(|c| {
                     if l.rolling {
@@ -323,30 +402,40 @@ impl LidarSensor {
         let world = Scene::new(model, data, exclude);
         let ncol = l.horizontal.samples;
         // Exact distances in parallel; noise after, in a fixed order (reproducible).
-        let beams: Vec<(usize, usize)> = (0..l.vertical.samples)
+        let beams: Vec<(usize, usize)> = (0..l.rows())
             .flat_map(|r| cols.clone().map(move |c| (r, c)))
             .collect();
-        let hits: Vec<Option<(f64, usize)>> = beams
+        let hits: Vec<Option<(f64, usize, f64)>> = beams
             .par_iter()
             .map(|&(r, c)| {
                 let dir = quat_rotate(quat, l.direction(r, c));
-                world
-                    .cast(model, pos, dir)
-                    .filter(|h| h.dist <= l.range[1] * 1.5)
-                    .map(|h| (h.dist, h.body))
+                let h = world.cast_surface(model, pos, dir)?;
+                if h.dist > l.range[1] * 1.5 {
+                    return None;
+                }
+                // Lambertian: reflectivity times the cosine of the incidence angle.
+                let cos = -crate::math::dot(h.normal, dir);
+                let intensity = l.reflectivity_of(model, h.geom) * cos.max(0.0);
+                if let Some((range, refl)) = l.rated
+                    && intensity / (h.dist * h.dist) < refl / (range * range)
+                {
+                    return None; // too weak to detect
+                }
+                Some((h.dist, h.body, intensity))
             })
             .collect();
         let dt = 1.0 / l.rate;
         let [lo, hi] = l.range;
         for (&(r, c), hit) in beams.iter().zip(hits) {
             let i = r * ncol + c;
-            if let Some((d, b)) = hit {
+            if let Some((d, b, intensity)) = hit {
                 let d = self.noise.apply(d, dt);
                 if d > hi {
                     continue;
                 }
                 scan.ranges[i] = if d < lo { f32::NEG_INFINITY } else { d as f32 };
                 scan.bodies[i] = b as u32;
+                scan.intensities[i] = intensity as f32;
             }
         }
         for c in cols {
@@ -514,6 +603,58 @@ mod tests {
         assert!((scan.range(0, 0) as f64 - 0.5 / 0.5f64.sin()).abs() < 1e-5);
         assert!((scan.range(1, 0) as f64 - 2.0 / 0.2f64.cos()).abs() < 1e-5);
         assert_eq!(scan.bodies[0], WORLD as u32);
+    }
+
+    #[test]
+    fn intensity_follows_reflectivity_and_incidence_and_weak_returns_drop() {
+        let (mut m, site, _) = room();
+        // White walls.
+        for g in 0..4 {
+            m.geoms.rgba[g] = [1.0, 1.0, 1.0, 1.0];
+        }
+        let mut d = Data::new(&m);
+        let mut l = exact(Lidar::planar(site, 1, 10.0));
+        // Straight at the +x wall (2 m), and off it by acos 0.8 (2.5 m away).
+        l.horizontal = Beams {
+            samples: 2,
+            min: 0.0,
+            max: 0.8f64.acos(),
+        };
+        let scan = LidarSensor::new(l.clone(), 0).scan_now(&m, &mut d);
+        assert!(
+            (scan.intensities[0] - 1.0).abs() < 1e-6,
+            "{:?}",
+            scan.intensities
+        );
+        assert!((scan.intensities[1] - 0.8).abs() < 1e-6);
+        assert!((scan.range(0, 1) - 2.5).abs() < 1e-5);
+        assert_eq!(scan.points()[1].intensity, scan.intensities[1]);
+        // A darker wall, by override.
+        l.reflectivity = vec![(0, 0.1)];
+        let scan = LidarSensor::new(l.clone(), 0).scan_now(&m, &mut d);
+        assert!((scan.intensities[0] - 0.1).abs() < 1e-6);
+        // Rated 2.6 m at 100%: head-on at 2 m returns (1/4 > 1/6.76); the dark wall's
+        // return is too weak (0.1/4), and so is the oblique one (0.8/6.25).
+        l.rated = Some((2.6, 1.0));
+        let scan = LidarSensor::new(l.clone(), 0).scan_now(&m, &mut d);
+        assert!(scan.ranges.iter().all(|r| *r == f32::INFINITY));
+        l.reflectivity.clear();
+        let scan = LidarSensor::new(l, 0).scan_now(&m, &mut d);
+        assert!(scan.range(0, 0).is_finite() && scan.range(0, 1) == f32::INFINITY);
+    }
+
+    #[test]
+    fn an_elevation_table_sets_the_rows() {
+        let (m, site, _) = room();
+        let mut d = Data::new(&m);
+        let mut l = exact(Lidar::os1_64(site)).with_elevations(vec![-0.2, 0.0, 0.1]);
+        l.horizontal = Beams::FLAT;
+        l.rated = None;
+        let scan = LidarSensor::new(l, 0).scan_now(&m, &mut d);
+        assert_eq!((scan.rows(), scan.columns()), (3, 1));
+        assert_eq!(scan.elevations, vec![-0.2, 0.0, 0.1]);
+        // No floor in this room: the lowest row hits the wall 2 m out, further along.
+        assert!((scan.range(0, 0) as f64 - 2.0 / 0.2f64.cos()).abs() < 1e-5);
     }
 
     #[test]
