@@ -1,7 +1,7 @@
 # gaitkeeper
 
 A small rigid-body physics simulator in Rust (MuJoCo-style `Model` / `Data`),
-with batched CPU and GPU backends for training, and Rerun visualization.
+with batched CPU and GPU backends for training, and its own app to watch and steer it.
 
 **New here? Start with the [tutorial](docs/tutorial/README.md)**: first simulation, robots
 from files, worlds, tasks, training, and taking a policy to a real robot.
@@ -20,7 +20,7 @@ The code is in layers; each uses only the ones above it. Start with the
 | `src/world/` | Around the robot. `mod.rs`: `stairs`, `ramp`, `wall`, `rough_ground`, `add_crate`, `add_ball`. `scene.rs`: the same as text (`ball pos=1,0,0.5`). `sandbox.rs`: a world you change while it runs. |
 | `src/models.rs` | Built-in models: pendulum chain, quadruped. |
 | `src/train/` | Learning. `batch.rs`: `BatchSim`, `CpuBatch` (all cores). `gpu.rs`: `GpuBatch` (feature `gpu`). `envs.rs`: `Task` + `VecEnv`. `tasks/`: ready-made tasks (`walk`). `randomize.rs`: domain randomization and pushes. `realism.rs`: sensor noise, bias, delay, dropout; late, noisy commands. `rl.rs`: PPO with Burn (feature `rl`). `policy.rs`: the trained policy for a robot, pure Rust or ONNX. |
-| `src/ui/` | `studio/`: the `gaitkeeper` app (feature `studio`). `viz.rs`: Rerun logging (feature `viz`). `panel.rs`: control window beside Rerun (feature `gui`). `forms.rs`: forms both share. |
+| `src/ui/` | `studio/`: the `gaitkeeper` app (feature `studio`). `forms.rs`: its forms for adding things. |
 | `src/main.rs` | The `gaitkeeper` command. |
 | `tests/mujoco_match.rs` | Checks our dynamics against MuJoCo itself (see below). |
 | `docs/tutorial/` | Step-by-step tutorials. |
@@ -447,12 +447,12 @@ uv run --no-project --with mujoco python -I scripts/mujoco_bench.py benches/scen
 
 ## Visualization
 
-The viewer draws each body's **visuals**: URDF `<visual>` meshes (`.stl`, `.obj`, `.dae`,
-`.glb`), boxes, spheres and cylinders with their colours, or anything added with
+The app (`cargo run --release --features studio -- robot.urdf`) draws each body's
+**visuals**: URDF `<visual>` meshes (`.stl`, `.obj`, `.dae`, `.glb`), boxes, spheres and cylinders with their colours, or anything added with
 `model.add_visual`. Terrain is drawn as boxes and a height-coloured mesh, the floor as a
-checkerboard, and contact forces as red arrows. Bodies without visuals get the debug look
-(a ball at the centre of mass, plus a skeleton). Rerun can also open a URDF on its own
-(`rerun robot.urdf`) to check that it looks right.
+checkerboard, contact forces as red arrows and tendons as strings. "collision shapes" under
+View shows what collides instead of what is drawn. Tick "plots" for any joint, control,
+sensor or energy over the last 30 s; drag the rewind slider (or click a plot) to go back.
 
 ## Rules when building a model
 

@@ -3,7 +3,7 @@
 # into assets/menagerie/<robot>/, meshes included. Each robot has its own LICENSE there.
 #
 #   ./scripts/fetch_menagerie.sh unitree_go2
-#   cargo run --release --example robot --features viz -- --mjcf assets/menagerie/unitree_go2/scene.xml
+#   cargo run --release --features studio -- assets/menagerie/unitree_go2/scene.xml
 #
 # Other robots to try: unitree_a1, anybotics_anymal_c, boston_dynamics_spot, unitree_h1,
 # franka_emika_panda (see the Menagerie README for the full list).

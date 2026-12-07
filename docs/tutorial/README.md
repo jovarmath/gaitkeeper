@@ -36,8 +36,6 @@ gaitkeeper = { path = "../gaitkeeper" }                     # physics, worlds, t
 | `rl` | PPO training with Burn (`train::rl`) |
 | `gpu` | `GpuBatch`: thousands of simple robots stepped on the GPU |
 | `studio` | the `gaitkeeper` app (`cargo run --release --features studio`) |
-| `viz` | streaming to the Rerun viewer (`ui::viz`) |
-| `gui` | a control panel beside Rerun |
 
 Always build with `--release` when simulating: debug builds are 20-50 times slower.
 
@@ -49,7 +47,7 @@ src/collision/  contacts: broadphase, MuJoCo's narrowphase, meshes, heightfields
 src/io/         MJCF and URDF loaders
 src/world/      terrain builders, scene text format, live sandbox
 src/train/      batched sim, tasks, randomization, realism, PPO, policy export
-src/ui/         the studio app, Rerun viewer
+src/ui/         the studio app
 examples/       complete programs (cartpole.rs is the best template)
 ```
 

@@ -1,15 +1,10 @@
-//! Seeing and steering a simulation (all behind features).
+//! Seeing and steering a simulation (behind the `studio` feature).
 //!
-//! - `studio` (feature `studio`): the `gaitkeeper` app, with its own 3D view.
-//! - `viz` (feature `viz`): stream to the Rerun viewer; `panel` (feature `gui`) adds a
-//!   control window beside it.
-//! - `forms`: the egui forms both windows share.
+//! - `studio`: the `gaitkeeper` app: a 3D view, plots and rewind, and panels to change the
+//!   world and drive the robot.
+//! - `forms`: its egui forms for adding scene items.
 
-#[cfg(any(feature = "gui", feature = "studio"))]
+#[cfg(feature = "studio")]
 pub mod forms;
-#[cfg(feature = "gui")]
-pub mod panel;
 #[cfg(feature = "studio")]
 pub mod studio;
-#[cfg(feature = "viz")]
-pub mod viz;

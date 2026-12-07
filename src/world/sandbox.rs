@@ -1,6 +1,6 @@
 //! A running world you can change while it runs: add and remove things, throw balls,
-//! pause, reset, save. Every action is a short text command, so a terminal, a GUI panel
-//! (`panel`, feature `gui`) or your own code can all drive it the same way.
+//! pause, reset, save. Every action is a short text command, so the app's buttons, its
+//! command line or your own code can all drive it the same way.
 //!
 //! ```
 //! use gaitkeeper::{Model, world::sandbox::Sandbox};
@@ -18,36 +18,6 @@
 
 use crate::world::scene;
 use crate::{Data, JointKind, Model, step};
-use std::sync::{Arc, Mutex};
-
-/// What the simulation tells the panel (it updates this, the panel reads it).
-#[derive(Debug, Clone, Default)]
-pub struct Status {
-    /// The added items, as in `Sandbox::items`.
-    pub items: Vec<String>,
-    /// Replies to commands, newest last.
-    pub log: Vec<String>,
-    pub time: f64,
-    pub paused: bool,
-    /// One line about the robot, e.g. its height.
-    pub info: String,
-}
-
-impl Status {
-    /// Record a reply (keeps the last 50).
-    pub fn say(&mut self, msg: impl Into<String>) {
-        let msg = msg.into();
-        if !msg.is_empty() {
-            self.log.push(msg);
-            let n = self.log.len();
-            if n > 50 {
-                self.log.drain(..n - 50);
-            }
-        }
-    }
-}
-
-pub type SharedStatus = Arc<Mutex<Status>>;
 
 /// What `Sandbox::command` understands, besides scene items.
 pub const COMMANDS: &str = "\

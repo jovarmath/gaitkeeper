@@ -11,7 +11,7 @@
 //! | [`world`] | terrain and objects around a robot, a text scene format, a live `Sandbox` |
 //! | [`models`] | built-in robots for tests and examples |
 //! | [`train`] | batched simulation, RL environments and tasks, domain randomization, sensor and motor realism, PPO, policy export |
-//! | [`ui`] | the studio app, the Rerun viewer (features `studio`, `viz`, `gui`) |
+//! | [`ui`] | the studio app (feature `studio`) |
 //!
 //! The common types are at the root (`gaitkeeper::Model`, `gaitkeeper::step`, ...), and
 //! `use gaitkeeper::prelude::*` brings in what most programs need. Tutorials are in
