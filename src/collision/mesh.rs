@@ -605,7 +605,7 @@ fn transpose(a: &[f64; 9]) -> [f64; 9] {
 
 /// Eigenvalues (decreasing) and the rotation (quaternion) to the eigenvectors of a
 /// symmetric 3×3 matrix, by Jacobi rotations (MuJoCo's `mjuu_eig3`).
-fn eig3(mat: &[f64; 9], reltol: f64) -> (Vec3, [f64; 4]) {
+pub(crate) fn eig3(mat: &[f64; 9], reltol: f64) -> (Vec3, [f64; 4]) {
     const TOL: f64 = 4e-15;
     const SWAP_EPS: f64 = 1e-12;
     let scale = mat.iter().fold(0.0f64, |m, x| m.max(x.abs()));

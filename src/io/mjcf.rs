@@ -50,7 +50,7 @@
 
 use crate::math::{
     Quat, Vec3, add, cross, dot, quat_from_axis_angle, quat_from_matrix, quat_mul, quat_normalize,
-    quat_rotate, scale, sub, sym_eigen,
+    quat_rotate, scale, sub,
 };
 use crate::physics::model::{GeomShape, GroundContact, Surface, VisualShape};
 use crate::{BodyDesc, Data, JointKind, Model, WORLD};
@@ -1196,9 +1196,11 @@ impl<'a> Builder<'a, '_> {
                     return err(format!("body '{name}': fullinertia needs 6 numbers"));
                 }
                 let (xx, yy, zz, xy, xz, yz) = (v[0], v[1], v[2], v[3], v[4], v[5]);
-                let (moments, axes) = sym_eigen([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]);
+                // MuJoCo's principal axes: moments in decreasing order.
+                let full = [xx, xy, xz, xy, yy, yz, xz, yz, zz];
+                let (moments, q) = crate::collision::mesh::eig3(&full, 0.0);
                 desc.inertia = moments.map(|m| m.max(0.0));
-                desc.iquat = quat_mul(frame, quat_from_matrix(axes));
+                desc.iquat = quat_mul(frame, q);
             }
         } else if from_geoms {
             // Like MuJoCo: mass and inertia from the geoms (density 1000 by default).
@@ -1459,8 +1461,9 @@ impl<'a> Builder<'a, '_> {
             } else {
                 size[1] = half;
             }
+            // MuJoCo's z axis points from `to` back to `from`.
             let quat = if half > 0.0 {
-                quat_z_to(scale(d, 0.5 / half))
+                quat_z_to(scale(d, -0.5 / half))
             } else {
                 [1.0, 0.0, 0.0, 0.0]
             };
@@ -2853,6 +2856,17 @@ fn is_actuator(tag: &str) -> bool {
 
 /// Total mass, centre of mass and principal inertia of several geoms, into `desc`.
 fn combine_inertia(parts: &[GeomMass], desc: &mut BodyDesc) {
+    // Like MuJoCo, geoms of negligible mass are left out, and a single geom's own frame
+    // becomes the inertial frame as it is (diagonalizing would find the same moments,
+    // but perhaps in other, equally principal, axes).
+    let parts: Vec<GeomMass> = parts.iter().copied().filter(|p| p.0 > 1e-14).collect();
+    if let [(m, pos, quat, diag)] = parts[..] {
+        desc.mass = m;
+        desc.ipos = pos;
+        desc.iquat = quat;
+        desc.inertia = diag;
+        return;
+    }
     let mass: f64 = parts.iter().map(|p| p.0).sum();
     if mass <= 0.0 {
         return;
@@ -2862,7 +2876,7 @@ fn combine_inertia(parts: &[GeomMass], desc: &mut BodyDesc) {
         1.0 / mass,
     );
     let mut i = [[0.0; 3]; 3];
-    for &(m, pos, quat, diag) in parts {
+    for &(m, pos, quat, diag) in &parts {
         // Rotate the geom's principal inertia into the body frame: R diag Rᵀ...
         let r = [0, 1, 2].map(|c| {
             let mut e = [0.0; 3];
@@ -2878,11 +2892,15 @@ fn combine_inertia(parts: &[GeomMass], desc: &mut BodyDesc) {
             }
         }
     }
-    let (moments, axes) = sym_eigen(i);
+    // MuJoCo's principal axes: moments in decreasing order.
+    let full = [
+        i[0][0], i[0][1], i[0][2], i[1][0], i[1][1], i[1][2], i[2][0], i[2][1], i[2][2],
+    ];
+    let (moments, q) = crate::collision::mesh::eig3(&full, 0.0);
     desc.mass = mass;
     desc.ipos = com;
     desc.inertia = moments.map(|m| m.max(0.0));
-    desc.iquat = quat_from_matrix(axes);
+    desc.iquat = q;
 }
 
 /// The rotation taking the z axis to unit vector `v` (the shortest one).

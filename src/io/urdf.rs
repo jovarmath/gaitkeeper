@@ -24,7 +24,7 @@
 //!
 //! Visual meshes are ignored; the viewer draws bodies, joints and spheres.
 
-use crate::math::{Vec3, quat_from_matrix, quat_from_rpy, quat_mul, quat_rotate, sym_eigen};
+use crate::math::{Vec3, quat_from_rpy, quat_mul, quat_rotate};
 use crate::physics::model::{GeomShape, GroundContact, VisualShape};
 use crate::{BodyDesc, JointKind, Model, WORLD};
 use std::collections::HashMap;
@@ -350,12 +350,14 @@ fn add_link(
                 g("izz")?,
             );
             // Inertia in the <inertial> frame → principal moments and axes.
-            let (moments, axes) = sym_eigen([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]);
+            // MuJoCo's principal axes: moments in decreasing order.
+            let full = [xx, xy, xz, xy, yy, yz, xz, yz, zz];
+            let (moments, q) = crate::collision::mesh::eig3(&full, 0.0);
             if moments.iter().any(|&m| m < -1e-12) {
                 return err(format!("link '{name}': inertia is not positive"));
             }
             desc.inertia = moments.map(|m| m.max(0.0));
-            desc.iquat = quat_mul(o.quat, quat_from_matrix(axes));
+            desc.iquat = quat_mul(o.quat, q);
         }
         if desc.mass < 0.0 {
             return err(format!("link '{name}': negative mass"));
