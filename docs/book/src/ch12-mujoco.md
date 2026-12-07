@@ -55,7 +55,10 @@ Single thread, MuJoCo's default options, same scenes and trajectories, best of 5
 | 8 humanoids in a heap | 216 | 83 | 436 µs | 352 µs |
 | 64 mixed shapes in a box | 384 | 200 | 796 µs | 662 µs |
 
-So about MuJoCo's speed for a robot, 1.2× slower on big piles. The CG and PGS solvers are
+So about MuJoCo's speed for a robot, 1.2× slower on big piles. Against MuJoCo solving
+everything together, as gaitkeeper does, the gap is larger on the pile (MuJoCo takes
+520 µs; splitting into islands costs it time there) and the same on the humanoids. Time
+goes to the constraint solver (about 60%) and collision (15–30%). The CG and PGS solvers are
 1.3–3× slower than MuJoCo's (Newton, the default, is the fast one here).
 
 ## Differences you may meet
@@ -63,8 +66,12 @@ So about MuJoCo's speed for a robot, 1.2× slower on big piles. The CG and PGS s
 - **Contacts across ties.** When two contact sets are exactly equally good (a cylinder
   standing flat), which one is chosen depends on the last bit of the state, in MuJoCo as
   here; trajectories then agree for a while and part.
-- **CG on several islands.** MuJoCo's CG solves separate groups of touching bodies
-  separately; ours solves them together (same answer when converged, a different path).
+- **Islands.** MuJoCo 4.1 solves each group of touching bodies (an island) separately,
+  with every solver; gaitkeeper solves them together. Converged, the answer is the same,
+  but the iterates differ, so long trajectories of separate groups part. With MuJoCo's
+  `<flag island="disable"/>` they agree: on eight humanoids both build 369.5 rows a step
+  and take 4.48 Newton iterations. (`scripts/mujoco_bench.py --no-island` compares that
+  way, and counts MuJoCo's iterations over all islands.)
 - **Rays and the ground.** `model.ground` is unbounded for rays and cameras; MuJoCo bounds
   a plane by its size.
 - **Colour rendering** is the studio's renderer, not MuJoCo's OpenGL one: similar, not
