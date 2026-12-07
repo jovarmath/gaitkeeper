@@ -72,8 +72,13 @@ So about MuJoCo's speed for a robot, 1.2× slower on big piles. The CG and PGS s
 
 ## Not supported yet
 
-What MJCF files can contain that gaitkeeper does not do (each is listed in
-`Mjcf::warnings` when a file uses it):
+What MJCF files can contain that gaitkeeper does not do. Unsupported elements and the
+bigger features are listed in `Mjcf::warnings` when a file uses them. Many smaller
+attributes are not: the parser skips them without a word (`user`, `group`, geom
+`surfacevel` and `adhesion`, tendon `actuatorfrcrange`, and others), `multiccd` is
+accepted with no effect, and a polynomial `stiffness="k k2 k3"` fails to load. The
+appendix "MuJoCo's model in gaitkeeper" lists every attribute the parser does not read.
+The big gaps:
 
 - soft bodies: `flex`, `flexcomp`, `composite` cables and cloth, `skin`;
 - plugins (and so MuJoCo's elasticity plugins);
@@ -82,8 +87,8 @@ What MJCF files can contain that gaitkeeper does not do (each is listed in
 - non-fixed camera modes (tracking cameras), `<replicate>`;
 - the GPU backend runs penalty contact, not the constraint solver.
 
-These are the big ones. The complete list (every MuJoCo function, sensor, actuator,
-transmission, flag) and the plan to port all of it is in chapter 13 and the appendix
-"The MuJoCo API in gaitkeeper".
+These are the big ones. The complete lists are in the appendices: every MuJoCo function
+in "The MuJoCo API in gaitkeeper", every MJCF attribute and `mjModel` field in "MuJoCo's
+model in gaitkeeper". The plan to port all of it is in chapter 13.
 
 Next: [Coming soon: the roadmap](ch13-roadmap.md).

@@ -19,12 +19,24 @@ against them, and say if the shape is wrong before it is built. Calling one pani
 real thing, it leaves the `planned` feature, and this chapter moves it to a chapter of
 its own. Code written against the planned API should keep compiling.
 
+The exception is the smaller items the model audit found (marked *audit* in the tables
+below). Most of them are one more attribute or field: a surface velocity on a geom, a
+`user` array, a third stiffness coefficient. Their API is added with them.
+
 ## The plan: a complete port of MuJoCo, then beyond
 
-The goal is all of MuJoCo first: every function of its API (the appendix "The MuJoCo API
-in gaitkeeper" maps all 550) and every kind of thing its models can hold. Then improve on
-it. The work comes in five phases, ordered so each builds on the last and the most
-useful pieces come early.
+The goal is all of MuJoCo first, then improving on it. "All of MuJoCo" is checked
+against MuJoCo itself, not a memory of it. Two appendices list every item, generated from
+MuJoCo 4.1's own headers and schema:
+
+- **"The MuJoCo API in gaitkeeper"**: all 550 functions of `mujoco.h`.
+- **"MuJoCo's model in gaitkeeper"**: all 1518 MJCF attributes (MuJoCo's schema) and all
+  561 fields of `mjModel`. Which MJCF attributes are done was measured: the parser, run
+  on every fixture and Menagerie model, recorded each attribute it asked for.
+
+The last section, [What a complete port means](#what-a-complete-port-means), covers what
+no list holds. The work comes in five phases, ordered so each builds on the last and the
+most useful pieces come early. Every item missing from the appendices is in one of them.
 
 **Phase A: the rest of MuJoCo's API (no new physics).** Small pieces that control,
 planning and tools need.
@@ -44,6 +56,8 @@ planning and tools need.
 | Perturbing bodies by hand | `mjv_applyPerturb*` | `physics::perturb` |
 | Inverse-dynamics derivatives; quaternion derivatives; box QP | `mjd_inverseFD`, `mjd_subQuat`, `mjd_quatIntegrate`, `mju_boxQP` | `derivative::inverse_fd`, ..., `math::box_qp` |
 | Discrete inverse dynamics | `invdiscrete` | `dynamics::inverse_discrete` |
+| *audit*: per-object user data; groups and switching actuator groups off | `user`, `nuser_*`, `group`, `actuatorgroupdisable` | fields on each kind of object; `Flags` |
+| *audit*: keyframe `time` and `act`; names of pairs and excludes; `<statistic>` overrides of the solver's scale; sensor `noise` stored | `key_time`, `key_act`, `stat` | `Mjcf::keyframes`, `Model` fields |
 
 **Phase B: every kind of thing a model can hold.**
 
@@ -57,6 +71,15 @@ planning and tools need.
 | Camera modes, projections, intrinsics, normal and distance images | `mjtCamLight`, `mjtProjection`, `focal`, `mjCAMOUT_*` | `CameraMode`, `Projection`, `Intrinsics`, `camera::normal_image` |
 | Lights; textures, materials, skins | `<light>`, `<texture>`, `<material>`, `<skin>` | `physics::light`, `physics::appearance` |
 | Mesh hull vertex limit; `<replicate>` | `maxhullvert`, `<replicate>` | no new API |
+| *audit*: surface velocity (conveyor belts, treads); contact adhesion | geom `surfacevel`, geom and pair `adhesion` | `Surface` fields |
+| *audit*: plasticity of joints and tendons | `springyield`, `mjSTATE_PLASTIC` | joint and tendon fields; `StateSpec::plastic` |
+| *audit*: polynomial springs and dampers (such a file fails to load today) | `stiffness="k k2 k3"`, `jnt_stiffnesspoly`, `dof_dampingpoly` | `Joints`, `Tendons` fields |
+| *audit*: actuators with several controls or force outputs | `input`, `actdim`, `actuator_ctrlnum`, `nout` | `Actuators` fields |
+| *audit*: actuator length ranges found by simulation (today: the joint's or tendon's range) | `<compiler><lengthrange>` | a compiler step |
+| *audit*: tendon actuator force limits; winding round a geom `turns` times | tendon `actuatorfrcrange`, wrap `turns` | `Tendons` fields |
+| *audit*: friction `solreffriction` on pairs (warned today); free joints aligned to inertia; sites by `fromto`; rangefinder through a camera | pair `solreffriction`, `align`, site `fromto`, rangefinder `camera` | fields |
+| *audit*: shortcut details: `forcelimited`, `refsite` on velocity/damper/cylinder, cylinder `area`, intvelocity `dampratio`, muscle on a joint, `general` on a body, `lengthrange` on any actuator | actuator attributes | `ActuatorDesc` fields |
+| *audit*: collision options; `multiccd` (accepted today, no effect); builtin meshes | `ccd_iterations`, `ccd_tolerance`, `multiccd`, mesh `builtin` | `Flags`, options |
 
 **Phase C: editing and saving models.**
 
@@ -66,6 +89,9 @@ planning and tools need.
 | Save MJCF; a binary model that loads instantly | `mj_saveXML`, `mj_saveModel`, `mj_loadModel` | `io::save` |
 | Models whose files come from memory | `mjVFS`, asset cache, resource providers | `io::assets` |
 | A scene to draw, for any renderer; picking | `mjv_updateScene`, `mjv_select` | `ui::scene` |
+| *audit*: `<visual>` (colours, sizes, quality, headlight) and the default view of `<statistic>` | `mjVisual`, `mjStatistic` | `ui::scene::SceneOptions` |
+| *audit*: compiler options: `balanceinertia`, `inertiagrouprange`, `strippath`, `alignfree`, `shellinertia`, attach `frame`, name conflicts | `<compiler>` | `Spec::set_compiler` |
+| *audit*: mesh and texture files beyond STL and OBJ | `.msh`, PNG, KTX | `io::assets` |
 
 **Phase D: the new physics.**
 
@@ -337,5 +363,36 @@ These change behaviour, not the API, so they need nothing above:
   MuJoCo, for speed on scattered objects and step-by-step agreement;
 - **`maxhullvert`**: limiting a mesh's convex hull to N vertices;
 - **`<replicate>`**: MJCF's repeated bodies, expanded when loading.
+
+## What a complete port means
+
+The checklist, against MuJoCo 4.1:
+
+| What | Items | Done today | Listed in |
+|---|---:|---|---|
+| API functions (`mujoco.h`) | 550 | 76, and 238 the Rust way | appendix "The MuJoCo API in gaitkeeper" |
+| MJCF attributes (MuJoCo's schema, without `<default>`) | 1518 | 504, measured; 10 not needed | appendix "MuJoCo's model in gaitkeeper" |
+| `mjModel` fields | 561 | 168; 147 not needed (counts, addresses, buffers) | the same appendix |
+
+The rest of each list is in a phase above. Four things no list holds:
+
+- **Matching, number for number.** A field that exists is not yet a field that behaves as
+  MuJoCo's. Each item lands with a fixture in `tests/mujoco_match.rs`, compared against
+  MuJoCo (chapter 12), as everything before it did.
+- **The compiler**, what MuJoCo computes while loading. Done: inertia from geoms and
+  meshes, convex hulls (gaitkeeper's own code, not qhull), default classes, `fromto`,
+  `autolimits`, `<include>`, `<frame>`. Planned: length ranges by simulation, `<replicate>`,
+  the remaining `<compiler>` options, `.msh` meshes and textures (phases B and C).
+- **MuJoCo's bundled plugins.** 4.1 ships `mujoco.pid` (now also a native `pid`
+  actuator), `mujoco.sensor.touch_grid`, and the SDF shapes `mujoco.sdf.bolt`, `bowl`,
+  `gear`, `nut` and `torus`. Each is ported on top of the plugin API (phase D).
+  Elasticity is not a plugin in MuJoCo 4: it is part of flex (soft bodies, phase D).
+- **What lies outside the C library.** The viewers (`simulate`, MuJoCo 4's Studio) have
+  gaitkeeper's studio (chapter 6) as their counterpart, not a port. The Python bindings
+  are phase E. Batched rollouts (`mujoco.rollout`) are `CpuBatch`. MJX and MuJoCo Warp,
+  MuJoCo on the GPU, are matched by phase E's constraint solver on the GPU.
+
+Not planned at all: MuJoCo's OpenGL renderer (`mjr_*`) and UI toolkit (`mjui_*`). wgpu and
+egui do their jobs.
 
 Next: [Appendix: commands and features](appendix-commands.md).

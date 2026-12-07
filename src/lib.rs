@@ -100,4 +100,6 @@ mod book {
     struct Commands;
     #[doc = include_str!("../docs/book/src/appendix-mujoco-api.md")]
     struct MujocoApi;
+    #[doc = include_str!("../docs/book/src/appendix-mujoco-model.md")]
+    struct MujocoModel;
 }

@@ -1,0 +1,14 @@
+<!-- Elements the parser handles that no fixture or Menagerie model uses, so that
+     scripts/mjcf_reads.py measures them too. Not a physics test. -->
+<mujoco model="coverage">
+  <worldbody>
+    <body name="b">
+      <joint name="j" type="hinge"/>
+      <geom type="sphere" size="0.1"/>
+      <site name="s"/>
+    </body>
+  </worldbody>
+  <sensor>
+    <frameyaxis objtype="site" objname="s"/>
+  </sensor>
+</mujoco>
