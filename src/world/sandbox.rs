@@ -204,6 +204,12 @@ impl Sandbox {
         self.control_on = true;
     }
 
+    /// The state was set from outside (rewound, loaded): the controller decides next at the
+    /// current time.
+    pub fn resync(&mut self) {
+        self.next_control = self.data.time;
+    }
+
     /// Whether the controller (if any) is driving.
     pub fn controller_on(&self) -> bool {
         self.controller.is_some() && self.control_on

@@ -2,6 +2,7 @@
 //! window never slows the physics and the physics never freezes the window. Both sides
 //! share `Shared` behind a mutex, holding it only briefly.
 
+use super::history::History;
 use crate::math::{add, cross, dot, quat_rotate, scale, sub};
 use crate::world::sandbox::Sandbox;
 use crate::{Data, Model, forward};
@@ -38,6 +39,11 @@ pub struct Shared {
     /// The state was changed by hand: recompute positions before showing it.
     pub dirty: bool,
     pub quit: bool,
+    /// The last seconds, for plots and rewinding.
+    pub history: History,
+    /// The world was put back to an earlier moment: the recorded future goes once it
+    /// runs on from there.
+    pub rewound: bool,
 }
 
 impl Shared {
@@ -50,6 +56,20 @@ impl Shared {
             stats: Stats::default(),
             dirty: true,
             quit: false,
+            history: History::new(0.01, 30.0),
+            rewound: false,
+        }
+    }
+
+    /// Put the world back at recorded time `t` (paused), keeping the later frames until it
+    /// runs on.
+    pub fn rewind(&mut self, t: f64) {
+        if let Some(f) = self.history.at(t) {
+            f.restore(&mut self.sb.data);
+            self.sb.resync();
+            self.sb.paused = true;
+            self.rewound = true;
+            self.dirty = true;
         }
     }
 
@@ -59,6 +79,10 @@ impl Shared {
         perturb_force(&sb.model, &mut sb.data, self.perturb.as_ref());
         let was = sb.paused;
         sb.paused = false;
+        if std::mem::take(&mut self.rewound) {
+            self.history.cut_after(sb.data.time);
+        }
+        self.history.record(&sb.model, &sb.data, sb.version);
         sb.step();
         sb.paused = was;
     }

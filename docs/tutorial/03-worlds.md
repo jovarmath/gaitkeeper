@@ -95,6 +95,9 @@ cargo run --release --features studio -- scene.xml --screenshot shot.png   # no 
 ```
 
 In the view: drag to turn, right-drag (or Shift+drag) to slide, scroll to zoom, double-click a body to
-select it, Ctrl+drag to pull it.
+select it, Ctrl+drag to pull it. Tick **plots** to plot energy, joint positions and
+velocities, controls, actuator forces, sensors or tendon lengths over time; the last 30 s
+are kept, and the **rewind** slider (or a click in a plot) puts the world back at any
+moment of them.
 
 Next: [tasks](04-tasks.md).

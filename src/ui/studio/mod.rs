@@ -5,12 +5,16 @@
 //!   the state each frame, so neither slows the other.
 //! - The 3D view is drawn with wgpu (`render`) into a texture shown inside egui.
 //! - Every change to the world is a `sandbox` command, the same ones the terminal takes.
+//! - The last 30 s are recorded (`history`): plot anything over time (`plot`), and rewind
+//!   to any moment with the slider or by clicking in a plot.
 //!
 //! Mouse: drag to turn the view, right-drag (or Shift+drag) to slide it, scroll to zoom,
 //! double-click a body to select it, Ctrl+drag a body to pull it. Keys: Space play/pause,
 //! → one step while paused, Backspace reset.
 
+pub mod history;
 pub mod look;
+pub mod plot;
 pub mod render;
 pub mod shapes;
 pub mod sim;
@@ -21,6 +25,7 @@ use crate::physics::model::Solver;
 use crate::ui::forms::{self, AddForm, ThrowForm};
 use crate::world::sandbox::Sandbox;
 use eframe::{egui, wgpu};
+use history::Series;
 use look::{Camera, Meshes, Part, z_to};
 use render::{Draw, Instance, Renderer};
 use sim::{Perturb, Shared, Stats};
@@ -100,6 +105,10 @@ struct Snapshot {
     driver: Option<(String, bool)>,
     perturb: Option<Perturb>,
     version: u64,
+    /// First and last recorded times (for rewinding).
+    recorded: Option<[f64; 2]>,
+    /// The plotted series over the plot window: (time, one value per series).
+    rows: Vec<(f64, Vec<f64>)>,
 }
 
 /// A change asked for from the panels or the view, applied all at once after drawing.
@@ -114,6 +123,7 @@ enum Action {
     Gravity(bool),
     Iterations(usize),
     Grab(Option<Perturb>),
+    Rewind(f64),
 }
 
 /// A body being pulled: where the pull plane is (through the grabbed point, facing the
@@ -133,6 +143,8 @@ struct ModelInfo {
     timestep: f64,
     gravity: [f64; 3],
     iterations: Option<usize>,
+    /// Everything that can be plotted: (group, label, series).
+    series: Vec<(&'static str, String, Series)>,
 }
 
 struct Studio {
@@ -161,6 +173,12 @@ struct Studio {
     gravity0: [f64; 3],
     /// Bodies of the starting model (the robot); added objects come after.
     robot_bodies: usize,
+    /// The plot panel: shown, what it plots, how many seconds.
+    plots: bool,
+    plotted: Vec<Series>,
+    plot_window: f64,
+    /// Each series in its own strip (own scale), or all in one.
+    plot_stacked: bool,
 }
 
 impl Studio {
@@ -174,6 +192,7 @@ impl Studio {
         let robot_bodies = sb.robot_bodies();
         let cam = Camera::frame(&sb.data.xpos[..robot_bodies.min(sb.data.xpos.len())]);
         let gravity0 = sb.model.gravity;
+        let start_model = sb.model.clone();
         let shared = Arc::new(Mutex::new(Shared::new(sb)));
         let thread = Some(sim::spawn(shared.clone()));
         Self {
@@ -200,6 +219,10 @@ impl Studio {
             log: Vec::new(),
             ctrl0: start.ctrl0,
             robot_bodies,
+            plots: false,
+            plotted: default_plot(&start_model),
+            plot_window: 10.0,
+            plot_stacked: true,
             gravity0: if gravity0 == [0.0; 3] {
                 [0.0, 0.0, -9.81]
             } else {
@@ -254,6 +277,21 @@ impl Studio {
                 .map(|c| (c.name(), sb.controller_on())),
             perturb: g.perturb,
             version: sb.version,
+            recorded: g.history.range(),
+            rows: if self.plots && !self.plotted.is_empty() {
+                let end = g.history.range().map_or(0.0, |r| r[1]);
+                g.history
+                    .frames()
+                    .iter()
+                    .filter(|f| f.time >= end - self.plot_window)
+                    .map(|f| {
+                        let v = self.plotted.iter().map(|s| s.value(f).unwrap_or(f64::NAN));
+                        (f.time, v.collect())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -370,6 +408,7 @@ impl Studio {
                         }
                     }
                     Action::ZeroCtrl => g.sb.data.ctrl.fill(0.0),
+                    Action::Rewind(t) => g.rewind(t),
                     Action::Driver(on) => g.sb.set_controller_on(on),
                     Action::Timestep(dt) => g.sb.edit_model(|m| m.timestep = dt),
                     Action::Gravity(on) => {
@@ -423,6 +462,23 @@ impl Studio {
             {
                 act.push(Action::Speed(speed));
             }
+            if let Some([t0, t1]) = snap.recorded
+                && t1 > t0
+            {
+                let mut t = snap.time.clamp(t0, t1);
+                let r = ui
+                    .add(
+                        egui::Slider::new(&mut t, t0..=t1)
+                            .text("rewind")
+                            .suffix(" s"),
+                    )
+                    .on_hover_text("back to any moment of the last 30 s (pauses)");
+                if r.changed() {
+                    act.push(Action::Rewind(t));
+                }
+            }
+            ui.checkbox(&mut self.plots, "plots")
+                .on_hover_text("energy, joints, controls, forces, sensors over time");
             let st = snap.stats;
             ui.label(format!(
                 "t = {:.2} s   step {:.0} µs   running at {:.2}×",
@@ -620,6 +676,96 @@ impl Studio {
         });
     }
 
+    // ---------------- Plots ----------------
+
+    /// What to plot (left) and the plot (right). Clicking or dragging in the plot rewinds
+    /// the world to that moment.
+    fn plot_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot, act: &mut Vec<Action>) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(230.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.plot_window, 1.0..=30.0)
+                            .text("s shown")
+                            .integer(),
+                    );
+                    if ui.button("clear").clicked() {
+                        self.plotted.clear();
+                    }
+                });
+                ui.checkbox(&mut self.plot_stacked, "each in its own strip")
+                    .on_hover_text("off: all in one plot, one scale");
+                egui::ScrollArea::vertical()
+                    .id_salt("series")
+                    .show(ui, |ui| {
+                        let series = &self.info.series;
+                        let plotted = &mut self.plotted;
+                        let mut groups: Vec<&str> = series.iter().map(|x| x.0).collect();
+                        groups.dedup();
+                        for g in groups {
+                            let items: Vec<_> = series.iter().filter(|x| x.0 == g).collect();
+                            egui::CollapsingHeader::new(format!("{g} ({})", items.len()))
+                                .id_salt(g)
+                                .show(ui, |ui| {
+                                    for (_, label, s) in items {
+                                        let mut on = plotted.contains(s);
+                                        if ui.checkbox(&mut on, label).changed() {
+                                            if on {
+                                                plotted.push(*s);
+                                            } else {
+                                                plotted.retain(|x| x != s);
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+            ui.separator();
+            let rect = ui.available_rect_before_wrap();
+            let labels: Vec<String> = self
+                .plotted
+                .iter()
+                .map(|s| {
+                    self.info
+                        .series
+                        .iter()
+                        .find(|x| x.2 == *s)
+                        .map_or(format!("{s:?}"), |x| format!("{}: {}", x.0, x.1))
+                })
+                .collect();
+            let cursor = snap.paused.then_some(snap.time);
+            // One strip per series (each its own scale), or one plot for all.
+            let n = if self.plot_stacked {
+                labels.len().max(1)
+            } else {
+                1
+            };
+            let h = rect.height() / n as f32;
+            for k in 0..n {
+                let strip = egui::Rect::from_min_size(
+                    rect.min + egui::vec2(0.0, h * k as f32),
+                    egui::vec2(rect.width(), h - 2.0),
+                );
+                let (rows, names): (Vec<(f64, Vec<f64>)>, &[String]) = if n == 1 {
+                    (snap.rows.clone(), &labels[..])
+                } else {
+                    let one = snap.rows.iter().map(|(t, v)| (*t, vec![v[k]])).collect();
+                    (one, &labels[k..k + 1])
+                };
+                let first_color = if n == 1 { 0 } else { k };
+                let resp = plot::draw(ui, strip, &rows, names, first_color, cursor);
+                if (resp.clicked() || resp.dragged())
+                    && let Some(p) = resp.interact_pointer_pos()
+                    && let Some(t) = plot::time_at(strip, &rows, p.x)
+                {
+                    act.push(Action::Rewind(t));
+                }
+            }
+        });
+    }
+
     // ---------------- The 3D view ----------------
 
     fn view3d(
@@ -769,7 +915,7 @@ impl Studio {
 fn model_info(m: &Model) -> ModelInfo {
     let a = &m.actuators;
     // Named after the joint it drives, when it drives one.
-    let actuators = (0..m.nu())
+    let actuators: Vec<(String, [f64; 2])> = (0..m.nu())
         .map(|i| {
             let on_joint = a.tendon[i].is_none() && a.site[i].is_none() && a.body[i].is_none();
             let name = match a.joint.get(i) {
@@ -786,6 +932,7 @@ fn model_info(m: &Model) -> ModelInfo {
         .collect();
     ModelInfo {
         name: m.bodies.name.clone(),
+        series: plottable(m, &actuators),
         actuators,
         nv: m.nv(),
         timestep: m.timestep,
@@ -795,6 +942,89 @@ fn model_info(m: &Model) -> ModelInfo {
             Solver::Penalty => None,
         },
     }
+}
+
+/// What to plot first: a floating robot's height, else its first joint, else energy.
+fn default_plot(m: &Model) -> Vec<Series> {
+    use crate::JointKind;
+    let j = &m.joints;
+    match j.kind.first() {
+        Some(JointKind::Free) => vec![Series::Qpos(j.qpos_adr[0] + 2)],
+        Some(JointKind::Hinge | JointKind::Slide) => vec![Series::Qpos(j.qpos_adr[0])],
+        _ => vec![Series::Total],
+    }
+}
+
+/// Everything of `m` that can be plotted, grouped, with readable labels.
+fn plottable(m: &Model, actuators: &[(String, [f64; 2])]) -> Vec<(&'static str, String, Series)> {
+    use crate::JointKind;
+    let mut out = vec![
+        ("Energy", "kinetic".to_string(), Series::Kinetic),
+        ("Energy", "potential".into(), Series::Potential),
+        ("Energy", "total".into(), Series::Total),
+    ];
+    let j = &m.joints;
+    let name = |k: usize| {
+        if j.name[k].is_empty() {
+            format!("joint {k}")
+        } else {
+            j.name[k].clone()
+        }
+    };
+    for k in 0..m.njoints() {
+        let q = j.qpos_adr[k];
+        match j.kind[k] {
+            JointKind::Free => {
+                for (i, c) in ["x", "y", "z"].iter().enumerate() {
+                    out.push((
+                        "Joint positions",
+                        format!("{} {c}", name(k)),
+                        Series::Qpos(q + i),
+                    ));
+                }
+            }
+            JointKind::Ball => {}
+            _ => out.push(("Joint positions", name(k), Series::Qpos(q))),
+        }
+    }
+    for k in 0..m.njoints() {
+        let d = j.dof_adr[k];
+        let parts: &[&str] = match j.kind[k] {
+            JointKind::Free => &["vx", "vy", "vz", "wx", "wy", "wz"],
+            JointKind::Ball => &["wx", "wy", "wz"],
+            _ => &[""],
+        };
+        for (i, c) in parts.iter().enumerate() {
+            let label = if c.is_empty() {
+                name(k)
+            } else {
+                format!("{} {c}", name(k))
+            };
+            out.push(("Joint velocities", label, Series::Qvel(d + i)));
+        }
+    }
+    for (i, (n, _)) in actuators.iter().enumerate() {
+        out.push(("Controls", n.clone(), Series::Ctrl(i)));
+    }
+    for (i, (n, _)) in actuators.iter().enumerate() {
+        out.push(("Actuator forces", n.clone(), Series::Force(i)));
+    }
+    let s = &m.sensors;
+    for k in 0..s.name.len() {
+        let dim = s.kind[k].dim();
+        for i in 0..dim {
+            let label = if dim == 1 {
+                s.name[k].clone()
+            } else {
+                format!("{}[{i}]", s.name[k])
+            };
+            out.push(("Sensors", label, Series::Sensor(s.adr[k] + i)));
+        }
+    }
+    for (k, n) in m.tendons.name.iter().enumerate() {
+        out.push(("Tendons", n.clone(), Series::Tendon(k)));
+    }
+    out
 }
 
 impl eframe::App for Studio {
@@ -830,6 +1060,12 @@ impl eframe::App for Studio {
             .resizable(true)
             .default_size(340.0)
             .show(ui, |ui| self.panel(ui, &snap, &mut act));
+        if self.plots {
+            egui::Panel::bottom("plots")
+                .resizable(true)
+                .default_size(240.0)
+                .show(ui, |ui| self.plot_panel(ui, &snap, &mut act));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.view3d(ui, frame, &snap, &mut act));
