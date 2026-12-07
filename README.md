@@ -11,11 +11,11 @@ training, taking a policy to a real robot, control, and how it all works
 ## Coming soon
 
 The plan is a complete port of MuJoCo, then improving on it. Of the 550 functions in
-MuJoCo's API, 87 are done, 238 are done the Rust way (memory, math, OpenGL and UI have
-Rust equivalents) and 225 are planned, along with the model features still missing (DC
+MuJoCo's API, 95 are done, 238 are done the Rust way (memory, math, OpenGL and UI have
+Rust equivalents) and 217 are planned, along with the model features still missing (DC
 motor, PID and orientation actuators, nine sensor kinds, three transmissions, control
 and sensor delays, lights, materials, every `<flag>`). In phases: the rest of the API
-(state, support functions; Jacobians are done), every model feature, model editing (`mjSpec`) and
+(state, the rest of the support functions; Jacobians are done), every model feature, model editing (`mjSpec`) and
 saving, the new physics (cables, soft bodies, the discrete integrator, plugins, SDF
 shapes, sleeping), then beyond MuJoCo (the constraint solver on the GPU, analytic
 derivatives, recordings, Python). Every planned API is already in the crate behind the

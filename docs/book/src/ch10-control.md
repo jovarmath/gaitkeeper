@@ -120,6 +120,45 @@ not necessarily the pose that made the target (and joints may wrap by full turns
 IK adds a preference, such as staying near a rest pose, and joint limits. For an arm
 with a site at its gripper, `jac_site` is the one to use.
 
+## Pushing, measuring, weighing
+
+`physics::support` has MuJoCo's smaller helpers, each matching MuJoCo's to rounding:
+
+| Function | Does | MuJoCo |
+|---|---|---|
+| `full_mass_matrix`, `mul_mass` | the mass matrix `M` (`nv × nv`), or `M · v` without forming it | `mj_fullM`, `mj_mulM` |
+| `apply_ft` | the joint forces of a force and torque at a point on a body | `mj_applyFT` |
+| `object_velocity`, `object_acceleration` | a body's, its centre of mass's or a site's 6D velocity and acceleration, in world or its own axes | `mj_objectVelocity`, `mj_objectAcceleration` |
+| `inside_site` | whether a point is inside a site's volume | `mj_insideSite` |
+| `total_mass`, `set_total_mass` | the robot's mass, or scaling every body's mass and inertia to a new total | `mj_getTotalmass`, `mj_setTotalmass` |
+
+A push for one step, and what a pushed body feels:
+
+```rust
+use gaitkeeper::prelude::*;
+use gaitkeeper::physics::sensor::Frame;
+use gaitkeeper::physics::support::{apply_ft, object_acceleration, set_total_mass, total_mass};
+
+let mut model = gaitkeeper::models::pendulum_chain(2, 1e-3);
+// Domain randomization: the same robot, 10% heavier.
+let heavier = 1.1 * total_mass(&model);
+set_total_mass(&mut model, heavier);
+let mut data = Data::new(&model); // after changing masses
+forward(&model, &mut data);
+
+let tip = model.nbody() - 1;
+let mut push = vec![0.0; model.nv()];
+apply_ft(&model, &data, [5.0, 0.0, 0.0], [0.0; 3], data.xipos[tip], tip, &mut push);
+data.qfrc_applied.copy_from_slice(&push);
+step(&model, &mut data);
+data.qfrc_applied.fill(0.0);
+
+forward(&model, &mut data);
+// [angular, linear] at the tip's centre of mass, in its own axes: an accelerometer there.
+let a = object_acceleration(&model, &data, Frame::Inertial(tip), true);
+# let _ = a;
+```
+
 ## Derivatives of a step
 
 `physics::derivative::transition_fd` linearizes one step around the current state

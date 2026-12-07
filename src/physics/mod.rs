@@ -42,6 +42,5 @@ pub mod sensor;
 pub mod sleep;
 #[cfg(feature = "planned")]
 pub mod state;
-#[cfg(feature = "planned")]
 pub mod support;
 pub mod tendon;

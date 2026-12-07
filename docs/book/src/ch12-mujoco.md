@@ -38,6 +38,7 @@ numbers in a different order would differ.
 | meshes, heightfields, tilted planes | `mesh.xml`, `hfield.xml`, `planes.xml` | 2e-13 |
 | inverse dynamics | seven fixtures | 1e-12 |
 | Jacobians: points, bodies, sites, geoms, subtrees, `J̇`, angular momentum | five fixtures, every joint kind | 1e-14 |
+| support: mass matrix, `M·v`, applied forces, object velocities and accelerations, point in site, total mass | `support.xml` (every site shape) and three more | 1e-12 |
 | transition derivatives | seven fixtures | 1e-8 (finite differences) |
 | cameras | `cameras.xml` | poses 1e-16, ray depth 6e-8 |
 
@@ -73,6 +74,10 @@ goes to the constraint solver (about 60%) and collision (15–30%). The CG and P
   `<flag island="disable"/>` they agree: on eight humanoids both build 369.5 rows a step
   and take 4.48 Newton iterations. (`scripts/mujoco_bench.py --no-island` compares that
   way, and counts MuJoCo's iterations over all islands.)
+- **A massless body's inertial frame.** MuJoCo gives a body with no mass and no
+  `<inertial>` an arbitrary one (its pose in its parent, applied a second time); here it
+  is the body's own frame. No physics depends on it; only `Frame::Inertial` of such a
+  body (frame sensors on `objtype="body"`, `object_velocity`) differs.
 - **Rays and the ground.** `model.ground` is unbounded for rays and cameras; MuJoCo bounds
   a plane by its size.
 - **Colour rendering** is the studio's renderer, not MuJoCo's OpenGL one: similar, not

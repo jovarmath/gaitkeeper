@@ -1127,3 +1127,110 @@ fn jacobians_match_mujoco() {
         }
     }
 }
+
+/// Support functions (`scripts/support_reference.py`): MuJoCo's `mj_fullM`, `mj_mulM`,
+/// `mj_applyFT`, `mj_objectVelocity`, `mj_objectAcceleration` (contacts included),
+/// `mj_insideSite` (every site shape), `mj_getTotalmass` and `mj_setTotalmass`.
+#[test]
+fn support_functions_match_mujoco() {
+    use gaitkeeper::physics::sensor::Frame;
+    use gaitkeeper::physics::support::*;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    for name in ["support", "go2_floor", "features", "ball_limits"] {
+        let mut model = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default())
+            .unwrap()
+            .model;
+        let refs: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{dir}support_{name}.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
+        assert_eq!(model.nbody(), refs["nbody"].as_u64().unwrap() as usize);
+        let mut data = Data::new(&model);
+        let mut worst = std::collections::BTreeMap::<String, f64>::new();
+        let mut note = |what: String, ours: &[f64], theirs: &[f64]| {
+            let w = worst.entry(what).or_insert(0.0);
+            *w = w.max(rel_err(ours, theirs));
+        };
+        let v3 = |v: &Value| {
+            let x = vec(v);
+            [x[0], x[1], x[2]]
+        };
+        let mut mismatched = 0;
+        for s in refs["samples"].as_array().unwrap() {
+            data.qpos.copy_from_slice(&vec(&s["qpos"]));
+            data.qvel.copy_from_slice(&vec(&s["qvel"]));
+            data.ctrl.copy_from_slice(&vec(&s["ctrl"]));
+            data.act.copy_from_slice(&vec(&s["act"]));
+            data.qacc_warmstart
+                .copy_from_slice(&vec(&s["qacc_warmstart"]));
+            forward(&model, &mut data);
+            assert_eq!(
+                data.efc.len(),
+                s["nefc"].as_u64().unwrap() as usize,
+                "{name}: rows"
+            );
+            note(
+                "full_m".into(),
+                &full_mass_matrix(&model, &data),
+                &vec(&s["full_m"]),
+            );
+            note(
+                "mul_m".into(),
+                &mul_mass(&model, &data, &vec(&s["v"])),
+                &vec(&s["mv"]),
+            );
+            for (b, p) in s["pushes"].as_array().unwrap().iter().enumerate() {
+                let mut q = vec![0.0; model.nv()];
+                let (f, t, x) = (v3(&p["force"]), v3(&p["torque"]), v3(&p["point"]));
+                apply_ft(&model, &data, f, t, x, b, &mut q);
+                note("apply_ft".into(), &q, &vec(&p["qfrc"]));
+            }
+            for (key, m) in s["motion"].as_object().unwrap() {
+                let (kind, local) = key.split_once(' ').unwrap();
+                let local = local == "1";
+                let (vel, acc) = (m["vel"].as_array().unwrap(), m["acc"].as_array().unwrap());
+                for k in 0..vel.len() {
+                    // MuJoCo gives a massless body an arbitrary inertial frame (its pose
+                    // in its parent, applied again): no physics, not reproduced.
+                    if kind == "inertial" && model.bodies.mass[k] == 0.0 {
+                        continue;
+                    }
+                    let f = match kind {
+                        "body" => Frame::Body(k),
+                        "inertial" => Frame::Inertial(k),
+                        _ => Frame::Site(k),
+                    };
+                    let v = object_velocity(&model, &data, f, local);
+                    let a = object_acceleration(&model, &data, f, local);
+                    note(format!("velocity {key}"), &v, &vec(&vel[k]));
+                    note(format!("acceleration {key}"), &a, &vec(&acc[k]));
+                }
+            }
+            for (site, r) in s["inside"].as_array().unwrap().iter().enumerate() {
+                let pts = r["points"].as_array().unwrap();
+                let theirs = r["inside"].as_array().unwrap();
+                for (p, t) in pts.iter().zip(theirs) {
+                    let ours = inside_site(&model, &data, v3(p), site);
+                    mismatched += (ours != t.as_bool().unwrap()) as usize;
+                }
+            }
+        }
+        let shown: Vec<String> = worst.iter().map(|(k, v)| format!("{k} {v:.1e}")).collect();
+        println!("{name}: {shown:?}, inside_site mismatches {mismatched}");
+        for (what, e) in &worst {
+            assert!(*e < 1e-10, "{name}: {what} differs by {e:.1e}");
+        }
+        assert_eq!(mismatched, 0, "{name}: inside_site");
+
+        let total = refs["total_mass"].as_f64().unwrap();
+        assert!(
+            (total_mass(&model) - total).abs() < 1e-12 * total,
+            "{name}: total mass"
+        );
+        set_total_mass(&mut model, 2.5 * total);
+        let inertia: Vec<f64> = model.bodies.inertia.iter().flatten().copied().collect();
+        assert!(rel_err(&model.bodies.mass, &vec(&refs["scaled_mass"])) < 1e-14);
+        assert!(rel_err(&inertia, &vec(&refs["scaled_inertia"])) < 1e-14);
+    }
+}

@@ -44,8 +44,8 @@ planning and tools need.
 | Feature | MuJoCo | gaitkeeper (planned) |
 |---|---|---|
 | ~~Jacobians of points, bodies, sites, subtrees; `J̇`; angular momentum matrix~~ **done** (chapter 10) | `mj_jac*`, `mj_angmomMat` | `physics::jacobian` |
-| The mass matrix whole, `M·v`; applied forces; object velocities and accelerations | `mj_fullM`, `mj_mulM`, `mj_applyFT`, `mj_object*` | `physics::support` |
-| Distances between geoms, point in site, total mass, length ranges, `setConst` | `mj_geomDistance`, `mj_insideSite`, `mj_*Totalmass`, `mj_setLengthRange`, `mj_setConst` | `physics::support` |
+| ~~The mass matrix whole, `M·v`; applied forces; object velocities and accelerations; point in site; total mass~~ **done** (chapter 10) | `mj_fullM`, `mj_mulM`, `mj_applyFT`, `mj_object*`, `mj_insideSite`, `mj_*Totalmass` | `physics::support` |
+| Distances between geoms, length ranges, `setConst` | `mj_geomDistance`, `mj_setLengthRange`, `mj_setConst` | `physics::support` |
 | The split step, partial pipelines, forward/inverse check | `mj_step1/2`, `mj_*Skip`, `mj_compareFwdInv` | `physics::support` |
 | Many rays at once; your own contacts | `mj_multiRay`, `mj_addContact` | `physics::support` |
 | Per-body applied forces; per-`Data` equality switches | `xfrc_applied`, `eq_active` | `Data::set_xfrc_applied`, `set_eq_active` |
@@ -121,8 +121,9 @@ something else until it is implemented. Don't build models with planned variants
 
 ### A first look at phase A
 
-Jacobians are done (chapter 10, "Jacobians: how joints move a point"). The rest of phase A
-next, in the same way.
+Jacobians and the first support functions are done (chapter 10, "Jacobians: how joints
+move a point" and "Pushing, measuring, weighing"). The rest of phase A next, in the same
+way.
 
 Saving and restoring part of the state, for a planner's rollouts:
 
@@ -349,7 +350,7 @@ The checklist, against MuJoCo 4.1:
 
 | What | Items | Done today | Listed in |
 |---|---:|---|---|
-| API functions (`mujoco.h`) | 550 | 87, and 238 the Rust way | appendix "The MuJoCo API in gaitkeeper" |
+| API functions (`mujoco.h`) | 550 | 95, and 238 the Rust way | appendix "The MuJoCo API in gaitkeeper" |
 | MJCF attributes (MuJoCo's schema, without `<default>`) | 1518 | 504, measured; 10 not needed | appendix "MuJoCo's model in gaitkeeper" |
 | `mjModel` fields | 561 | 168; 147 not needed (counts, addresses, buffers) | the same appendix |
 

@@ -487,26 +487,11 @@ pub fn compute_sensors(model: &Model, data: &mut Data) {
         || s.kind
             .iter()
             .any(|k| matches!(k, FrameLinAcc(_) | FrameAngAcc(_) | Accelerometer(_)));
-    let mut acc = Vec::new();
-    if needs_acc {
-        // MuJoCo's qacc: M⁻¹ · (all forces), with damping explicit (the integrator's
-        // implicit damping only shapes the step, not what sensors read).
-        let mut ld = data.qm.clone();
-        crate::physics::dynamics::factor_ld(model, &mut ld);
-        let mut qacc = data.qfrc_total.clone();
-        crate::physics::dynamics::solve_mass_matrix(model, &ld, &mut qacc);
-        acc = vec![[0.0; 6]; model.nbody()];
-        let g = model.gravity;
-        acc[0] = [0.0, 0.0, 0.0, -g[0], -g[1], -g[2]];
-        for body in 1..model.nbody() {
-            let mut a = acc[model.bodies.parent[body].unwrap()];
-            for d in model.body_dofs(body) {
-                sp_add_scaled(&mut a, &data.cdof_dot[d], data.qvel[d]);
-                sp_add_scaled(&mut a, &data.cdof[d], qacc[d]);
-            }
-            acc[body] = a;
-        }
-    }
+    let acc = if needs_acc {
+        body_accelerations(model, data)
+    } else {
+        Vec::new()
+    };
     let cfrc_int = if needs_force {
         interaction_forces(model, data, &acc)
     } else {
@@ -1034,6 +1019,36 @@ fn touch_penalty(model: &Model, data: &Data, site: usize) -> f64 {
         }
     }
     total
+}
+
+/// Every body's spatial acceleration with the actual `qacc` (MuJoCo's `cacc` after
+/// `mj_rnePostConstraint`): at the world origin, gravity included as an upward
+/// acceleration of the world.
+pub(crate) fn body_accelerations(model: &Model, data: &Data) -> Vec<Spatial> {
+    // MuJoCo's qacc, with damping explicit (the integrator's implicit damping only shapes
+    // the step, not what sensors read): the constraint solver's own answer, which is
+    // M⁻¹ · (all forces) only as far as it converged; without it, M⁻¹ · (all forces).
+    let qacc = if matches!(model.solver, crate::physics::model::Solver::Constraint(_)) {
+        data.qacc_solver.clone()
+    } else {
+        let mut ld = data.qm.clone();
+        crate::physics::dynamics::factor_ld(model, &mut ld);
+        let mut qacc = data.qfrc_total.clone();
+        crate::physics::dynamics::solve_mass_matrix(model, &ld, &mut qacc);
+        qacc
+    };
+    let mut acc = vec![[0.0; 6]; model.nbody()];
+    let g = model.gravity;
+    acc[0] = [0.0, 0.0, 0.0, -g[0], -g[1], -g[2]];
+    for body in 1..model.nbody() {
+        let mut a = acc[model.bodies.parent[body].unwrap()];
+        for d in model.body_dofs(body) {
+            sp_add_scaled(&mut a, &data.cdof_dot[d], data.qvel[d]);
+            sp_add_scaled(&mut a, &data.cdof[d], qacc[d]);
+        }
+        acc[body] = a;
+    }
+    acc
 }
 
 /// Is point `x` (in the site's frame) inside the site's volume?
