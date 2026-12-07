@@ -10,6 +10,7 @@ on, in Gazebo's and ROS's conventions:
 | `gpu_lidar` / `ray` sensor | `nav::lidar` (2D and 3D, intensity, rolling scans) |
 | `<noise type="gaussian">` | `nav::noise::Noise` (same fields) |
 | `imu` sensor | `nav::drive::ImuSensor` |
+| `camera`, `depthcamera`, `rgbd_camera`, `segmentation_camera` | `nav::camera` (all four from the same rays, plus normals) |
 | `navsat` sensor, `<spherical_coordinates>` | `nav::gnss` (plus satellites that buildings hide) |
 | `DiffDrive` system, `cmd_vel` | `nav::drive::DiffDrive` |
 | odometry from wheel joints | `nav::drive::WheelOdometry` |
@@ -156,6 +157,31 @@ dynamic_bias_stddev, dynamic_bias_correlation_time, precision }`, the same field
 `<noise>`. The bias is drawn once per sensor with a random sign. The dynamic bias wanders
 as a Gauss–Markov process, and `precision` quantizes readings. A seed makes it repeatable.
 
+## Cameras
+
+`nav::camera` gives a camera sensor's RGB, depth, segmentation and surface normals,
+traced from the same rays so they line up pixel for pixel. It uses OpenCV's lens models:
+a pinhole with Brown–Conrady distortion (Gazebo's `<distortion>`, ROS's `plumb_bob`) or
+a Kannala–Brandt fisheye, which can see beyond 180°. It adds Gazebo's per-pixel noise and
+runs at its frame rate. The light comes from a sun with shadows, an ambient sky and a
+checkered ground. It runs on the CPU, so it works headless on a server: 640 × 480 takes
+about 0.12 s on 12 cores.
+
+```rust,ignore
+let mut cam = CameraSensor::new(Camera::rgbd(robot.lidar_site), 1); // RealSense-like
+if let Some(img) = cam.update(&model, &mut data) {
+    img.write_png("rgb/000.png")?;
+    img.write_depth_png("depth/000.png", 1000.0)?;   // 16-bit mm, as ROS and TUM RGB-D
+    img.write_segmentation_png("seg/000.png")?;      // a colour per geom
+    let cloud = img.points(&cam.camera.lens);        // depth back to 3D
+}
+```
+
+`Camera::k()` is ROS's `CameraInfo.k`. `Camera::from_model` uses a model's own camera
+(MuJoCo's, looking along −z); otherwise a camera follows Gazebo and looks along its
+site's x. Depth follows ROS: metres along the optical axis, with `+∞` beyond range and
+`−∞` too near.
+
 ## GNSS
 
 `nav::gnss` is Gazebo's NavSat sensor. A `Geodetic` origin (latitude, longitude,
@@ -230,6 +256,8 @@ out/imu.csv                    every IMU reading
   from calls and written to files. A bridge (`rclrs`, or writing MCAP bags that
   `ros2 bag play` replays) is the natural next step.
 - **Multi-echo returns** and retro-reflectors: one Lambertian return per beam.
+- **Camera effects**: reflections, transparency, textures, motion blur and lens flare.
+  Surfaces are matte and coloured by their geom.
 - **Moving people** (Gazebo's actors). Mocap bodies can be moved by hand meanwhile.
 - **SDF worlds.** Worlds come from MJCF, URDF, code or maps.
 - **The robot's other links.** Beams pass through the body the lidar is mounted on

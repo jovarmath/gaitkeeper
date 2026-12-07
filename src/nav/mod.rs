@@ -2,6 +2,7 @@
 //!
 //! - `noise`: Gazebo's sensor noise (white noise, bias, wandering bias, quantization).
 //! - `lidar`: 2D and 3D lidars, rolling scans with motion distortion, point clouds.
+//! - `camera`: RGB, depth, segmentation and normal images through real lenses, with noise.
 //! - `gnss`: GNSS (Gazebo's NavSat) on a geodetic origin, with a sky that buildings block.
 //! - `drive`: a differential-drive robot, Gazebo's `DiffDrive` controller, wheel
 //!   odometry, an IMU.
@@ -12,6 +13,7 @@
 //!
 //! Every sensor here reads the robot where it is at `data.time`: call them after `step`.
 
+pub mod camera;
 pub mod drive;
 pub mod export;
 pub mod gnss;
