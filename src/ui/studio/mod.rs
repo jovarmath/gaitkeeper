@@ -94,7 +94,10 @@ pub fn screenshot(start: Start, path: &str, size: [u32; 2]) -> Result<(), String
 struct Snapshot {
     xpos: Vec<[f64; 3]>,
     xquat: Vec<[f64; 4]>,
-    contacts: Vec<([f64; 3], [f64; 3])>,
+    /// Contact point, normal, and the force on it.
+    contacts: Vec<([f64; 3], [f64; 3], [f64; 3])>,
+    /// Spatial tendons: straight pieces between their attachment points.
+    tendons: Vec<[[f64; 3]; 2]>,
     time: f64,
     paused: bool,
     speed: f64,
@@ -162,6 +165,9 @@ struct Studio {
     shadows: bool,
     collision: bool,
     contacts: bool,
+    forces: bool,
+    /// Contact-force arrow length, metres per newton.
+    force_scale: f64,
     track: bool,
     selected: Option<usize>,
     grab: Option<Grab>,
@@ -210,6 +216,8 @@ impl Studio {
             shadows: true,
             collision: false,
             contacts: false,
+            forces: true,
+            force_scale: 0.002,
             track: false,
             selected: None,
             grab: None,
@@ -263,7 +271,13 @@ impl Studio {
             contacts: d
                 .contacts
                 .iter()
-                .map(|c| (c.contact.pos, c.contact.normal))
+                .map(|c| (c.contact.pos, c.contact.normal, c.force))
+                .collect(),
+            tendons: d
+                .ten_path
+                .iter()
+                .flatten()
+                .flat_map(|strand| strand.windows(2).map(|w| [w[0], w[1]]))
                 .collect(),
             time: d.time,
             paused: sb.paused,
@@ -320,7 +334,7 @@ impl Studio {
         let one = [1.0, 0.0, 0.0, 0.0];
         if self.contacts {
             let r = (0.012 * self.cam.dist / 3.0).clamp(0.004, 0.05);
-            for &(p, n) in &snap.contacts {
+            for &(p, n, _) in &snap.contacts {
                 draws.push(Draw {
                     mesh: sphere,
                     inst: Instance::new(p, one, [r; 3], [0.9, 0.15, 0.1, 1.0]),
@@ -338,6 +352,39 @@ impl Studio {
                     ),
                 });
             }
+        }
+        // A thin rod from a to b.
+        let rod = |a: [f64; 3], b: [f64; 3], r: f32, color: [f32; 4]| {
+            let d = sub(b, a);
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            (len > 1e-9).then(|| Draw {
+                mesh: cylinder,
+                inst: Instance::new(
+                    std::array::from_fn(|k| 0.5 * (a[k] + b[k])),
+                    z_to(d.map(|x| x / len)),
+                    [r, r, 0.5 * len as f32],
+                    color,
+                ),
+            })
+        };
+        // Contact forces: arrows along the force (1 cm per 5 N to start).
+        if self.forces {
+            let s = self.force_scale;
+            let r = (0.006 * self.cam.dist / 3.0).clamp(0.002, 0.02);
+            for &(p, _, f) in &snap.contacts {
+                let tip = std::array::from_fn(|k| p[k] + s * f[k]);
+                if let Some(d) = rod(p, tip, r, [0.89, 0.34, 0.34, 1.0]) {
+                    draws.push(d);
+                    draws.push(Draw {
+                        mesh: sphere,
+                        inst: Instance::new(tip, one, [1.8 * r; 3], [0.89, 0.34, 0.34, 1.0]),
+                    });
+                }
+            }
+        }
+        // Spatial tendons: strings along their path.
+        for &[a, b] in &snap.tendons {
+            draws.extend(rod(a, b, 0.004, [0.85, 0.75, 0.35, 1.0]));
         }
         if let Some(p) = &snap.perturb
             && p.body < snap.xpos.len()
@@ -647,6 +694,20 @@ impl Studio {
                 ui.checkbox(&mut self.shadows, "shadows");
                 ui.checkbox(&mut self.collision, "collision shapes");
                 ui.checkbox(&mut self.contacts, "contact points");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.forces, "contact forces");
+                    let mut cm_per_n = 100.0 * self.force_scale;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut cm_per_n, 0.01..=10.0)
+                                .logarithmic(true)
+                                .text("cm/N"),
+                        )
+                        .changed()
+                    {
+                        self.force_scale = cm_per_n / 100.0;
+                    }
+                });
                 if ui.button("frame the model").clicked() {
                     let n = self.robot_bodies.min(snap.xpos.len());
                     self.cam = Camera::frame(&snap.xpos[..n]);
