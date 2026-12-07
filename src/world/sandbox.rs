@@ -446,6 +446,10 @@ impl Sandbox {
         let nu = self.base.nu();
         data.ctrl[..nu].copy_from_slice(&old_d.ctrl[..nu]);
         data.qfrc_applied[..self.base.nv()].copy_from_slice(&old_d.qfrc_applied[..self.base.nv()]);
+        // So do its mocap bodies (scene items add none): they stay where they were put.
+        let nm = self.base.nmocap();
+        data.mocap_pos[..nm].copy_from_slice(&old_d.mocap_pos[..nm]);
+        data.mocap_quat[..nm].copy_from_slice(&old_d.mocap_quat[..nm]);
         self.model = model;
         self.data = data;
         self.items = items;

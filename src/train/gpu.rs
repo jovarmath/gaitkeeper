@@ -88,6 +88,9 @@ impl GpuBatch {
         {
             return Err("gravity compensation and joint actuator force limits are CPU only".into());
         }
+        if model.nmocap() > 0 {
+            return Err("mocap bodies are CPU only".into());
+        }
         if model.fluid.is_on() {
             return Err("fluid forces are CPU only".into());
         }

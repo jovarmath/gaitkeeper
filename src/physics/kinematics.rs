@@ -19,12 +19,18 @@ pub fn fwd_position(model: &Model, data: &mut Data) {
     for body in 1..model.nbody() {
         let parent = b.parent[body].expect("only the world has no parent");
 
-        // 1. Fixed offset from the parent.
-        let mut pos = add(
-            data.xpos[parent],
-            quat_rotate(data.xquat[parent], b.pos[body]),
-        );
-        let mut quat = quat_mul(data.xquat[parent], b.quat[body]);
+        // 1. Fixed offset from the parent (a mocap body: where data puts it; its parent is
+        // the world).
+        let (mut pos, mut quat) = match b.mocap[body] {
+            Some(m) => (data.mocap_pos[m], quat_normalize(data.mocap_quat[m])),
+            None => (
+                add(
+                    data.xpos[parent],
+                    quat_rotate(data.xquat[parent], b.pos[body]),
+                ),
+                quat_mul(data.xquat[parent], b.quat[body]),
+            ),
+        };
 
         // 2. Joint motion, applied in the order the joints were added.
         for jnt in model.body_joints(body) {

@@ -94,6 +94,11 @@ pub struct Data {
     pub actuator_acc0: Vec<f64>,
     /// Ground contact forces mapped onto the joints, length `nv`.
     pub qfrc_contact: Vec<f64>,
+    /// Where each mocap body is (`Model::set_mocap`), in world coordinates: set these to
+    /// move them. They start at the bodies' own poses.
+    pub mocap_pos: Vec<Vec3>,
+    /// Orientation of each mocap body `[w, x, y, z]` (need not be normalized).
+    pub mocap_quat: Vec<Quat>,
     /// World position of each sphere's centre.
     pub sphere_xpos: Vec<Vec3>,
     /// Ground force on each sphere (zero when not touching), applied at its lowest point.
@@ -137,6 +142,20 @@ pub struct Data {
 }
 
 impl Data {
+    /// The mocap bodies' starting poses: their own `pos` and `quat`.
+    pub fn mocap0(model: &Model) -> (Vec<Vec3>, Vec<Quat>) {
+        let b = &model.bodies;
+        let mut pos = vec![[0.0; 3]; model.nmocap()];
+        let mut quat = vec![[1.0, 0.0, 0.0, 0.0]; model.nmocap()];
+        for (body, m) in b.mocap.iter().enumerate() {
+            if let Some(m) = *m {
+                pos[m] = b.pos[body];
+                quat[m] = b.quat[body];
+            }
+        }
+        (pos, quat)
+    }
+
     pub fn new(model: &Model) -> Self {
         let (nq, nv, nb) = (model.nq(), model.nv(), model.nbody());
         let ns = model.spheres.body.len();
@@ -174,6 +193,8 @@ impl Data {
             act_dot: vec![0.0; model.actuators.na()],
             actuator_acc0: Vec::new(),
             qfrc_contact: vec![0.0; nv],
+            mocap_pos: Self::mocap0(model).0,
+            mocap_quat: Self::mocap0(model).1,
             sphere_xpos: vec![[0.0; 3]; ns],
             sphere_force: vec![[0.0; 3]; ns],
             sphere_damping: vec![[0.0; 2]; ns],

@@ -627,3 +627,70 @@ fn fixture_model(name: &str) -> (Model, ()) {
     let m = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default()).unwrap();
     (m.model, ())
 }
+
+/// Mocap bodies moved along set paths (as `scripts/mocap_reference.py`): one pushes a
+/// crate across the floor (contacts with a body moved by data), one holds a capsule by a
+/// weld and carries a pendulum (a jointed child). Also the keyframe's `mpos`.
+#[test]
+fn mocap_bodies_match_mujoco() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    let mjcf = load_mjcf_file(format!("{dir}mocap.xml"), &MjcfOptions::default()).unwrap();
+    assert!(mjcf.warnings.is_empty(), "{:?}", mjcf.warnings);
+    let model = mjcf.model.clone();
+    let refs: Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}mocap.json")).unwrap())
+            .unwrap();
+    assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
+    assert_eq!(model.nmocap(), 2);
+    let mut data = Data::new(&model);
+    let flat = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().flat_map(vec).collect() };
+    let ours: Vec<f64> = data.mocap_pos.iter().flatten().copied().collect();
+    assert!(rel_err(&ours, &flat(&refs["mocap0"])) < 1e-12);
+
+    // The keyframe.
+    mjcf.keyframe("raised").unwrap().apply(&mut data);
+    let ours: Vec<f64> = data.mocap_pos.iter().flatten().copied().collect();
+    assert!(rel_err(&ours, &flat(&refs["key_mocap_pos"])) < 1e-12);
+    assert!(rel_err(&data.qpos, &vec(&refs["key_qpos"])) < 1e-12);
+
+    let paths = |t: f64| {
+        let pusher = (
+            [-0.4 + 0.4 * t, 0.0, 0.1],
+            [(0.25 * t).cos(), 0.0, 0.0, (0.25 * t).sin()],
+        );
+        let hand = (
+            [0.2 * (3.0 * t).sin(), 1.0, 1.0 + 0.1 * (3.0 * t).cos()],
+            [0.9, 0.2 * (2.0 * t).sin(), 0.3, 0.0],
+        );
+        [pusher, hand]
+    };
+    let mut data = Data::new(&model);
+    let mut worst = 0.0f64;
+    let mut k = 0;
+    for i in 0..1000 {
+        for (m, (p, q)) in paths(data.time).into_iter().enumerate() {
+            data.mocap_pos[m] = p;
+            data.mocap_quat[m] = q;
+        }
+        step(&model, &mut data);
+        if (i + 1) % 50 == 0 {
+            let r = &refs["steps"][k];
+            k += 1;
+            let ours_x: Vec<f64> = data.xpos.iter().flatten().copied().collect();
+            assert!(
+                rel_err(&ours_x, &flat(&r["xpos"])) < 1e-6,
+                "body poses, step {}",
+                i + 1
+            );
+            assert_eq!(data.contacts.len(), r["ncon"].as_u64().unwrap() as usize);
+            worst = worst.max(rel_err(&data.qpos, &vec(&r["qpos"])));
+        }
+    }
+    println!("mocap: worst qpos difference {worst:.1e}");
+    assert!(worst < 1e-6, "trajectory differs: {worst:.1e}");
+    assert!(
+        data.qpos[0] > 0.2,
+        "the pusher moved the crate: {}",
+        data.qpos[0]
+    );
+}

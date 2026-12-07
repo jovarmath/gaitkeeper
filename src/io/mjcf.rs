@@ -96,6 +96,9 @@ pub struct Keyframe {
     pub qpos: Option<Vec<f64>>,
     pub qvel: Option<Vec<f64>>,
     pub ctrl: Option<Vec<f64>>,
+    /// Mocap body positions (3 per mocap body) and orientations (4 each).
+    pub mpos: Option<Vec<f64>>,
+    pub mquat: Option<Vec<f64>>,
 }
 
 impl Keyframe {
@@ -109,6 +112,16 @@ impl Keyframe {
             if let Some(v) = src {
                 let n = v.len().min(dst.len());
                 dst[..n].copy_from_slice(&v[..n]);
+            }
+        }
+        if let Some(v) = &self.mpos {
+            for (p, c) in data.mocap_pos.iter_mut().zip(v.as_chunks::<3>().0) {
+                *p = *c;
+            }
+        }
+        if let Some(v) = &self.mquat {
+            for (q, c) in data.mocap_quat.iter_mut().zip(v.as_chunks::<4>().0) {
+                *q = *c;
             }
         }
     }
@@ -417,11 +430,15 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
                 qpos: list("qpos")?,
                 qvel: list("qvel")?,
                 ctrl: list("ctrl")?,
+                mpos: list("mpos")?,
+                mquat: list("mquat")?,
             };
             for (what, v, n) in [
                 ("qpos", &kf.qpos, model.nq()),
                 ("qvel", &kf.qvel, model.nv()),
                 ("ctrl", &kf.ctrl, model.nu()),
+                ("mpos", &kf.mpos, 3 * model.nmocap()),
+                ("mquat", &kf.mquat, 4 * model.nmocap()),
             ] {
                 if v.as_ref().is_some_and(|v| v.len() != n) {
                     b.warn(format!(
@@ -1117,9 +1134,7 @@ impl<'a> Builder<'a, '_> {
             .attribute("name")
             .map(str::to_string)
             .unwrap_or_else(|| format!("body{}", model.nbody()));
-        if node.attribute("mocap") == Some("true") {
-            self.warn(format!("body '{name}': mocap bodies are treated as fixed"));
-        }
+        let mocap = node.attribute("mocap") == Some("true");
         let (pos, quat) = self.placed(
             self.vec(node, class, "pos", [0.0; 3])?,
             self.orientation(node, class)?,
@@ -1154,7 +1169,8 @@ impl<'a> Builder<'a, '_> {
         // A free body with nothing attached (a box, a ball) is an object others can touch.
         let is_free = kinds.contains(&JointKind::Free);
         let is_object = is_free && !items.iter().any(|(n, _, _)| n.has_tag_name("body"));
-        let moves = parent_moves || !kinds.is_empty();
+        // A mocap body moves too (by data, not forces): its geoms are not static terrain.
+        let moves = parent_moves || !kinds.is_empty() || mocap;
 
         let mut desc = BodyDesc {
             pos: add(pos, quat_rotate(quat, shift)),
@@ -1216,6 +1232,12 @@ impl<'a> Builder<'a, '_> {
                 let p = self.vec(j, class, "pos", [0.0; 3])?;
                 *model.joints.pos.last_mut().unwrap() = sub(p, shift);
             }
+        }
+        if mocap {
+            if parent != WORLD || !joints.is_empty() {
+                return err(format!("mocap body '{name}' is not a fixed child of world"));
+            }
+            model.set_mocap(body);
         }
         if is_free {
             if parent != WORLD || joints.len() > 1 {

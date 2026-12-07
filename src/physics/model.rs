@@ -54,6 +54,9 @@ pub struct Bodies {
     /// its joint (MJCF loading moves the frame to a joint away from the origin); zero for
     /// bodies built in code. Frame sensors of the body (`xbody`) report it.
     pub origin: Vec<[f64; 3]>,
+    /// Mocap bodies (MuJoCo's `mocap`): moved by setting `data.mocap_pos`/`mocap_quat`
+    /// instead of by forces. Their index into those, `None` for other bodies.
+    pub mocap: Vec<Option<usize>>,
 }
 
 #[derive(Debug, PartialEq, Clone, Default)]
@@ -758,6 +761,34 @@ impl Model {
         self.bodies.name.len()
     }
 
+    /// Number of mocap bodies (`set_mocap`).
+    pub fn nmocap(&self) -> usize {
+        self.bodies.mocap.iter().flatten().count()
+    }
+
+    /// Make `body` a mocap body: placed each step wherever `data.mocap_pos[id]` and
+    /// `data.mocap_quat[id]` say (they start at the body's own `pos`/`quat`), as a
+    /// motion-capture marker or a hand guiding a robot through an equality constraint.
+    /// It is not moved by forces but pushes what it touches. Like MuJoCo, it must be a
+    /// child of the world without joints (its children may have joints). Returns its id.
+    pub fn set_mocap(&mut self, body: usize) -> usize {
+        assert!(
+            body != WORLD && self.bodies.parent[body] == Some(WORLD),
+            "a mocap body must be a child of the world"
+        );
+        assert!(self.bodies.jnt_num[body] == 0, "a mocap body has no joints");
+        if let Some(id) = self.bodies.mocap[body] {
+            return id;
+        }
+        // Ids in body order, as MuJoCo numbers them.
+        let id = self.bodies.mocap[..body].iter().flatten().count();
+        for m in self.bodies.mocap[body + 1..].iter_mut().flatten() {
+            *m += 1;
+        }
+        self.bodies.mocap[body] = Some(id);
+        id
+    }
+
     /// Number of joints
     pub fn njoints(&self) -> usize {
         self.joints.kind.len()
@@ -934,6 +965,10 @@ impl Model {
 
     pub fn add_joint(&mut self, body: usize, kind: JointKind, axis: [f64; 3]) -> usize {
         assert!(body != WORLD, "The world body cannot have a joint");
+        assert!(
+            self.bodies.mocap.get(body).is_none_or(Option::is_none),
+            "a mocap body cannot have a joint"
+        );
         assert!(body < self.nbody(), "body {body} does not exist");
         if kind == JointKind::Free {
             assert!(
@@ -1455,6 +1490,7 @@ impl Model {
         self.bodies.dof_num.push(0);
         self.bodies.gravcomp.push(0.0);
         self.bodies.origin.push([0.0; 3]);
+        self.bodies.mocap.push(None);
     }
 }
 

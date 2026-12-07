@@ -1,0 +1,33 @@
+<!-- Mocap bodies moved along set paths (scripts/mocap_reference.py): a pusher sweeping a
+     box across the floor, and a hand holding a capsule by a weld, with a pendulum hanging
+     from it (a jointed child of a mocap body). -->
+<mujoco model="mocap">
+  <option timestep="0.002"/>
+  <worldbody>
+    <geom name="floor" type="plane" size="3 3 0.1"/>
+    <body name="pusher" mocap="true" pos="-0.4 0 0.1">
+      <geom type="box" size="0.05 0.2 0.1"/>
+    </body>
+    <body name="crate" pos="0 0 0.1">
+      <freejoint/>
+      <geom type="box" size="0.1 0.1 0.1" mass="2"/>
+    </body>
+    <body name="hand" mocap="true" pos="0 1 1" quat="0.9 0 0.3 0">
+      <geom type="sphere" size="0.05" contype="0" conaffinity="0"/>
+      <body name="arm" pos="0 0 -0.1">
+        <joint name="swing" type="hinge" axis="0 1 0" damping="0.05"/>
+        <geom type="capsule" fromto="0 0 0 0 0 -0.3" size="0.02" contype="0" conaffinity="0" mass="0.5"/>
+      </body>
+    </body>
+    <body name="held" pos="0.3 1 1">
+      <freejoint/>
+      <geom type="capsule" fromto="-0.1 0 0 0.1 0 0" size="0.03" contype="0" conaffinity="0" mass="1"/>
+    </body>
+  </worldbody>
+  <equality>
+    <weld body1="held" body2="hand"/>
+  </equality>
+  <keyframe>
+    <key name="raised" qpos="0 0 0.1 1 0 0 0  0.4  0.3 1 1.2 1 0 0 0" mpos="-0.4 0 0.1  0 1 1.2" mquat="1 0 0 0  0.9 0 0.3 0"/>
+  </keyframe>
+</mujoco>

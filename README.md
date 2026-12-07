@@ -209,6 +209,21 @@ model.add_joint_coupling(finger2, Some(finger1), [0.0, 1.0, 0.0, 0.0, 0.0]); // 
 Each has MuJoCo's `solref`/`solimp` (`model.equalities`) and can be switched off with
 `active`. MJCF `<equality>` elements become the same. The penalty solver ignores them.
 
+**Mocap bodies** are moved by you, not by forces: a motion-capture marker, or a hand that
+guides a robot or an object through a weld. They push what they touch; children hang from
+them with their own joints (MJCF `mocap="true"`, keyframe `mpos`/`mquat`):
+
+```rust
+let hand = model.add_body("hand", WORLD, BodyDesc { pos: [0.0, 0.0, 1.0], ..Default::default() });
+let id = model.set_mocap(hand);
+model.add_weld(held, hand, None, [0.0; 3], 1.0);
+// each step:
+data.mocap_pos[id] = [0.2 * data.time.sin(), 0.0, 1.0];
+```
+
+`tests/fixtures/mocap.xml` (a pusher sweeping a crate, a hand carrying a welded capsule and
+a pendulum) matches MuJoCo to 1e-10 over 1000 steps.
+
 ## Contact, terrain and objects
 
 Robots touch the world through **collision shapes** on their bodies: spheres

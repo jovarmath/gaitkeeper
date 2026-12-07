@@ -311,8 +311,8 @@ struct Shape<'a> {
     rb: f64,
 }
 
-/// The body that `body` moves with: itself if it has a joint, else its parent's (MuJoCo's
-/// `body_weldid`; `WORLD` for anything fixed to the world).
+/// The body that `body` moves with: itself if it has a joint or is a mocap body, else its
+/// parent's (MuJoCo's `body_weldid`; `WORLD` for anything fixed to the world).
 pub fn weld_ids(model: &Model) -> Vec<usize> {
     let mut has_joint = vec![false; model.nbody()];
     for &b in &model.joints.body {
@@ -320,7 +320,7 @@ pub fn weld_ids(model: &Model) -> Vec<usize> {
     }
     let mut weld = vec![WORLD; model.nbody()];
     for b in 1..model.nbody() {
-        weld[b] = if has_joint[b] {
+        weld[b] = if has_joint[b] || model.bodies.mocap[b].is_some() {
             b
         } else {
             weld[model.bodies.parent[b].unwrap_or(WORLD)]

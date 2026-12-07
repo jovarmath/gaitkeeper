@@ -18,6 +18,8 @@ pub struct Frame {
     pub actuator_force: Vec<f64>,
     pub sensordata: Vec<f64>,
     pub ten_length: Vec<f64>,
+    pub mocap_pos: Vec<[f64; 3]>,
+    pub mocap_quat: Vec<[f64; 4]>,
     /// Kinetic and potential energy.
     pub energy: [f64; 2],
 }
@@ -34,6 +36,8 @@ impl Frame {
             actuator_force: data.actuator_force.clone(),
             sensordata: data.sensordata.clone(),
             ten_length: data.ten_length.clone(),
+            mocap_pos: data.mocap_pos.clone(),
+            mocap_quat: data.mocap_quat.clone(),
             energy: [k, p],
         }
     }
@@ -46,6 +50,8 @@ impl Frame {
         data.qvel.copy_from_slice(&self.qvel);
         data.act.copy_from_slice(&self.act);
         data.ctrl.copy_from_slice(&self.ctrl);
+        data.mocap_pos.copy_from_slice(&self.mocap_pos);
+        data.mocap_quat.copy_from_slice(&self.mocap_quat);
         data.qacc_warmstart.fill(0.0);
     }
 }
