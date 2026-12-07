@@ -16,6 +16,9 @@ wgpu = { version = "30.0.2", optional = true }
 [features]
 # GPU batch backend (wgpu compute shaders: Vulkan / Metal / DX12).
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+# The roadmap as code: planned APIs (soft bodies, plugins, GPU constraint solver, camera
+# modes, recordings, ...) that compile but panic until implemented. See the book's roadmap.
+planned = []
 # Reinforcement learning (PPO) with Burn.
 rl = ["dep:burn"]
 # The simulator app (`gaitkeeper` binary): one window, 3D view drawn with wgpu, egui panels.

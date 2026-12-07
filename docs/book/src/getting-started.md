@@ -14,6 +14,7 @@ gaitkeeper = { path = "../gaitkeeper" }                 # physics, worlds, tasks
 | `rl` | PPO training with [Burn](https://burn.dev) (`train::rl`) |
 | `gpu` | `GpuBatch`: thousands of simple robots stepped on the GPU |
 | `studio` | the `gaitkeeper` app, and colour cameras (`ui::camera`) |
+| `planned` | the API of features still to come (chapter 13); calling them panics for now |
 
 Always build with `--release` when simulating: debug builds are 20–50 times slower.
 

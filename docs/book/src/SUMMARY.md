@@ -23,6 +23,7 @@
 - [Control: inverse dynamics and derivatives](ch10-control.md)
 - [How it works](ch11-how-it-works.md)
 - [Matching MuJoCo](ch12-mujoco.md)
+- [Coming soon: the roadmap](ch13-roadmap.md)
 
 ---
 

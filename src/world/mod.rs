@@ -11,6 +11,8 @@
 //! world::add_crate(&mut model, "crate", [0.5, -1.0, 0.5], [0.15; 3], 2.0);
 //! ```
 
+#[cfg(feature = "planned")]
+pub mod recording;
 pub mod sandbox;
 pub mod scene;
 pub mod trot;

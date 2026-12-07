@@ -1455,3 +1455,31 @@ mod tests {
         );
     }
 }
+
+/// **Coming soon** (feature `planned`): how contacts work on the GPU.
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum GpuContact {
+    /// Springs and dampers between spheres and the ground or boxes (what `new` runs now).
+    Penalty,
+    /// MuJoCo's constraint solver on the GPU: every shape pair, friction cones, limits and
+    /// equalities, as the CPU's `Solver::Constraint`.
+    Constraint(crate::physics::constraint::ConstraintOptions),
+}
+
+#[cfg(feature = "planned")]
+impl GpuBatch {
+    /// **Coming soon.** As `new`, choosing how contacts work.
+    ///
+    /// Plan for `GpuContact::Constraint`: one workgroup per environment; collision on the
+    /// GPU for primitive shapes (spheres, capsules, boxes, planes, heightfields; meshes
+    /// later), constraint rows built in shared memory, and the dual solved by PGS with a
+    /// fixed iteration budget (no data-dependent control flow, so thousands of
+    /// environments stay in lockstep), or by Newton for small robots where the Hessian
+    /// fits in a workgroup. Checked against the CPU solver per step, and judged by what
+    /// matters for training: policies trained on it walk in the CPU simulator.
+    pub fn with_contact(model: Model, n_envs: usize, contact: GpuContact) -> Result<Self, String> {
+        let _ = (model, n_envs, contact);
+        crate::planned::not_yet("GpuBatch::with_contact")
+    }
+}

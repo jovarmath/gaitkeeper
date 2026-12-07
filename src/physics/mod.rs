@@ -13,10 +13,14 @@ pub mod data;
 pub mod derivative;
 pub mod dynamics;
 pub mod fluid;
+#[cfg(feature = "planned")]
+pub mod flex;
 pub mod kinematics;
 pub mod model;
 pub mod noslip;
 pub mod pgs;
+#[cfg(feature = "planned")]
+pub mod plugin;
 pub mod ray;
 pub mod sensor;
 pub mod tendon;

@@ -88,6 +88,36 @@ impl Model {
     }
 }
 
+/// **Coming soon** (feature `planned`): how a camera moves (MuJoCo's camera `mode`). Now
+/// every camera is `Fixed` to its body.
+///
+/// Plan: the camera's pose is computed in `forward` from its mode, so sensors on its site,
+/// `depth_image` and colour rendering all follow; MJCF `mode` and `target` read into it.
+#[cfg(feature = "planned")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraMode {
+    /// Moves and turns with its body.
+    #[default]
+    Fixed,
+    /// Keeps its offset from the body in the world frame, without turning (a chase camera).
+    Track,
+    /// As `Track`, following the centre of mass of the body's subtree.
+    TrackCom,
+    /// Stays on its body, turned to look at another body.
+    TargetBody(usize),
+    /// As `TargetBody`, looking at that body's subtree's centre of mass.
+    TargetBodyCom(usize),
+}
+
+#[cfg(feature = "planned")]
+impl Model {
+    /// **Coming soon.** Set how camera `cam` moves.
+    pub fn set_camera_mode(&mut self, cam: usize, mode: CameraMode) {
+        let _ = (cam, mode);
+        crate::planned::not_yet("Model::set_camera_mode")
+    }
+}
+
 /// Where camera `cam` is (world frame) and how it is turned, at `data`'s positions:
 /// `(position, orientation)`; it looks along the orientation's −z, +y up.
 pub fn camera_pose(model: &Model, data: &Data, cam: usize) -> (Vec3, [f64; 4]) {

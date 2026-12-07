@@ -707,6 +707,18 @@ pub(crate) fn passive(model: &Model, data: &mut Data) {
     }
 }
 
+#[cfg(feature = "planned")]
+impl Model {
+    /// **Coming soon** (feature `planned`): inertia felt along tendon `t` (kg for a length,
+    /// MuJoCo's tendon `armature`): a motor's rotor driving the tendon through a spool.
+    /// Plan: added to the mass matrix as `armature · Jᵀ J` with the tendon's Jacobian `J`,
+    /// as MuJoCo, so a stiff tendon drive stays stable.
+    pub fn set_tendon_armature(&mut self, t: usize, armature: f64) {
+        let _ = (t, armature);
+        crate::planned::not_yet("Model::set_tendon_armature")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,3 +867,4 @@ mod tests {
         assert!((d.ten_length[t] - 0.2).abs() < 0.01, "{}", d.ten_length[t]);
     }
 }
+

@@ -8,6 +8,14 @@ simulation, robots from files, worlds, contact, sensors and cameras, the app, ta
 training, taking a policy to a real robot, control, and how it all works
 (`mdbook serve docs/book` for the web version).
 
+## Coming soon
+
+Planned, in this order, each to match MuJoCo and be checked against it: cables and rods,
+recordings to file, tracking cameras, tendon armature, discrete inverse dynamics,
+plugins, soft bodies (flex), the constraint solver on the GPU, and Python bindings. Their
+API is already in the crate behind the `planned` feature (it compiles; calls panic until
+each lands). The plan and the API: [book chapter 13](docs/book/src/ch13-roadmap.md).
+
 ## Layout
 
 The code is in layers; each uses only the ones above it. Start with the

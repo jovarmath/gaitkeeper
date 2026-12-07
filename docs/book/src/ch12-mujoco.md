@@ -82,4 +82,6 @@ What MJCF files can contain that gaitkeeper does not do (each is listed in
 - non-fixed camera modes (tracking cameras), `<replicate>`;
 - the GPU backend runs penalty contact, not the constraint solver.
 
-Next: [Appendix: commands and features](appendix-commands.md).
+Each of these is planned; chapter 13 says how, in what order, and shows the API.
+
+Next: [Coming soon: the roadmap](ch13-roadmap.md).

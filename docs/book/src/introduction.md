@@ -15,7 +15,7 @@ builds on the ones before. Every piece of Rust code in the book is compiled and 
 |---|---|---|
 | Simulating | 1–6 | build robots in code or load them from MJCF and URDF, give them a world, choose how contacts behave, read sensors and cameras, and watch and steer everything in the app |
 | Learning | 7–9 | describe a task, train a policy with PPO on CPU or GPU, and make it survive the gap between simulation and a real robot |
-| Going further | 10–12 | compute the torques a motion needs and linearize the dynamics for control, understand what happens inside a step, and know exactly where gaitkeeper matches MuJoCo |
+| Going further | 10–13 | compute the torques a motion needs and linearize the dynamics for control, understand what happens inside a step, and know exactly where gaitkeeper matches MuJoCo |
 
 ## Chapters
 
@@ -33,6 +33,7 @@ builds on the ones before. Every piece of Rust code in the book is compiled and 
 | 10 | [Control](ch10-control.md) | inverse dynamics, linearizing a step, an LQR controller |
 | 11 | [How it works](ch11-how-it-works.md) | what a step does, the constraint solver, speed |
 | 12 | [Matching MuJoCo](ch12-mujoco.md) | what is checked against MuJoCo, how closely, what is missing |
+| 13 | [Coming soon: the roadmap](ch13-roadmap.md) | what is planned (soft bodies, plugins, GPU constraints, ...) and its API, available now behind the `planned` feature |
 
 ## The end result first
 

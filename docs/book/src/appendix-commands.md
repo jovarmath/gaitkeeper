@@ -8,6 +8,7 @@
 | `rl` | PPO with Burn (`train::rl`) | |
 | `gpu` | `GpuBatch` (`train::gpu`) | a Vulkan, Metal or DX12 GPU |
 | `studio` | the app (`ui::studio`), colour cameras (`ui::camera`) | a GPU; a display for the window |
+| `planned` | the roadmap's API (chapter 13): compiles, panics until implemented | |
 
 ## Testing
 

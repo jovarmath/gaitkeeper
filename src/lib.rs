@@ -33,6 +33,8 @@ pub mod io;
 pub mod math;
 pub mod models;
 pub mod physics;
+#[cfg(feature = "planned")]
+mod planned;
 pub mod train;
 pub mod ui;
 pub mod world;
@@ -91,6 +93,9 @@ mod book {
     struct HowItWorks;
     #[doc = include_str!("../docs/book/src/ch12-mujoco.md")]
     struct MatchingMujoco;
+    #[cfg(feature = "planned")]
+    #[doc = include_str!("../docs/book/src/ch13-roadmap.md")]
+    struct Roadmap;
     #[doc = include_str!("../docs/book/src/appendix-commands.md")]
     struct Commands;
 }

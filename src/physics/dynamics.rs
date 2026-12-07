@@ -877,6 +877,18 @@ fn forward_inner(model: &Model, data: &mut Data) {
     couple_contacts(model, data);
 }
 
+/// **Coming soon** (feature `planned`): inverse dynamics of the *discrete* step (MuJoCo's
+/// `invdiscrete` flag). `data.qacc` is read as `(qvel_next − qvel) / h` of one `step`
+/// with the model's integrator (implicit damping and all), so `qfrc_inverse` is exactly
+/// what makes `step` reach `qvel_next`; `inverse` treats `qacc` as continuous time.
+/// Plan: undo the integrator's implicit term (`M + h D`) before the continuous inverse,
+/// as MuJoCo; checked against `step` and MuJoCo's fixtures.
+#[cfg(feature = "planned")]
+pub fn inverse_discrete(model: &Model, data: &mut Data) {
+    let _ = (model, data);
+    crate::planned::not_yet("inverse_discrete")
+}
+
 /// Inverse dynamics (MuJoCo's `mj_inverse`): the joint forces that make the robot move with
 /// acceleration `data.qacc` at its `qpos` and `qvel`, into `data.qfrc_inverse`.
 ///
