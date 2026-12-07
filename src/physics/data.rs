@@ -86,6 +86,10 @@ pub struct Data {
     /// Each actuator's length `gear · q` and its rate of change.
     pub actuator_length: Vec<f64>,
     pub actuator_velocity: Vec<f64>,
+    /// Where each motor sits in its gearbox's play (`Model::set_backlash`): motor side
+    /// minus joint side, in the transmission's units, within ±play/2. State, kept between
+    /// steps.
+    pub actuator_play: Vec<f64>,
     /// Activations of the actuators with dynamics (length `model.actuators.na()`), and
     /// their rates of change.
     pub act: Vec<f64>,
@@ -191,6 +195,7 @@ impl Data {
             actuator_force: vec![0.0; model.nu()],
             actuator_length: vec![0.0; model.nu()],
             actuator_velocity: vec![0.0; model.nu()],
+            actuator_play: vec![0.0; model.nu()],
             act: vec![0.0; model.actuators.na()],
             act_dot: vec![0.0; model.actuators.na()],
             actuator_acc0: Vec::new(),

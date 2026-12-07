@@ -63,6 +63,22 @@ model.set_torque_speed(motor, 10.0, 20.0); // 10 N·m at rest, none at 20 rad/s
 Take the numbers from the motor's data sheet (stall torque or the driver's current limit,
 and no-load speed after the gearbox).
 
+## 4. Play in the gears
+
+Geared joints have backlash: the output can turn a little before the gear teeth meet. A
+servo holding a load sags by half of it, and when the load reverses (a leg going from
+stance to swing) the joint swings across the gap before the servo catches it.
+
+```rust
+let mut model = gaitkeeper::models::pendulum_chain(1, 1e-3);
+let servo = model.add_position_actuator(0, 50.0, 2.0, 20.0);
+model.set_backlash(servo, 0.5f64.to_radians()); // half a degree of play in all
+```
+
+Torque motors pass their force through whole; only their encoder reads from the motor
+side (see `Model::set_backlash`). To train robustly against an unknown amount, draw it per
+episode: `Randomization { backlash: Some([0.0, 0.01]), .. }`.
+
 ## Checking a controller under all of it
 
 Turning these on is two calls on the `VecEnv`. Before training, it is worth seeing how a

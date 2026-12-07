@@ -46,7 +46,9 @@ pub fn actuation(model: &Model, data: &mut Data) {
                 (0.0, vel)
             }
         };
-        data.actuator_length[i] = a.gear[i] * q;
+        // With backlash the actuator sits on the motor side of the gap (see below).
+        let play = data.actuator_play.get(i).copied().unwrap_or(0.0);
+        data.actuator_length[i] = a.gear[i] * (q + play);
         data.actuator_velocity[i] = a.gear[i] * v;
     }
     let ctrl = clamped_ctrl(model, data);
@@ -67,8 +69,22 @@ pub fn actuation(model: &Model, data: &mut Data) {
 
     // Forces.
     for i in 0..nu {
-        let (len, vel) = (data.actuator_length[i], data.actuator_velocity[i]);
         let input = input(model, data, ctrl[i], i);
+        if servo_with_backlash(model, i) && data.actuator_play.len() == nu {
+            // The motor (light) sits where its own force vanishes, if that is inside the
+            // gap: then nothing reaches the joint. Else it presses on the nearer side.
+            let (g, b, gear) = (a.gain[i][0], a.bias[i], a.gear[i]);
+            let joint_side = data.actuator_length[i] - gear * data.actuator_play[i];
+            let reach = gear.abs() * 0.5 * a.backlash[i];
+            let free = -(g * input + b[0]) / b[1];
+            let len = free.clamp(joint_side - reach, joint_side + reach);
+            if len == free {
+                data.actuator_velocity[i] = 0.0;
+            }
+            data.actuator_length[i] = len;
+            data.actuator_play[i] = (len - joint_side) / gear;
+        }
+        let (len, vel) = (data.actuator_length[i], data.actuator_velocity[i]);
         let mut force = match &a.muscle[i] {
             Some(m) => {
                 let acc0 = data.actuator_acc0[i];
@@ -88,6 +104,16 @@ pub fn actuation(model: &Model, data: &mut Data) {
         }
         data.actuator_force[i] = force;
         let gear = a.gear[i];
+        // Backlash of a force-driven motor: it moves to the side of the gap its force
+        // pushes towards (only its encoder, the next step's length, shows it).
+        let half = 0.5 * a.backlash[i];
+        if half > 0.0
+            && !servo_with_backlash(model, i)
+            && force * gear != 0.0
+            && data.actuator_play.len() == nu
+        {
+            data.actuator_play[i] = half.copysign(force * gear);
+        }
         match a.transmission(i) {
             Transmission::Joint(j) => data.qfrc_actuator[model.joints.dof_adr[j]] += gear * force,
             Transmission::Tendon(t) => {
@@ -166,10 +192,29 @@ pub fn next_activation(model: &Model, data: &Data, i: usize, act_dot: f64) -> f6
     }
 }
 
+/// Is actuator `i` a servo (its force falls as its length grows: affine, constant gain)
+/// with backlash? Its force then reaches the joint only across the gap (`actuation`).
+fn servo_with_backlash(model: &Model, i: usize) -> bool {
+    let a = &model.actuators;
+    a.backlash[i] > 0.0
+        && a.muscle[i].is_none()
+        && a.gain[i][1] == 0.0
+        && a.gain[i][2] == 0.0
+        && a.bias[i][1] < 0.0
+        && a.body[i].is_none()
+}
+
 /// `∂force/∂velocity` of actuator `i` (in actuator units), or 0 while its force is clamped
 /// (MuJoCo's `mjd_actuatorVelDeriv`), for the implicit integrator.
 pub(crate) fn velocity_derivative(model: &Model, data: &Data, i: usize) -> f64 {
     let a = &model.actuators;
+    // A servo floating inside its backlash gap pushes nothing.
+    if servo_with_backlash(model, i)
+        && let Some(&p) = data.actuator_play.get(i)
+        && p.abs() < 0.5 * a.backlash[i] * (1.0 - 1e-9)
+    {
+        return 0.0;
+    }
     if let Some([lo, hi]) = a.forcerange[i] {
         let f = data.actuator_force[i];
         if f <= lo || f >= hi {
@@ -559,6 +604,63 @@ mod tests {
         m.add_joint(b, JointKind::Hinge, [0.0, 1.0, 0.0]);
         m.integrator = integrator;
         m
+    }
+
+    #[test]
+    fn backlash_lets_a_held_arm_sag_by_half_the_play() {
+        // A 1 m arm held level (q = π/2) by a stiff servo: gravity pulls q down, the servo
+        // pushes up, so the motor rests on the upper side of the gap and the arm hangs
+        // half the play lower than without backlash.
+        let settle = |play: f64| {
+            let mut m = pendulum(Integrator::ImplicitFast);
+            m.timestep = 0.001;
+            let a = m.add_position_actuator(0, 2000.0, 60.0, 1e9);
+            m.set_backlash(a, play);
+            let mut d = Data::new(&m);
+            d.qpos[0] = std::f64::consts::FRAC_PI_2;
+            d.ctrl[a] = std::f64::consts::FRAC_PI_2;
+            for _ in 0..3000 {
+                crate::step(&m, &mut d);
+            }
+            (d.qpos[0], d.actuator_play[a])
+        };
+        let (q0, p0) = settle(0.0);
+        let (q1, p1) = settle(0.02);
+        assert_eq!(p0, 0.0);
+        assert!((p1 - 0.01).abs() < 1e-12, "motor side: {p1}");
+        assert!((q0 - q1 - 0.01).abs() < 1e-4, "sag {} rad", q0 - q1);
+    }
+
+    #[test]
+    fn backlash_makes_a_servo_swing_across_the_gap_when_the_load_reverses() {
+        // A level arm, then a push the other way: with play the arm moves about the play
+        // before the servo catches it; without, barely at all.
+        let swing = |play: f64| {
+            let mut m = pendulum(Integrator::ImplicitFast);
+            m.timestep = 0.001;
+            let a = m.add_position_actuator(0, 2000.0, 60.0, 1e9);
+            m.set_backlash(a, play);
+            let mut d = Data::new(&m);
+            d.qpos[0] = std::f64::consts::FRAC_PI_2;
+            d.ctrl[a] = std::f64::consts::FRAC_PI_2;
+            for _ in 0..2000 {
+                crate::step(&m, &mut d);
+            }
+            let before = d.qpos[0];
+            // Lift with twice gravity's torque (9.81 N·m) for half a second: the load on
+            // the servo reverses.
+            for _ in 0..500 {
+                d.qfrc_applied[0] = 2.0 * 9.81;
+                crate::step(&m, &mut d);
+            }
+            d.qpos[0] - before
+        };
+        let (stiff, slop) = (swing(0.0), swing(0.02));
+        assert!(stiff.abs() < 0.012, "no play: moved {stiff}");
+        assert!(
+            (slop - stiff - 0.02).abs() < 2e-3,
+            "with 0.02 rad of play it moved {slop} (vs {stiff})"
+        );
     }
 
     #[test]

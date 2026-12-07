@@ -427,6 +427,9 @@ pub struct Actuators {
     pub actearly: Vec<bool>,
     /// Motor torque–speed limits (`TorqueSpeed`), after `forcerange`.
     pub torque_speed: Vec<Option<TorqueSpeed>>,
+    /// Play in the gearbox (backlash), in the transmission's units (rad for a hinge, gear
+    /// 1); 0 = none. See `Model::set_backlash`.
+    pub backlash: Vec<f64>,
 }
 
 impl Actuators {
@@ -1122,6 +1125,7 @@ impl Model {
         a.actrange.push(desc.actrange);
         a.actearly.push(desc.actearly);
         a.torque_speed.push(desc.torque_speed);
+        a.backlash.push(0.0);
         a.kind.len() - 1
     }
 
@@ -1134,6 +1138,26 @@ impl Model {
             "a torque-speed limit needs peak > 0 and speed > 0"
         );
         self.actuators.torque_speed[i] = Some(TorqueSpeed { peak, speed });
+    }
+
+    /// Give actuator `i` a gearbox with `play` of backlash (total, in the transmission's
+    /// units: rad for a hinge with gear 1). The motor is taken as light, as real ones
+    /// behind a gearbox:
+    ///
+    /// - a **servo** (position-type: force falls as length grows, e.g.
+    ///   `add_position_actuator`, MJCF `<position>`) rests where its own force vanishes
+    ///   while that is inside the gap, so nothing reaches the joint; otherwise it presses on
+    ///   the nearer side. Its force is `kp · deadzone(target − q, play/2) − kd · q̇`: a held
+    ///   arm sags by half the play, and when the load reverses the joint swings across the
+    ///   gap before the servo catches it.
+    /// - a **torque motor** passes its force on whole (a light motor crosses the gap at
+    ///   once); only its encoder (`actuator_length`) reads from the motor side, half the
+    ///   play off in the direction it pushes. Controllers reading `qpos` see no backlash.
+    ///
+    /// `data.actuator_play` holds where each motor sits in its gap. CPU only.
+    pub fn set_backlash(&mut self, i: usize, play: f64) {
+        assert!(play >= 0.0, "backlash play must be ≥ 0");
+        self.actuators.backlash[i] = play;
     }
 
     /// Add a position servo on hinge/slide joint `jnt`: `ctrl` is the target position,

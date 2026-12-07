@@ -91,6 +91,9 @@ impl GpuBatch {
         if model.nmocap() > 0 {
             return Err("mocap bodies are CPU only".into());
         }
+        if model.actuators.backlash.iter().any(|&b| b > 0.0) {
+            return Err("actuator backlash is CPU only".into());
+        }
         if model
             .geoms
             .shape

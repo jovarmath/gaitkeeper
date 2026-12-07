@@ -37,6 +37,9 @@ pub struct Randomization {
     pub joint_friction: Option<[f64; 2]>,
     /// Each joint's armature (rotor inertia).
     pub armature: Option<[f64; 2]>,
+    /// Gearbox play of each joint-driving actuator, drawn in this range (rad or m; see
+    /// `Model::set_backlash`). Replaces the modelled play.
+    pub backlash: Option<[f64; 2]>,
     /// Shift of each joint's zero (rad or m): encoders calibrated slightly off. Moves the
     /// pose servos hold and springs pull towards.
     pub joint_offset: Option<f64>,
@@ -71,6 +74,7 @@ impl Randomization {
             damping: Some([0.8, 1.25]),
             joint_friction: Some([0.5, 2.0]),
             armature: Some([0.9, 1.2]),
+            backlash: None,
             joint_offset: Some(0.02),
             push: Some(Push {
                 interval: [5.0, 10.0],
@@ -141,6 +145,13 @@ impl Randomization {
                 if let Some(ts) = &mut a.torque_speed[i] {
                     ts.peak *= s;
                 }
+            }
+            if let Some(s) = draw(self.backlash, rng)
+                && a.tendon[i].is_none()
+                && a.site[i].is_none()
+                && a.body[i].is_none()
+            {
+                a.backlash[i] = s;
             }
         }
         // ---- Joints ----

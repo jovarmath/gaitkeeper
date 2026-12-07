@@ -20,6 +20,7 @@ pub struct Frame {
     pub ten_length: Vec<f64>,
     pub mocap_pos: Vec<[f64; 3]>,
     pub mocap_quat: Vec<[f64; 4]>,
+    pub actuator_play: Vec<f64>,
     /// Kinetic and potential energy.
     pub energy: [f64; 2],
 }
@@ -38,6 +39,7 @@ impl Frame {
             ten_length: data.ten_length.clone(),
             mocap_pos: data.mocap_pos.clone(),
             mocap_quat: data.mocap_quat.clone(),
+            actuator_play: data.actuator_play.clone(),
             energy: [k, p],
         }
     }
@@ -52,6 +54,7 @@ impl Frame {
         data.ctrl.copy_from_slice(&self.ctrl);
         data.mocap_pos.copy_from_slice(&self.mocap_pos);
         data.mocap_quat.copy_from_slice(&self.mocap_quat);
+        data.actuator_play.copy_from_slice(&self.actuator_play);
         data.qacc_warmstart.fill(0.0);
     }
 }
