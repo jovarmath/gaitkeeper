@@ -85,6 +85,8 @@ pub struct NavMonitor {
     pub collision_gap: f64,
     base: usize,
     robot: Vec<usize>,
+    /// The floor: the ground, and plane geoms of the world (MJCF floors).
+    floor: Vec<usize>,
     start: Option<[f64; 2]>,
     last: Option<([f64; 2], f64, f64)>,
     length: f64,
@@ -129,6 +131,15 @@ impl NavMonitor {
             collision_gap: 0.5,
             base,
             robot,
+            floor: (0..model.geoms.body.len())
+                .filter(|&g| {
+                    model.geoms.body[g] == crate::WORLD
+                        && matches!(
+                            model.geoms.shape[g],
+                            crate::physics::model::GeomShape::Plane { .. }
+                        )
+                })
+                .collect(),
             start: None,
             last: None,
             length: 0.0,
@@ -176,7 +187,11 @@ impl NavMonitor {
                 let touching = data.contacts.iter().any(|c| {
                     let c = &c.contact;
                     let mine = [0, 1].map(|k| self.robot.contains(&c.body[k]));
-                    let floor = c.pair.contains(&Collider::Ground);
+                    let floor = c.pair.iter().any(|p| match p {
+                        Collider::Ground => true,
+                        Collider::Geom(g) => self.floor.contains(g),
+                        Collider::Sphere(_) => false,
+                    });
                     mine[0] != mine[1] && !floor
                 });
                 if touching {
