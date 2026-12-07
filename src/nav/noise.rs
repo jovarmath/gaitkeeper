@@ -88,7 +88,12 @@ impl NoiseChannel {
     /// wandering bias).
     pub fn apply(&mut self, x: f64, dt: f64) -> f64 {
         let n = self.noise;
-        let white = n.mean + n.stddev * self.rng.normal();
+        // (No draw without white noise: a noiseless channel costs nothing.)
+        let white = if n.stddev != 0.0 {
+            n.mean + n.stddev * self.rng.normal()
+        } else {
+            n.mean
+        };
         let (sb, tau) = (n.dynamic_bias_stddev, n.dynamic_bias_correlation_time);
         if sb > 0.0 && tau > 0.0 && dt > 0.0 {
             // Exact discretization of db = −b/τ dt + σ √(2/τ) dW.

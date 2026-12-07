@@ -30,7 +30,7 @@ use crate::math::{Quat, Vec3, add, dot, quat_rotate, scale};
 use crate::nav::noise::{Noise, NoiseChannel};
 use crate::physics::data::Data;
 use crate::physics::model::Model;
-use crate::physics::ray::{Scene, SurfaceHit};
+use crate::physics::ray::SurfaceHit;
 use crate::physics::sensor::{Frame, frame_pose};
 
 /// How a pixel maps to a ray: a lens.
@@ -455,12 +455,19 @@ fn write_png(
         .map_err(std::io::Error::other)
 }
 
+/// What a camera's pixel rays depend on.
+type LensKey = (Lens, usize, usize, Axes);
+
 /// A working camera.
 #[derive(Debug, Clone)]
 pub struct CameraSensor {
     pub camera: Camera,
+    /// Where its rays are cast: all CPU cores, or the GPU (`nav::rays`).
+    pub caster: crate::nav::rays::Caster,
     colour: NoiseChannel,
     depth: NoiseChannel,
+    /// Each pixel's ray in the optical frame, for this lens and size.
+    optical: Option<(LensKey, Vec<Option<Vec3>>)>,
     next: Option<f64>,
 }
 
@@ -470,6 +477,8 @@ impl CameraSensor {
         Self {
             colour: NoiseChannel::new(camera.noise, seed.wrapping_mul(2)),
             depth: NoiseChannel::new(camera.depth_noise, seed.wrapping_mul(2) + 1),
+            caster: Default::default(),
+            optical: None,
             camera,
             next: None,
         }
@@ -482,28 +491,94 @@ impl CameraSensor {
         let c = &self.camera;
         let (body, pos, quat) = frame_pose(model, data, Frame::Site(c.site));
         let exclude = c.exclude.or((body != crate::WORLD).then_some(body));
-        let scene = Scene::new(model, data, exclude);
+        let exclude = exclude.as_slice();
         let n = c.width * c.height;
         let l = &c.lighting;
         let sun = {
             let s = l.sun;
             scale(s, 1.0 / dot(s, s).sqrt())
         };
-        // One ray per pixel, through its centre; rows in parallel.
-        let pixels: Vec<(Option<SurfaceHit>, Vec3, [f64; 3])> = (0..n)
+        // One ray per pixel, through its centre: the lens's rays, worked out once.
+        let key = (c.lens, c.width, c.height, c.axes);
+        if self.optical.as_ref().is_none_or(|(k, _)| *k != key) {
+            let rays: Vec<Option<Vec3>> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let (x, y) = ((i % c.width) as f64 + 0.5, (i / c.width) as f64 + 0.5);
+                    c.lens.unproject(x, y).map(|o| (o, c.to_site(o)))
+                })
+                .map(|r| r.map(|(o, _)| o))
+                .collect();
+            self.optical = Some((key, rays));
+        }
+        let optical = &self.optical.as_ref().unwrap().1;
+        let every = optical.iter().all(Option::is_some);
+        let seen: Vec<usize> = if every {
+            Vec::new()
+        } else {
+            (0..n).filter(|&i| optical[i].is_some()).collect()
+        };
+        let rays: Vec<(Vec3, Vec3)> = if every {
+            optical
+                .par_iter()
+                .map(|o| (pos, quat_rotate(quat, c.to_site(o.unwrap()))))
+                .collect()
+        } else {
+            seen.par_iter()
+                .map(|&i| (pos, quat_rotate(quat, c.to_site(optical[i].unwrap()))))
+                .collect()
+        };
+        let cast = self.caster.cast(model, data, exclude, &rays);
+        drop(rays);
+        let hit: Vec<Option<SurfaceHit>> = if every {
+            cast
+        } else {
+            let mut hit = vec![None; n];
+            for (k, h) in cast.into_iter().enumerate() {
+                hit[seen[k]] = h;
+            }
+            hit
+        };
+        // Then one shadow ray towards the sun from every sunlit surface.
+        let mut lit = vec![false; n];
+        let facing: Vec<usize> = (0..n)
+            .filter(|&i| hit[i].is_some_and(|h| dot(h.normal, sun) > 0.0))
+            .collect();
+        if l.shadows {
+            let shadow: Vec<(Vec3, Vec3)> = facing
+                .iter()
+                .map(|&i| {
+                    let h = hit[i].unwrap();
+                    // Off the surface by more than single precision's rounding.
+                    (
+                        add(h.point, scale(h.normal, 1e-4 * (1.0 + norm(h.point)))),
+                        sun,
+                    )
+                })
+                .collect();
+            for (k, h) in self
+                .caster
+                .cast(model, data, exclude, &shadow)
+                .into_iter()
+                .enumerate()
+            {
+                lit[facing[k]] = h.is_none();
+            }
+        } else {
+            for &i in &facing {
+                lit[i] = true;
+            }
+        }
+        let colours: Vec<[f64; 3]> = (0..n)
             .into_par_iter()
             .map(|i| {
-                let (x, y) = ((i % c.width) as f64 + 0.5, (i / c.width) as f64 + 0.5);
-                let Some(o) = c.lens.unproject(x, y) else {
-                    return (None, [0.0; 3], [0.0; 3]);
+                let Some(o) = optical[i] else {
+                    return [0.0; 3];
                 };
-                let dir = quat_rotate(quat, c.to_site(o));
-                let hit = scene.cast_surface(model, pos, dir);
-                let colour = match &hit {
-                    None => sky(l, dir),
-                    Some(h) => shade(model, &scene, l, sun, h),
-                };
-                (hit, o, colour)
+                match &hit[i] {
+                    None => sky(l, quat_rotate(quat, c.to_site(o))),
+                    Some(h) => shade(model, l, sun, h, lit[i]),
+                }
             })
             .collect();
         let mut img = CameraImage {
@@ -519,28 +594,49 @@ impl CameraSensor {
         };
         let dt = 1.0 / c.rate;
         let inv = conj(quat);
-        for (i, (hit, o, colour)) in pixels.into_iter().enumerate() {
-            for k in 0..3 {
-                let v = self.colour.apply(colour[k], dt);
-                // Displays expect sRGB: a gamma of 2.2 on the linear light.
-                img.rgb[3 * i + k] = (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
-            }
-            if let Some(h) = hit {
-                // Distance along the ray is in units of `dir`, whose optical z is o[2].
-                // `dir` is `o` turned, so the hit is `dist · o` in the optical frame.
-                let d = self.depth.apply(h.dist * o[2], dt);
-                img.depth[i] = if d < c.range[0] {
-                    f32::NEG_INFINITY
-                } else if d > c.range[1] {
-                    f32::INFINITY
-                } else {
-                    d as f32
-                };
-                img.body[i] = h.body as u32;
-                img.geom[i] = h.geom.map_or(u32::MAX, |g| g as u32);
-                img.normal[i] = c.to_optical(quat_rotate(inv, h.normal)).map(|v| v as f32);
-            }
-        }
+        // Noise in a fixed order (reproducible), only where there is any.
+        let colour_noise: Option<Vec<f64>> = (c.noise != Noise::NONE)
+            .then(|| (0..3 * n).map(|_| self.colour.apply(0.0, dt)).collect());
+        let depth_noise: Option<Vec<f64>> = (c.depth_noise != Noise::NONE).then(|| {
+            (0..n)
+                .map(|i| match (&hit[i], optical[i]) {
+                    (Some(h), Some(o)) => self.depth.apply(h.dist * o[2], dt) - h.dist * o[2],
+                    _ => 0.0,
+                })
+                .collect()
+        });
+        // Displays expect sRGB: a gamma of 2.2 on the linear light (by table).
+        let gamma: Vec<u8> = (0..=GAMMA_STEPS)
+            .map(|k| ((k as f64 / GAMMA_STEPS as f64).powf(1.0 / 2.2) * 255.0).round() as u8)
+            .collect();
+        img.rgb
+            .par_chunks_mut(3)
+            .zip(img.depth.par_iter_mut())
+            .zip(img.body.par_iter_mut())
+            .zip(img.geom.par_iter_mut())
+            .zip(img.normal.par_iter_mut())
+            .enumerate()
+            .for_each(|(i, ((((rgb, depth), body), geom), normal))| {
+                let (hit, o, colour) = (&hit[i], optical[i].unwrap_or_default(), &colours[i]);
+                for k in 0..3 {
+                    let v = colour[k] + colour_noise.as_ref().map_or(0.0, |e| e[3 * i + k]);
+                    rgb[k] = gamma[(v.clamp(0.0, 1.0) * GAMMA_STEPS as f64).round() as usize];
+                }
+                if let Some(h) = hit {
+                    // `dir` is `o` turned, so the hit is `dist · o` in the optical frame.
+                    let d = h.dist * o[2] + depth_noise.as_ref().map_or(0.0, |e| e[i]);
+                    *depth = if d < c.range[0] {
+                        f32::NEG_INFINITY
+                    } else if d > c.range[1] {
+                        f32::INFINITY
+                    } else {
+                        d as f32
+                    };
+                    *body = h.body as u32;
+                    *geom = h.geom.map_or(u32::MAX, |g| g as u32);
+                    *normal = c.to_optical(quat_rotate(inv, h.normal)).map(|v| v as f32);
+                }
+            });
         img
     }
 
@@ -554,6 +650,10 @@ impl CameraSensor {
         Some(self.capture(model, data))
     }
 }
+
+/// Steps of the linear-to-sRGB table: fine enough that 8-bit output is exact but for
+/// rounding at a step's edge.
+const GAMMA_STEPS: usize = 1 << 14;
 
 fn norm(v: Vec3) -> f64 {
     dot(v, v).sqrt()
@@ -569,7 +669,7 @@ fn sky(l: &Lighting, dir: Vec3) -> [f64; 3] {
 }
 
 /// The light leaving a surface towards the camera: albedo × (ambient + sun if lit).
-fn shade(model: &Model, scene: &Scene, l: &Lighting, sun: Vec3, h: &SurfaceHit) -> [f64; 3] {
+fn shade(model: &Model, l: &Lighting, sun: Vec3, h: &SurfaceHit, lit: bool) -> [f64; 3] {
     let albedo = match h.geom {
         Some(g) => {
             let [r, gr, b, _] = model.geoms.rgba[g];
@@ -585,14 +685,8 @@ fn shade(model: &Model, scene: &Scene, l: &Lighting, sun: Vec3, h: &SurfaceHit) 
     };
     let cos = dot(h.normal, sun);
     let mut light = l.ambient * (0.75 + 0.25 * h.normal[2]); // a little darker underneath
-    if cos > 0.0 {
-        let lit = !l.shadows || {
-            let start = add(h.point, scale(h.normal, 1e-6 * (1.0 + norm(h.point))));
-            scene.cast(model, start, sun).is_none()
-        };
-        if lit {
-            light += l.sun_strength * cos;
-        }
+    if cos > 0.0 && lit {
+        light += l.sun_strength * cos;
     }
     albedo.map(|a| a * light)
 }

@@ -39,7 +39,6 @@ use crate::math::{Quat, Vec3, add, quat_rotate};
 use crate::nav::noise::{Noise, NoiseChannel};
 use crate::physics::data::Data;
 use crate::physics::model::Model;
-use crate::physics::ray::Scene;
 use crate::physics::sensor::{Frame, frame_pose};
 
 /// Evenly spaced beam angles (rad), as Gazebo's `<horizontal>` and `<vertical>`: `samples`
@@ -338,7 +337,12 @@ impl Scan {
 #[derive(Debug, Clone)]
 pub struct LidarSensor {
     pub lidar: Lidar,
+    /// Where its rays are cast: all CPU cores, or the GPU (`nav::rays`).
+    pub caster: crate::nav::rays::Caster,
     noise: NoiseChannel,
+    /// Every beam's direction (sensor frame), for these beams.
+    #[allow(clippy::type_complexity)]
+    directions: Option<((Beams, Option<Vec<f64>>, Beams), Vec<Vec3>)>,
     /// When the next scan starts.
     next: Option<f64>,
     partial: Option<Scan>,
@@ -352,6 +356,8 @@ impl LidarSensor {
         let noise = NoiseChannel::new(lidar.noise, seed);
         Self {
             lidar,
+            caster: Default::default(),
+            directions: None,
             noise,
             next: None,
             partial: None,
@@ -392,24 +398,41 @@ impl LidarSensor {
         scan: &mut Scan,
         cols: std::ops::Range<usize>,
     ) {
-        use rayon::prelude::*;
         if cols.is_empty() {
             return;
         }
         let l = &self.lidar;
         let (body, pos, quat) = frame_pose(model, data, Frame::Site(l.site));
         let exclude = l.exclude.or((body != crate::WORLD).then_some(body));
-        let world = Scene::new(model, data, exclude);
         let ncol = l.horizontal.samples;
         // Exact distances in parallel; noise after, in a fixed order (reproducible).
         let beams: Vec<(usize, usize)> = (0..l.rows())
             .flat_map(|r| cols.clone().map(move |c| (r, c)))
             .collect();
-        let hits: Vec<Option<(f64, usize, f64)>> = beams
-            .par_iter()
-            .map(|&(r, c)| {
-                let dir = quat_rotate(quat, l.direction(r, c));
-                let h = world.cast_surface(model, pos, dir)?;
+        // Beam directions in the sensor's frame, worked out once per lidar.
+        let ncol_all = l.horizontal.samples;
+        let key = (l.horizontal, l.elevations.clone(), l.vertical);
+        if self.directions.as_ref().is_none_or(|(k, _)| *k != key) {
+            let dirs = (0..l.rows())
+                .flat_map(|r| (0..ncol_all).map(move |c| (r, c)))
+                .map(|(r, c)| l.direction(r, c))
+                .collect();
+            self.directions = Some((key, dirs));
+        }
+        let dirs = &self.directions.as_ref().unwrap().1;
+        let rays: Vec<(Vec3, Vec3)> = {
+            use rayon::prelude::*;
+            beams
+                .par_iter()
+                .map(|&(r, c)| (pos, quat_rotate(quat, dirs[r * ncol_all + c])))
+                .collect()
+        };
+        let surfaces = self.caster.cast(model, data, exclude.as_slice(), &rays);
+        let hits: Vec<Option<(f64, usize, f64)>> = surfaces
+            .into_iter()
+            .zip(&rays)
+            .map(|(h, &(_, dir))| {
+                let h = h?;
                 if h.dist > l.range[1] * 1.5 {
                     return None;
                 }

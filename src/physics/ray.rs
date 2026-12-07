@@ -60,22 +60,22 @@ pub fn cast(
 /// The shapes rays can hit, posed once: for casting many rays at one moment (camera
 /// images, height scans). Gives the same hits as `cast`.
 pub struct Scene {
-    items: Vec<Item>,
+    pub(crate) items: Vec<Item>,
 }
 
-struct Item {
-    what: What,
-    pos: Vec3,
-    mat: [f64; 9],
-    body: usize,
+pub(crate) struct Item {
+    pub(crate) what: What,
+    pub(crate) pos: Vec3,
+    pub(crate) mat: [f64; 9],
+    pub(crate) body: usize,
     /// The geom it is (`None`: the ground or a collision sphere).
-    geom: Option<usize>,
+    pub(crate) geom: Option<usize>,
     /// Bounding sphere radius around `pos` (infinite: always tested).
-    rbound: f64,
+    pub(crate) rbound: f64,
 }
 
 #[derive(Clone, Copy)]
-enum What {
+pub(crate) enum What {
     Shape(RayShape),
     Mesh(usize),
     HField(usize),

@@ -416,6 +416,7 @@ If it falls over, type `upright` to put it back on its feet where it lies (or Re
 - 2D and 3D lidars with Gazebo's noise, intensity and dropouts, and rolling scans that
   carry real motion distortion;
 - cameras giving RGB, depth, segmentation and normals through real lenses, headless;
+- lidar and camera rays on the GPU (feature `gpu`), up to 6–11× faster in large worlds;
 - GNSS on a geodetic origin, losing satellites behind buildings;
 - an IMU;
 - people walking routes, with legs a lidar sees step;

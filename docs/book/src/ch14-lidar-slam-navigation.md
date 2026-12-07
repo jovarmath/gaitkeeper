@@ -172,8 +172,8 @@ traced from the same rays so they line up pixel for pixel. It uses OpenCV's lens
 a pinhole with Brown–Conrady distortion (Gazebo's `<distortion>`, ROS's `plumb_bob`) or
 a Kannala–Brandt fisheye, which can see beyond 180°. It adds Gazebo's per-pixel noise and
 runs at its frame rate. The light comes from a sun with shadows, an ambient sky and a
-checkered ground. It runs on the CPU, so it works headless on a server: 640 × 480 takes
-about 0.12 s on 12 cores.
+checkered ground. Everything is headless, so it runs on a server. On 12 CPU cores
+640 × 480 takes 33 ms; on the GPU see below.
 
 ```rust,ignore
 let mut cam = CameraSensor::new(Camera::rgbd(robot.lidar_site), 1); // RealSense-like
@@ -189,6 +189,35 @@ if let Some(img) = cam.update(&model, &mut data) {
 (MuJoCo's, looking along −z); otherwise a camera follows Gazebo and looks along its
 site's x. Depth follows ROS: metres along the optical axis, with `+∞` beyond range and
 `−∞` too near.
+
+## On the GPU
+
+With feature `gpu`, lidars and cameras can cast their rays on the GPU (wgpu: Vulkan,
+Metal or DX12). Give every sensor the same caster:
+
+```rust,ignore
+let gpu = gaitkeeper::nav::rays::Caster::gpu()?;
+lidar.caster = gpu.clone();
+camera.caster = gpu;
+```
+
+The GPU sees exactly the scene the CPU does: every shape kind, meshes, and heightfields
+walked cell by cell. It works in single precision. Over 20,000 random rays through every
+kind of shape it agrees with the CPU to 3 × 10⁻⁶ of the distance, and only 0.06 % of rays
+(grazing edges) differ. It pays off when there are many shapes or many pixels.
+
+Times measured on an RTX 2060 against 12 CPU cores:
+
+| | maze (23 shapes): CPU / GPU | with 1,000 shapes: CPU / GPU |
+|---|---|---|
+| VLP-16 scan (28,800 rays) | 3.0 / 2.7 ms | 24 / 6.0 ms |
+| OS1-64 scan (65,536 rays) | 6.9 / 8.3 ms | 55 / 21 ms |
+| camera 640 × 480 | 33 / 53 ms | 341 / 56 ms |
+| camera 1280 × 960 | 149 / 209 ms | 1440 / 216 ms |
+
+The GPU's time hardly grows with the number of shapes, because it is spent moving rays
+and hits to and from the card. The CPU's grows in proportion. For small scenes, stay on
+the CPU.
 
 ## GNSS
 
@@ -310,6 +339,9 @@ out/rgb, depth, seg/           camera frames (--camera)
   from calls and written to files. A bridge (`rclrs`, or writing MCAP bags that
   `ros2 bag play` replays) is the natural next step.
 - **Multi-echo returns** and retro-reflectors: one Lambertian return per beam.
+- **Acceleration structures.** Every ray tests every shape (bounding spheres skip most),
+  so the CPU slows in proportion to the number of shapes. Large worlds want the GPU, or
+  a BVH, which is not built yet.
 - **Camera effects**: reflections, transparency, textures, motion blur and lens flare.
   Surfaces are matte and coloured by their geom.
 - **Skinned, animated people.** Here they are capsules with swinging legs, and they

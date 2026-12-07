@@ -12,6 +12,7 @@
 //! - `scenario`: navigation scores (success, SPL, collisions, clearance, people).
 //! - `mapping`: occupancy mapping from scans (log odds), true or estimated poses.
 //! - `trajectory`: ATE and RPE (as `evo`), TUM and KITTI trajectory files.
+//! - `rays`: where sensors cast rays: all CPU cores, or the GPU (`gpu`, feature `gpu`).
 //! - `export`: point clouds as PCD, KITTI `.bin` and PLY.
 //!
 //! Every sensor here reads the robot where it is at `data.time`: call them after `step`.
@@ -21,10 +22,13 @@ pub mod camera;
 pub mod drive;
 pub mod export;
 pub mod gnss;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod lidar;
 pub mod map;
 pub mod mapping;
 pub mod noise;
+pub mod rays;
 pub mod scenario;
 pub mod trajectory;
 
