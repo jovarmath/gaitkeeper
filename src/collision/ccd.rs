@@ -329,9 +329,9 @@ fn gjk_support(o1: &mut Obj, o2: &mut Obj, x_k: Vec3, x_norm: f64) -> (Vec3, Vec
 
 struct Status {
     separated: bool,
-    dist: Vec<f64>,
-    x1: Vec<Vec3>,
-    x2: Vec<Vec3>,
+    dist: [f64; MAXCONPAIR],
+    x1: [Vec3; MAXCONPAIR],
+    x2: [Vec3; MAXCONPAIR],
     nx: usize,
     max_iterations: usize,
     tolerance: f64,
@@ -430,7 +430,12 @@ fn s3d(lambda: &mut [f64; 4], p_out: &mut Vec3, s1: Vec3, s2: Vec3, s3: Vec3, s4
         if comp[skip] != 0 {
             continue;
         }
-        let tri: Vec<Vec3> = (0..4).filter(|&i| i != skip).map(|i| all[i]).collect();
+        let tri = match skip {
+            0 => [all[1], all[2], all[3]],
+            1 => [all[0], all[2], all[3]],
+            2 => [all[0], all[1], all[3]],
+            _ => [all[0], all[1], all[2]],
+        };
         let (mut l2, mut p2) = ([0.0; 3], [0.0; 3]);
         let p_dim = s2d(&mut l2, &mut p2, tri[0], tri[1], tri[2]);
         let x = lincomb(&l2, &tri);
@@ -504,7 +509,11 @@ fn s2d(lambda: &mut [f64; 3], p_out: &mut Vec3, s1: Vec3, s2: Vec3, s3: Vec3) ->
         if comp[skip] != 0 {
             continue;
         }
-        let seg: Vec<Vec3> = (0..3).filter(|&i| i != skip).map(|i| all[i]).collect();
+        let seg = match skip {
+            0 => [all[1], all[2]],
+            1 => [all[0], all[2]],
+            _ => [all[0], all[1]],
+        };
         let (mut l1, mut p1) = ([0.0; 2], [0.0; 3]);
         let p_dim = s1d(&mut l1, &mut p1, seg[0], seg[1]);
         let x = lincomb(&l1, &seg);
@@ -723,6 +732,11 @@ struct Face {
     index: i32,
 }
 
+thread_local! {
+    static POLYTOPE: std::cell::RefCell<Polytope> = std::cell::RefCell::new(Polytope::default());
+}
+
+#[derive(Default)]
 struct Polytope {
     verts: Vec<Vertex>,
     faces: Vec<Face>,
@@ -2326,18 +2340,20 @@ fn ccd(st: &mut Status, o1: &mut Obj, o2: &mut Obj) -> f64 {
         let gjk_dist = st.dist[0];
         st.dist[0] = 0.0;
         let n = st.max_iterations;
-        let mut pt = Polytope {
-            verts: Vec::with_capacity(5 + n),
-            faces: Vec::with_capacity(6 * n),
-            maxfaces: 6 * n,
-            center: [0.0; 3],
-            map: Vec::with_capacity(6 * n),
-            hz_indices: Vec::new(),
-            hz_edges: Vec::new(),
-            hz_nedges: 0,
-            hz_maxedges: 24 + n.saturating_sub(35),
-            hz_w: [0.0; 3],
-        };
+        // The polytope's buffers are kept per thread between calls (MuJoCo takes them
+        // from its arena): no allocation per pair once warm.
+        let mut pt = POLYTOPE.with_borrow_mut(std::mem::take);
+        pt.reset();
+        pt.hz_indices.clear();
+        pt.hz_edges.clear();
+        pt.verts.reserve(5 + n);
+        pt.faces.reserve(6 * n);
+        pt.map.reserve(6 * n);
+        pt.maxfaces = 6 * n;
+        pt.center = [0.0; 3];
+        pt.hz_nedges = 0;
+        pt.hz_maxedges = 24 + n.saturating_sub(35);
+        pt.hz_w = [0.0; 3];
         let ret = match o1.nsupp {
             2 => polytope2(&mut pt, st, o1, o2),
             3 => polytope3(&mut pt, st, o1, o2, true),
@@ -2353,6 +2369,7 @@ fn ccd(st: &mut Status, o1: &mut Obj, o2: &mut Obj) -> f64 {
                 st.dist[0] = gjk_dist;
             }
         }
+        POLYTOPE.with_borrow_mut(|p| *p = pt);
     }
     let nx = st.nx.max(1);
     st.dist[..nx].iter().copied().fold(f64::INFINITY, f64::min)
@@ -2389,9 +2406,9 @@ fn penetration(
 ) {
     let mut st = Status {
         separated: false,
-        dist: vec![0.0; MAXCONPAIR],
-        x1: vec![[0.0; 3]; MAXCONPAIR],
-        x2: vec![[0.0; 3]; MAXCONPAIR],
+        dist: [0.0; MAXCONPAIR],
+        x1: [[0.0; 3]; MAXCONPAIR],
+        x2: [[0.0; 3]; MAXCONPAIR],
         nx: 0,
         max_iterations: ITERATIONS,
         tolerance: TOLERANCE,

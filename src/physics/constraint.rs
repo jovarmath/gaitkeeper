@@ -2575,6 +2575,24 @@ struct Cholesky {
     key: Vec<usize>,
 }
 
+/// Whether every DOF in `cols` is the deepest one of them or one of its ancestors (DOF
+/// parents come before their children).
+fn on_one_chain(model: &Model, cols: &[usize]) -> bool {
+    let Some(&deepest) = cols.iter().max() else {
+        return true;
+    };
+    cols.iter().all(|&c| {
+        let mut d = deepest;
+        while d > c {
+            match model.dof_parent[d] {
+                Some(p) => d = p,
+                None => return false,
+            }
+        }
+        d == c
+    })
+}
+
 impl Cholesky {
     const NONE: usize = usize::MAX;
 
@@ -2583,11 +2601,17 @@ impl Cholesky {
         // The distinct DOF sets of the rows (each couples its DOFs pairwise), and with
         // the DOF tree, the key of this analysis.
         let mut cliques: Vec<&[usize]> = Vec::with_capacity(rows.len());
+        let mut last: &[usize] = &[];
         for r in 0..rows.len() {
             let cols = rows.row(r).0;
-            if cliques.last() != Some(&cols) {
-                cliques.push(cols); // not the next row of the same contact
+            // Not the next row of the same contact, and not one whose DOFs all lie on one
+            // chain from a DOF to the root: the mass matrix couples those already, so it
+            // adds nothing to L's structure (a contact with the world, a joint limit).
+            // Leaving them out keeps the analysis while only such rows come and go.
+            if cols != last && !on_one_chain(model, cols) {
+                cliques.push(cols);
             }
+            last = cols;
         }
         cliques.sort_unstable();
         cliques.dedup();

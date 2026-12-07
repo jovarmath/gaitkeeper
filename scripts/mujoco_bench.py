@@ -2,8 +2,11 @@
 
     uv run --no-project --with mujoco python -I scripts/mujoco_bench.py SCENE.xml... [--steps N]
 
-Each scene runs from its initial state; the time is the best of 5 runs. Prints per scene: µs per step, mean contacts and constraint rows, mean solver
-iterations. `cargo run --release --example vs_mujoco -- SCENE.xml...` prints the same.
+Each scene runs from its initial state; the time is the best of 5 runs. Prints per scene:
+µs per step, mean contacts and constraint rows, mean solver iterations (summed over
+MuJoCo's islands). `cargo run --release --example vs_mujoco -- SCENE.xml...` prints the
+same. `--no-island` solves all contacts together, as gaitkeeper does: the comparison of
+iteration counts is like for like only then.
 """
 import sys, time
 import mujoco
@@ -15,8 +18,12 @@ if "--steps" in args:
     i = args.index("--steps")
     steps = int(args[i + 1])
     del args[i:i + 2]
+no_island = "--no-island" in args
+args = [a for a in args if a != "--no-island"]
 for path in args:
     m = mujoco.MjModel.from_xml_path(path)
+    if no_island:
+        m.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_ISLAND
     d = mujoco.MjData(m)
     ncon = nefc = nit = 0
     total = float("inf")
@@ -32,7 +39,7 @@ for path in args:
         mujoco.mj_step(m, d)
         ncon += d.ncon
         nefc += d.nefc
-        nit += d.solver_niter[0]
+        nit += d.solver_niter[:max(d.nisland, 1)].sum()
     # Python call overhead, measured on an empty model.
     e = mujoco.MjModel.from_xml_string("<mujoco/>"); ed = mujoco.MjData(e)
     over = float("inf")
