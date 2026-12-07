@@ -4,11 +4,14 @@
 //! - `lidar`: 2D and 3D lidars, rolling scans with motion distortion, point clouds.
 //! - `drive`: a differential-drive robot, Gazebo's `DiffDrive` controller, wheel
 //!   odometry, an IMU.
+//! - `map`: occupancy grids (ROS's), worlds from maps and mazes, ground-truth maps, map
+//!   scores, A* paths.
 //!
 //! Every sensor here reads the robot where it is at `data.time`: call them after `step`.
 
 pub mod drive;
 pub mod lidar;
+pub mod map;
 pub mod noise;
 
 use crate::math::{Quat, Vec3};
