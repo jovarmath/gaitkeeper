@@ -35,6 +35,7 @@ cargo clippy --all-features
 | `vs_mujoco` | | step time against MuJoCo on any MJCF scenes |
 | `menagerie` | | every MuJoCo Menagerie robot against MuJoCo (`./scripts/fetch_menagerie.sh`) |
 | `nav_maze` | | a robot drives a random maze with lidar, IMU and odometry; writes a SLAM dataset and scores odometry (`[OUT] [--3d] [--seed N]`) |
+| `quad_office` | | a Go2 walks every room of a random office with lidar, IMU, camera and leg odometry; writes a SLAM dataset and scores the drive, odometry and maps (`[OUT] [--2d] [--camera] [--people N] [--seed N] [--rooms N]`) |
 
 Run with `cargo run --release --example NAME --features FEATURES -- ARGS`.
 

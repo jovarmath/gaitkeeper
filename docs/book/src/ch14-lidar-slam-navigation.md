@@ -14,6 +14,9 @@ on, in Gazebo's and ROS's conventions:
 | `navsat` sensor, `<spherical_coordinates>` | `nav::gnss` (plus satellites that buildings hide) |
 | `DiffDrive` system, `cmd_vel` | `nav::drive::DiffDrive` |
 | odometry from wheel joints | `nav::drive::WheelOdometry` |
+| a legged robot's `cmd_vel` controller (CHAMP, Spot's and Unitree's walking modes) | `nav::legged::TrotGait` |
+| legged odometry (leg kinematics and gyro) | `nav::legged::LegOdometry` |
+| office and house worlds | `nav::office` (random, with doors, loops and furniture) |
 | pose publisher (ground truth) | `nav::ground_truth` |
 | `map_server` maps, `nav_msgs/OccupancyGrid` | `nav::map::OccupancyGrid` |
 | actors (people walking trajectories) | `nav::actors::Person` (legs that step) |
@@ -28,6 +31,9 @@ frames (`--camera`) and trajectories. It then scores the drive and the odometry,
 people walking the maze if asked (`--people 3`). It runs about 35 times faster than real
 time with a 2D lidar, and 12 times with a 16-beam 3D one (6.6 ms per 28,800-ray scan on
 12 cores).
+
+`cargo run --release --example quad_office` does the same with a four-legged robot (see
+"A four-legged robot" below).
 
 ## A world from a map
 
@@ -262,6 +268,11 @@ cameras and depth sensors see the whole person. Their motion depends on time alo
 every run is the same. People are mocap bodies: they shove the robot if it is in their
 way and do not avoid it, just as Gazebo's actors do.
 
+`nav::actors::Yielding` makes them stop for a robot in their way. Each person keeps a
+clock of their own that stands still while something is less than a metre ahead on their
+line, so they keep to their routes and are only late. Runs are still repeatable. A legged
+robot needs this: shoved by a person who cannot be pushed back, it falls.
+
 ```rust,ignore
 let walker = Person::add(&mut model, "walker", PersonDesc::new(vec![[0.0, 0.0], [4.0, 0.0]]));
 // every step:
@@ -303,7 +314,12 @@ println!("ATE {:.3} m, RPE {:.3} m/s, {:.2}°/s", a.rmse, trans.rmse, rot.rmse.t
 ```
 
 **Maps.** `nav::mapping::OccupancyMapper` is the mapping half of a 2D SLAM system: rays
-from scans, accumulated as log odds. `insert_scan` places each scan at the sensor's true
+from scans, accumulated as log odds. It keeps them in height slices (10 cm by default),
+as Nav2's voxel layer and OctoMap's projection do, and a cell of the 2D map is occupied
+where any slice is. A 3D lidar's beam that passes over a low cabinet to the wall behind
+clears the slices above the cabinet, not the cabinet. `with_band(low, high, slice)` sets
+which heights count as obstacles: the floor below is only cleared, and what is above
+counts as neither. `insert_scan` places each scan at the sensor's true
 pose, giving the map a perfect SLAM would build. `insert_scan_at` places it at an
 estimated pose, giving the map that estimate would build. In the maze, scans at the true
 poses map the walls with precision 1.00. The same scans at wheel odometry's poses, which
@@ -315,6 +331,65 @@ the TUM format (`time x y z qx qy qz qw`) and write KITTI's, so `evo` and the be
 own tools can score them too. Maps are scored with `nav::map::score(&map, &truth,
 tolerance)`, which gives precision, recall and IoU of the occupied cells, and coverage
 (how much of the free space was explored).
+
+## A four-legged robot
+
+`nav::legged` walks a Unitree-style quadruped (joints named `FL_hip_joint`,
+`FL_thigh_joint`, `FL_calf_joint` and so on, as on Go1, Go2 and A1) where a velocity
+command says. Like ROS's `cmd_vel` on Spot or a Go2, the command is a speed forward, a
+speed sideways and a turn rate, and the robot can turn on the spot.
+
+- `Quadruped::go2(xy, yaw, world)` builds the Go2 from MuJoCo Menagerie's model (12 kg,
+  collision shapes, MuJoCo's contacts) and calls `world` to add the rest. It adds sites
+  for a lidar on its back and a camera at its nose. `Quadruped::find` does the same for
+  any robot named that way.
+- `TrotGait` is an omnidirectional trot. Diagonal legs step together, and each stance foot
+  moves under its hip exactly against the commanded body motion there. It uses inverse
+  kinematics from the robot's own leg geometry, and PD control plus a weight feedforward
+  on the motors. An integral on the measured twist makes up for feet that slip. It
+  holds the command to within about 5%: 0.4 m/s ahead goes 1.86 m in 5 s against 1.92
+  asked. Its limits are 0.6 m/s ahead, 0.3 m/s sideways and 1.2 rad/s turning.
+- `LegOdometry` estimates velocity from the stance feet moving under the base (joint
+  encoders and kinematics), heading from the integrated gyro, and height from the feet. It
+  drifts as on a real robot, with foot slip, the gait's bounce, gyro noise and bias, and
+  `leg_scale`, a calibration error in leg length.
+
+```rust,ignore
+let (model, robot) = Quadruped::go2([1.0, 1.0], 0.0, |m| { Office::build(m, &OfficeDesc::default()); })?;
+let mut gait = TrotGait::new(&robot);
+let mut odom = LegOdometry::new(&model, &data, &robot);
+// every step:
+gait.set_command(0.4, 0.0, 0.3);          // cmd_vel: 0.4 m/s ahead, turning left
+gait.apply(&model, &mut data);
+step(&model, &mut data);
+odom.update(&model, &data, gyro, data.xquat[robot.base], gait.stance());
+```
+
+`nav::office` builds worlds for it: rooms on a grid, joined by doors along a random
+spanning tree plus extra doors that make loops, which SLAM's loop closure needs. They are
+furnished with what makes indoor navigation hard: cabinets, pillars, bins, tables the
+robot walks under (a lidar on its back sees only their legs), and low clutter on the
+floor that only a 3D lidar's lower beams see. `Office::truth_map` slices the world at the
+robot's foot, body and sensor heights.
+
+`cargo run --release --example quad_office` sends the Go2 round every room of a 3 × 3
+office and back home. It carries a VLP-16 (or a planar lidar with `--2d`), an IMU, a
+camera (`--camera`) and leg odometry; with `--people N`, people walk and yield. A simple
+follower steers on the true pose, replanning round nearby people; your localization and
+planner go in its place. On seed 1 it walks 50 m in 128 s, 3 times faster than real
+time:
+
+| | |
+|---|---|
+| goals | 9 of 9, SPL 1.00, no collisions |
+| leg odometry | ATE 0.23 m (0.8% of the walk), RPE 0.024 m and 0.09° per second |
+| map at true poses | precision 1.00, recall 0.78 |
+| map at odometry poses | precision 0.66, recall 0.63 |
+
+With 8 people it still reaches every room, with SPL 0.87, 5 brushes with people and
+46 s inside someone's personal space. Those are the numbers a better planner should
+improve. Besides `nav_maze`'s files, it writes `joints.csv` (joint angles and which feet
+are down, for your own leg odometry).
 
 ## Recording for other tools
 
