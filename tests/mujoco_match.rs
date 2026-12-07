@@ -891,3 +891,15 @@ fn rays_hit_tilted_planes_as_mujoco() {
         );
     }
 }
+
+/// The CG solver held to 5 iterations (so its path, not only its answer, shows): the Go2
+/// on the floor, elliptic cones with impratio 100. (Far from converged, each step amplifies
+/// rounding: the two agree to 2e-12 for 100 steps, then drift apart around step 140 with
+/// the same iterations and contacts at every step. As for the capped Newton test, 100 steps
+/// are compared.) One robot is one constraint island; MuJoCo solves separate islands on
+/// their own, which this solver does not yet, so unconverged solves of scenes with several
+/// separate objects take other paths.
+#[test]
+fn cg_solver_matches_mujoco() {
+    check_contact_until("cg_go2_floor", 1e-10, 100);
+}

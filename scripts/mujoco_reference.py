@@ -78,8 +78,8 @@ def contact_reference(m, rng, args):
     joint limits, joint friction (frictionloss)."""
     # Solve the constraint problem to machine precision (it has one exact answer), unless
     # the model's own (possibly unconverged) solver is under test.
-    m.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
     if not args.keep_solver:
+        m.opt.solver = mujoco.mjtSolver.mjSOL_NEWTON
         m.opt.iterations = 1000
         m.opt.tolerance = 1e-15
         m.opt.ls_tolerance = 1e-15

@@ -310,7 +310,9 @@ both solvers and for rays: infinite for contacts, finite for rays where they hav
 
 - **`Solver::Constraint(ConstraintOptions)`: MuJoCo's soft constraints** (`src/physics/constraint.rs`).
   Every contact, joint limit and joint friction becomes a constraint row, and one convex
-  problem gives all the forces each step, solved exactly (Newton with an exact line search).
+  problem gives all the forces each step, solved exactly (Newton with an exact line search;
+  `method: Method::CG` or MJCF `solver="CG"` for MuJoCo's conjugate gradients, which match
+  MuJoCo's iteration by iteration on one robot).
   Pyramidal or elliptic friction cones (`cone`, `impratio`), condim 1/3/4/6 (sliding,
   twisting, rolling friction), per-surface `solref`/`solimp`/`margin`/`priority`
   (`model::Surface`, mixed as MuJoCo mixes them), per-joint limit parameters and

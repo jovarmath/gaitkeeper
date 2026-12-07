@@ -59,6 +59,8 @@ pub enum Cone {
 /// the joint's `limit_solref`...).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConstraintOptions {
+    /// How the constraint forces are found (MuJoCo's `solver`).
+    pub method: Method,
     pub cone: Cone,
     /// Friction is this many times harder to violate than the normal direction (elliptic
     /// cones; 1 = equal). Large values stop feet from creeping.
@@ -84,6 +86,7 @@ pub struct ConstraintOptions {
 impl Default for ConstraintOptions {
     fn default() -> Self {
         Self {
+            method: Method::Newton,
             cone: Cone::Pyramidal,
             impratio: 1.0,
             iterations: 100,
@@ -94,6 +97,19 @@ impl Default for ConstraintOptions {
             ls_tolerance: 0.01,
         }
     }
+}
+
+/// The constraint solver's algorithm (MuJoCo's `<option solver>`). Newton and CG minimize
+/// the same cost over accelerations and converge to the same answer; PGS works on the
+/// forces instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Method {
+    /// Newton's method: few iterations, each factoring `M + Jᵀ H J` (the default).
+    #[default]
+    Newton,
+    /// Conjugate gradients preconditioned by `M`: cheap iterations, more of them. For
+    /// many constraints on few DOFs.
+    CG,
 }
 
 /// What a constraint row is.
@@ -1753,6 +1769,11 @@ fn solve_with(
         let mut mp = refill(std::mem::take(&mut w.mp), nv, 0.0);
         let mut minv_g = std::mem::take(&mut w.minv);
         let mut base = std::mem::take(&mut w.base);
+        // CG: the search direction, and the last (minus) gradient and its M⁻¹ multiple.
+        let cg = opts.method == Method::CG;
+        let (mut gold, mut mgold) = (vec![0.0; if cg { nv } else { 0 }], Vec::new());
+        mgold.resize(gold.len(), 0.0);
+        let mut search = vec![0.0; gold.len()];
         loop {
             // Cost, gradient M(a − a0) − Jᵀf and Hessian M + Jᵀ H J at `a`.
             blocks.clear();
@@ -1770,8 +1791,10 @@ fn solve_with(
             // MuJoCo's stopping rules that need no Hessian: small improvement or gradient
             // (and before the first step, also a small gap `½ gᵀ M⁻¹ g`).
             let done = match last_cost {
+                // CG stops on the gap alone (its answers are accurate in cost; Newton's
+                // also need the gradient, as MuJoCo).
                 None => {
-                    gradient < tol && {
+                    (cg || gradient < tol) && {
                         minv_g.clear();
                         minv_g.extend_from_slice(&g);
                         solve_mass_matrix(model, &data.qld, &mut minv_g);
@@ -1786,8 +1809,44 @@ fn solve_with(
             if done || rows.iterations >= opts.iterations.max(1) {
                 break;
             }
+            if cg {
+                // p = M⁻¹ g (g is minus the gradient), turned conjugate to the last
+                // directions by Hager and Zhang's rule (MuJoCo's CG).
+                p.clear();
+                p.extend_from_slice(&g);
+                solve_mass_matrix(model, &data.qld, &mut p);
+                if last_cost.is_none() {
+                    search.copy_from_slice(&p);
+                } else {
+                    // In MuJoCo's signs: grad = −g, Mgrad = −p, y = grad − gradold.
+                    let (mut d_y, mut y_my, mut y_mgrad, mut d_grad) = (0.0, 0.0, 0.0, 0.0);
+                    for k in 0..nv {
+                        let y = -(g[k] - gold[k]);
+                        let my = -(p[k] - mgold[k]);
+                        d_y += search[k] * y;
+                        y_my += y * my;
+                        y_mgrad += y * -p[k];
+                        d_grad += search[k] * -g[k];
+                    }
+                    let beta = if d_y < MINVAL {
+                        0.0
+                    } else {
+                        let hz = (y_mgrad - 2.0 * (y_my / d_y) * d_grad) / d_y;
+                        let d_norm = dot_n(&search, &search).sqrt();
+                        let g_norm = dot_n(&g, &g).sqrt();
+                        let eta_k = -1.0 / (d_norm * g_norm.min(0.01)).max(MINVAL);
+                        hz.max(eta_k)
+                    };
+                    for k in 0..nv {
+                        search[k] = p[k] + beta * search[k];
+                    }
+                }
+                gold.copy_from_slice(&g);
+                mgold.copy_from_slice(&p);
+                p.copy_from_slice(&search);
+            }
             let cones = state.contains(&2) || fstate.contains(&2);
-            let same = factored && !cones && state == fstate;
+            let same = cg || (factored && !cones && state == fstate);
             if !same {
                 let changed = (0..n).filter(|&i| state[i] != fstate[i]).count();
                 let limit = if sparse { nv / 4 } else { RANK1_UPDATES };
@@ -1829,18 +1888,20 @@ fn solve_with(
                 fstate.copy_from_slice(&state);
                 factored = true;
             }
-            p.clear();
-            p.extend_from_slice(&g);
-            if sparse {
-                factor.solve(&mut p);
-            } else {
-                cholesky_solve_factored(&hess, nv, &mut p);
-            }
-            // The Newton decrement `½ gᵀ H⁻¹ g`: the improvement the next step promises
-            // (before the first step, only together with a small gradient, as MuJoCo).
-            let decrement = (0.5 * scale * dot_n(&g, &p)).max(0.0);
-            if decrement < tol && (last_cost.is_some() || gradient < tol) {
-                break;
+            if !cg {
+                p.clear();
+                p.extend_from_slice(&g);
+                if sparse {
+                    factor.solve(&mut p);
+                } else {
+                    cholesky_solve_factored(&hess, nv, &mut p);
+                }
+                // The Newton decrement `½ gᵀ H⁻¹ g`: the improvement the next step promises
+                // (before the first step, only together with a small gradient, as MuJoCo).
+                let decrement = (0.5 * scale * dot_n(&g, &p)).max(0.0);
+                if decrement < tol && (last_cost.is_some() || gradient < tol) {
+                    break;
+                }
             }
             let pn = p.iter().fold(0.0f64, |s, x| s.max(x.abs()));
             let an = a.iter().fold(1.0f64, |s, x| s.max(x.abs()));
@@ -2905,7 +2966,7 @@ pub fn contact_force(rows: &Rows, contact: usize) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-    use super::{make_rows, solve_with};
+    use super::{ConstraintOptions, Method, make_rows, solve, solve_with};
     use crate::physics::model::{BodyDesc, JointKind, Model, Solver, WORLD};
     use crate::{Data, step};
 
@@ -3048,6 +3109,45 @@ mod tests {
                 .fold(0.0f64, |e, (a, b)| e.max((a - b).abs()));
             assert!(rows.len() > 100, "{} rows", rows.len());
             assert!(err <= 1e-9 * scale, "step {k}: {err} (of {scale})");
+        }
+    }
+
+    #[test]
+    fn cg_and_newton_find_the_same_forces_on_a_pile() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/scenes/pile.xml");
+        let m = crate::io::mjcf::load_mjcf_file(path, &Default::default())
+            .unwrap()
+            .model;
+        let Solver::Constraint(mut opts) = m.solver else {
+            panic!()
+        };
+        opts.tolerance = 1e-14;
+        opts.iterations = 5000;
+        let cg = ConstraintOptions {
+            method: Method::CG,
+            ..opts
+        };
+        let mut d = Data::new(&m);
+        for k in 0..300 {
+            step(&m, &mut d);
+            if k % 100 != 99 {
+                continue;
+            }
+            let mut rows = make_rows(&m, &mut d, &opts);
+            let a0 = d.qacc_smooth.clone();
+            let mut rows2 = rows.clone();
+            let fnewton = solve(&m, &d, &mut rows, &a0, None, &opts);
+            let fcg = solve(&m, &d, &mut rows2, &a0, None, &cg);
+            let scale = fnewton.iter().fold(1.0f64, |s, x| s.max(x.abs()));
+            let err = fcg
+                .iter()
+                .zip(&fnewton)
+                .fold(0.0f64, |e, (a, b)| e.max((a - b).abs()));
+            assert!(
+                rows2.iterations > rows.iterations,
+                "CG: more, cheaper iterations"
+            );
+            assert!(err <= 1e-5 * scale, "step {k}: {err} (of {scale})");
         }
     }
 }
