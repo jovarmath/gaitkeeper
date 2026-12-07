@@ -122,7 +122,12 @@ where
     fn period(&self, model: &crate::Model) -> f64 {
         model.timestep * self.task.substeps() as f64
     }
-    fn control(&mut self, model: &crate::Model, data: &mut crate::Data) {
+    fn control(
+        &mut self,
+        model: &crate::Model,
+        data: &mut crate::Data,
+        _: &crate::world::sandbox::Drive,
+    ) {
         self.decide(model, data);
     }
     fn reset(&mut self) {

@@ -95,14 +95,18 @@ impl Default for Drive {
 pub trait Controller: Send {
     /// Seconds of simulated time between decisions.
     fn period(&self, model: &Model) -> f64;
-    /// Set the robot's commands (`data.ctrl`) from its state. May update `data`'s derived
-    /// quantities (kinematics), not its state.
-    fn control(&mut self, model: &Model, data: &mut Data);
+    /// Set the robot's commands (`data.ctrl`) from its state and what the operator asks
+    /// (`drive`). May update `data`'s derived quantities (kinematics), not its state.
+    fn control(&mut self, model: &Model, data: &mut Data, drive: &Drive);
     /// A new start (the sandbox was reset).
     fn reset(&mut self) {}
     /// What it is, for showing to the user.
     fn name(&self) -> String {
         "controller".into()
+    }
+    /// Whether it follows `Drive` (`walk`, `stop`, `left`...): the app then shows buttons.
+    fn takes_drive(&self) -> bool {
+        false
     }
 }
 
@@ -121,6 +125,10 @@ pub struct Sandbox {
     next_control: f64,
     /// Whether the controller drives (off: the commands stay as they are, for a person).
     control_on: bool,
+    /// Commands to run at set times (`at`), latest first.
+    script: Vec<(f64, String)>,
+    /// Replies of scheduled commands, for whoever shows messages (`take_messages`).
+    messages: Vec<String>,
     /// Goes up every time `model` is rebuilt (so a viewer knows to redraw the world).
     pub version: u64,
     throws: usize,
@@ -140,6 +148,8 @@ impl Sandbox {
             controller: None,
             next_control: 0.0,
             control_on: true,
+            script: Vec::new(),
+            messages: Vec::new(),
             version: 0,
             throws: 0,
         }
@@ -186,11 +196,20 @@ impl Sandbox {
         if self.paused {
             return;
         }
+        while self
+            .script
+            .last()
+            .is_some_and(|(t, _)| *t <= self.data.time + 1e-9)
+        {
+            let (t, cmd) = self.script.pop().unwrap();
+            let reply = self.command(&cmd).unwrap_or_else(|e| format!("error: {e}"));
+            self.messages.push(format!("t = {t:.1} s, {cmd}: {reply}"));
+        }
         if let Some(c) = &mut self.controller
             && self.control_on
             && self.data.time >= self.next_control - 1e-9
         {
-            c.control(&self.model, &mut self.data);
+            c.control(&self.model, &mut self.data, &self.drive);
             self.next_control += c.period(&self.model);
         }
         step(&self.model, &mut self.data);
@@ -202,6 +221,17 @@ impl Sandbox {
         self.next_control = self.data.time;
         self.controller = Some(c);
         self.control_on = true;
+    }
+
+    /// Run `command` when the simulated time reaches `time` (e.g. `at(5.0, "left")`).
+    pub fn at(&mut self, time: f64, command: &str) {
+        self.script.push((time, command.to_string()));
+        self.script.sort_by(|a, b| b.0.total_cmp(&a.0)); // latest first: pop the next
+    }
+
+    /// Replies of the scheduled commands run since the last call.
+    pub fn take_messages(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.messages)
     }
 
     /// The state was set from outside (rewound, loaded): the controller decides next at the

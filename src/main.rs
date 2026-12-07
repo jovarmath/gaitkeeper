@@ -5,12 +5,14 @@
 //!   cargo run --release --features studio -- robot.urdf [--fixed]  # a URDF robot
 //!   cargo run --release --features studio -- scene.xml --world playground --add "ball pos=1,0,1"
 //!   cargo run --release --features studio -- scene.xml --screenshot shot.png   # no window
+//!   cargo run --release --features studio -- --walk --at "4 left" --at "7 straight"
 
 use gaitkeeper::io::mjcf::{MjcfOptions, load_mjcf_file};
 use gaitkeeper::io::urdf::{Actuation, UrdfOptions, load_urdf_file};
 use gaitkeeper::ui::studio::{self, Start};
 use gaitkeeper::world::sandbox::Sandbox;
 use gaitkeeper::world::scene;
+use gaitkeeper::world::trot::Trot;
 use gaitkeeper::{GroundContact, Model, Solver, models};
 
 const USAGE: &str = "\
@@ -22,6 +24,10 @@ options:
   --add ITEM          add a scene item, e.g. --add \"ball pos=1,0,1 radius=0.15\" (repeatable)
   --items             list the scene items you can add, and exit
   --fixed             URDF: bolt the robot's base to the world (arms)
+  --trot              four-legged robots (Unitree-style joint names): a hand-made trot
+                      that follows walk / stop / left / right (Drive buttons)
+  --walk              --trot, and start walking
+  --at \"T COMMAND\"    run a command at simulated time T s, e.g. --at \"4 left\" (repeatable)
   --paused            start paused
   --screenshot FILE   draw one frame to a PNG and exit (no window)
   --size WxH          screenshot size (default 1280x800)";
@@ -55,7 +61,7 @@ fn run() -> Result<(), String> {
             .cloned()
     };
     // The model: the first argument that is not an option or an option's value.
-    let takes_value = ["--world", "--add", "--screenshot", "--size"];
+    let takes_value = ["--world", "--add", "--screenshot", "--size", "--at"];
     let mut path = None;
     let mut k = 0;
     while k < args.len() {
@@ -65,7 +71,7 @@ fn run() -> Result<(), String> {
             continue;
         }
         if a.starts_with("--") {
-            if !["--fixed", "--paused"].contains(&a.as_str()) {
+            if !["--fixed", "--paused", "--trot", "--walk"].contains(&a.as_str()) {
                 return Err(format!("unknown option {a}\n\n{USAGE}"));
             }
         } else if path.is_none() {
@@ -95,6 +101,22 @@ fn run() -> Result<(), String> {
     if let Solver::Penalty = model.solver {
         model.solver = Solver::Constraint(Default::default());
     }
+    let walk = args.iter().any(|a| a == "--walk");
+    let trot = walk || args.iter().any(|a| a == "--trot");
+    if trot {
+        if !Trot::fits(&model) {
+            return Err("--trot: the robot needs four legs with joints named like \
+                        FL_thigh_joint or fl_calf (Unitree style)"
+                .into());
+        }
+        if path
+            .as_deref()
+            .is_some_and(|p| p.to_lowercase().ends_with(".urdf"))
+        {
+            Trot::stand_pose(&mut model); // URDF robots start straight-legged
+        }
+    }
+    let ctrl0 = if trot { None } else { ctrl0 };
 
     let mut sb = Sandbox::new(model);
     match get("--world").as_deref() {
@@ -114,6 +136,25 @@ fn run() -> Result<(), String> {
         }
     }
     sb.paused = args.iter().any(|a| a == "--paused");
+    if trot {
+        sb.set_controller(Box::new(Trot::default()));
+        if walk {
+            sb.command("walk")?;
+        }
+    }
+    for (k, a) in args.iter().enumerate() {
+        if a == "--at" {
+            let spec = args.get(k + 1).ok_or("--at needs \"TIME COMMAND\"")?;
+            let (t, cmd) = spec
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or("--at wants a time and a command, e.g. --at \"4 left\"")?;
+            let t: f64 = t
+                .parse()
+                .map_err(|_| format!("--at: '{t}' is not a time"))?;
+            sb.at(t, cmd.trim());
+        }
+    }
     let start = Start {
         sandbox: sb,
         title,

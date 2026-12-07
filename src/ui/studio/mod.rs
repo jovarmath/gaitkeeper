@@ -106,6 +106,8 @@ struct Snapshot {
     ctrl: Vec<f64>,
     /// The controller driving the actuators (its name), and whether it is on.
     driver: Option<(String, bool)>,
+    /// What the operator asks (when the controller follows it).
+    drive: Option<crate::world::sandbox::Drive>,
     perturb: Option<Perturb>,
     version: u64,
     /// First and last recorded times (for rewinding).
@@ -185,6 +187,8 @@ struct Studio {
     plot_window: f64,
     /// Each series in its own strip (own scale), or all in one.
     plot_stacked: bool,
+    /// The command line (any sandbox command).
+    command: String,
 }
 
 impl Studio {
@@ -231,6 +235,7 @@ impl Studio {
             plotted: default_plot(&start_model),
             plot_window: 10.0,
             plot_stacked: true,
+            command: String::new(),
             gravity0: if gravity0 == [0.0; 3] {
                 [0.0, 0.0, -9.81]
             } else {
@@ -259,7 +264,11 @@ impl Studio {
 
     /// Copy what this frame needs; take a new copy of the model when it changed.
     fn snapshot(&mut self) -> Snapshot {
-        let g = self.shared.lock().unwrap();
+        let mut g = self.shared.lock().unwrap();
+        // Replies of commands run at set times (`--at`).
+        for m in g.sb.take_messages() {
+            self.log.push(m);
+        }
         let (sb, d) = (&g.sb, &g.sb.data);
         if self.version != Some(sb.version) {
             self.model = sb.model.clone();
@@ -289,6 +298,11 @@ impl Studio {
                 .controller
                 .as_ref()
                 .map(|c| (c.name(), sb.controller_on())),
+            drive: sb
+                .controller
+                .as_ref()
+                .filter(|c| c.takes_drive())
+                .map(|_| sb.drive),
             perturb: g.perturb,
             version: sb.version,
             recorded: g.history.range(),
@@ -571,6 +585,47 @@ impl Studio {
                 ui.separator();
             }
 
+            // ---- Driving: a controller that follows walk / stop / left / right ----
+            if let Some(d) = snap.drive {
+                ui.heading("Drive");
+                ui.horizontal(|ui| {
+                    let (label, cmd) = if d.walking {
+                        ("Stop", "stop")
+                    } else {
+                        ("Walk", "walk")
+                    };
+                    if ui.button(label).clicked() {
+                        act.push(Action::Command(cmd.into()));
+                    }
+                    for (label, cmd) in [
+                        ("Left", "left"),
+                        ("Straight", "straight"),
+                        ("Right", "right"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            act.push(Action::Command(cmd.into()));
+                        }
+                    }
+                });
+                let mut speed = d.speed;
+                if ui
+                    .add(egui::Slider::new(&mut speed, 0.2..=1.5).text("stride"))
+                    .on_hover_text("stride length (moving it starts walking)")
+                    .changed()
+                {
+                    act.push(Action::Command(format!("walk {speed:.2}")));
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}, turn {:+.1}",
+                        if d.walking { "walking" } else { "standing" },
+                        d.turn
+                    ))
+                    .weak(),
+                );
+                ui.separator();
+            }
+
             // ---- Controls ----
             if !self.info.actuators.is_empty() {
                 egui::CollapsingHeader::new(format!("Controls ({})", self.info.actuators.len()))
@@ -718,6 +773,21 @@ impl Studio {
             egui::CollapsingHeader::new("Messages")
                 .default_open(true)
                 .show(ui, |ui| {
+                    // Any sandbox command, as typed in a terminal (`help` lists them).
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.command)
+                            .hint_text("command, e.g. help, throw, walk")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if r.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !self.command.trim().is_empty()
+                    {
+                        let cmd = std::mem::take(&mut self.command);
+                        self.log.push(format!("> {cmd}"));
+                        act.push(Action::Command(cmd.trim().to_string()));
+                        r.request_focus();
+                    }
                     if self.log.is_empty() {
                         ui.label(egui::RichText::new("none yet").weak());
                     }

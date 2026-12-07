@@ -13,6 +13,7 @@
 
 pub mod sandbox;
 pub mod scene;
+pub mod trot;
 
 use crate::math::{quat_from_axis_angle, quat_mul, quat_rotate};
 use crate::{BodyDesc, JointKind, Model, VisualShape, WORLD};
