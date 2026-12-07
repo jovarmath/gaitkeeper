@@ -6,13 +6,17 @@
 //!   odometry, an IMU.
 //! - `map`: occupancy grids (ROS's), worlds from maps and mazes, ground-truth maps, map
 //!   scores, A* paths.
+//! - `trajectory`: ATE and RPE (as `evo`), TUM and KITTI trajectory files.
+//! - `export`: point clouds as PCD, KITTI `.bin` and PLY.
 //!
 //! Every sensor here reads the robot where it is at `data.time`: call them after `step`.
 
 pub mod drive;
+pub mod export;
 pub mod lidar;
 pub mod map;
 pub mod noise;
+pub mod trajectory;
 
 use crate::math::{Quat, Vec3};
 use crate::physics::data::Data;
