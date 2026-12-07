@@ -364,9 +364,98 @@ impl OccupancyGrid {
         out
     }
 
+    /// Whether the straight segment from `a` to `b` crosses only free cells (every cell it
+    /// touches, by grid traversal).
+    pub fn line_of_sight(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+        let r = self.resolution;
+        let (Some(mut c), Some(end)) = (self.cell_of(a[0], a[1]), self.cell_of(b[0], b[1])) else {
+            return false;
+        };
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let step = d.map(|v| if v > 0.0 { 1i64 } else { -1 });
+        // Ray parameter at the next cell boundary in x and y, and per cell.
+        let mut next = [0.0; 2];
+        let mut delta = [f64::INFINITY; 2];
+        let cell = [c.0, c.1];
+        for k in 0..2 {
+            if d[k] != 0.0 {
+                let edge =
+                    self.origin[k] + r * (cell[k] as f64 + if d[k] > 0.0 { 1.0 } else { 0.0 });
+                next[k] = (edge - a[k]) / d[k];
+                delta[k] = r / d[k].abs();
+            } else {
+                next[k] = f64::INFINITY;
+            }
+        }
+        loop {
+            if self.get(c.0, c.1) != FREE {
+                return false;
+            }
+            if c == end {
+                return true;
+            }
+            // Through a corner exactly: both neighbours must be free (no corner cutting).
+            let k = if (next[0] - next[1]).abs() < 1e-12 {
+                let side = |dx: i64, dy: i64| {
+                    let (x, y) = (c.0 as i64 + dx, c.1 as i64 + dy);
+                    x >= 0
+                        && y >= 0
+                        && (x as usize) < self.width
+                        && (y as usize) < self.height
+                        && self.get(x as usize, y as usize) == FREE
+                };
+                if !side(step[0], 0) || !side(0, step[1]) {
+                    return false;
+                }
+                2
+            } else if next[0] < next[1] {
+                0
+            } else {
+                1
+            };
+            if k != 1 {
+                if next[0] > 1.0 + 1e-12 {
+                    return true; // past b (rounding): b's cell was the last
+                }
+                c.0 = (c.0 as i64 + step[0]) as usize;
+                next[0] += delta[0];
+            }
+            if k != 0 {
+                if next[1] > 1.0 + 1e-12 && k == 1 {
+                    return true;
+                }
+                c.1 = (c.1 as i64 + step[1]) as usize;
+                next[1] += delta[1];
+            }
+            if c.0 >= self.width || c.1 >= self.height {
+                return false;
+            }
+        }
+    }
+
+    /// A path with its needless corners taken out: each point joined straight to the
+    /// furthest later one it can see (`line_of_sight`). Shorter than A*'s cell-by-cell path
+    /// (up to 8% on open ground) and easier to follow.
+    pub fn shortcut(&self, path: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < path.len() {
+            out.push(path[i]);
+            if i + 1 == path.len() {
+                break;
+            }
+            let mut j = path.len() - 1;
+            while j > i + 1 && !self.line_of_sight(path[i], path[j]) {
+                j -= 1;
+            }
+            i = j;
+        }
+        out
+    }
+
     /// The shortest path from world point `start` to `goal` through free cells (A*, eight
     /// neighbours), as cell centres from start to goal; `None` if there is none. Plan on
-    /// `inflate`d maps so a robot fits.
+    /// `inflate`d maps so a robot fits; `shortcut` straightens it.
     pub fn plan(&self, start: [f64; 2], goal: [f64; 2]) -> Option<Vec<[f64; 2]>> {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
@@ -835,6 +924,47 @@ mod tests {
         assert!(
             fat.plan([1.5, 1.5], [7.5, 1.5]).is_none(),
             "too wide for the corridors"
+        );
+    }
+
+    #[test]
+    fn shortcuts_go_straight_where_they_can_see() {
+        let map = OccupancyGrid::from_ascii(
+            "##########\n\
+             #........#\n\
+             #........#\n\
+             #....#...#\n\
+             #....#...#\n\
+             ##########",
+            1.0,
+            [0.0, 0.0],
+        );
+        // Open ground: A*'s diagonal-then-straight becomes one segment.
+        let p = map.plan([1.5, 1.5], [4.5, 3.5]).unwrap();
+        let s = map.shortcut(&p);
+        assert_eq!(s, vec![[1.5, 1.5], [4.5, 3.5]]);
+        let len = |p: &[[f64; 2]]| {
+            p.windows(2)
+                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                .sum::<f64>()
+        };
+        assert!(len(&s) < len(&p));
+        // Round the post: the shortcut keeps clear of it and is still a path.
+        let p = map.plan([3.5, 1.5], [7.5, 1.5]).unwrap();
+        let s = map.shortcut(&p);
+        assert!(s.len() >= 3, "{s:?}");
+        for w in s.windows(2) {
+            assert!(map.line_of_sight(w[0], w[1]));
+        }
+        // Sight lines: blocked by the post, clear over it, and never into a wall.
+        assert!(!map.line_of_sight([4.5, 1.5], [6.5, 1.5]));
+        assert!(map.line_of_sight([1.5, 3.5], [8.5, 3.7]));
+        assert!(map.line_of_sight([8.5, 4.5], [1.2, 3.1]));
+        assert!(!map.line_of_sight([1.5, 3.5], [9.5, 3.5]));
+        // Diagonally between two walls touching at a corner: not through.
+        let x = OccupancyGrid::from_ascii("..#\n.#.\n...", 1.0, [0.0, 0.0]);
+        assert!(
+            !x.line_of_sight([1.5, 2.5], [2.5, 1.5]) && x.line_of_sight([0.5, 0.5], [2.5, 0.5])
         );
     }
 

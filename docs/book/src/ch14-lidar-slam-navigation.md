@@ -16,13 +16,17 @@ on, in Gazebo's and ROS's conventions:
 | odometry from wheel joints | `nav::drive::WheelOdometry` |
 | pose publisher (ground truth) | `nav::ground_truth` |
 | `map_server` maps, `nav_msgs/OccupancyGrid` | `nav::map::OccupancyGrid` |
+| actors (people walking trajectories) | `nav::actors::Person` (legs that step) |
+| navigation benchmarks (BARN, Arena-Rosnav, SocNavBench) | `nav::scenario::NavMonitor` |
 | `evo` (ATE, RPE), TUM and KITTI files | `nav::trajectory` |
 | PCD, KITTI `.bin` clouds | `nav::export` |
 
 `cargo run --release --example nav_maze` puts it all together. A robot drives an A*
-path through a random maze, recording scans, IMU readings and trajectories, then scores
-its odometry. It runs 39 times faster than real time with a 2D lidar, and 12 times with a
-16-beam 3D one (6.6 ms per 28,800-ray scan on 12 cores).
+path through a random maze, recording lidar scans, IMU readings, GNSS fixes, camera
+frames (`--camera`) and trajectories. It then scores the drive and the odometry, with
+people walking the maze if asked (`--people 3`). It runs about 35 times faster than real
+time with a 2D lidar, and 12 times with a 16-beam 3D one (6.6 ms per 28,800-ray scan on
+12 cores).
 
 ## A world from a map
 
@@ -58,6 +62,9 @@ MJCF ones included, can be sliced into its ground-truth map:
 let truth = OccupancyGrid::from_world(&model, &data, origin, size, resolution, z, &[robot.base]);
 truth.save_ros("truth"); // truth.pgm + truth.yaml, for Nav2 or to compare with
 ```
+
+`plan` gives A*'s cell-by-cell path. `shortcut` straightens it by joining each point to the
+furthest one it can see (`line_of_sight`), which is shorter and easier to drive.
 
 ## A robot, driven as ROS drives it
 
@@ -216,7 +223,42 @@ street. `NavSat::consumer` errors wander slowly (most GNSS error is slow) and
 `NavSat::rtk` is accurate to centimetres. Multipath (signals bouncing off buildings) is
 not modelled.
 
-## Scoring
+## People
+
+`nav::actors::Person` is Gazebo's actor: a person walking waypoints at walking speed,
+round a loop or back and forth. Each has a torso, a head, and two legs that swing as
+they walk. A lidar at shin height sees two legs stepping, as leg detectors expect, and
+cameras and depth sensors see the whole person. Their motion depends on time alone, so
+every run is the same. People are mocap bodies: they shove the robot if it is in their
+way and do not avoid it, just as Gazebo's actors do.
+
+```rust,ignore
+let walker = Person::add(&mut model, "walker", PersonDesc::new(vec![[0.0, 0.0], [4.0, 0.0]]));
+// every step:
+walker.apply(&mut data);
+step(&model, &mut data);
+```
+
+## Scoring a drive
+
+`nav::scenario::NavMonitor` watches a robot drive to a goal and reports the measures that
+navigation benchmarks report:
+
+- success, time and path length;
+- SPL (success weighted by path length);
+- collisions with anything but the floor, and the time spent in contact;
+- clearance, the nearest obstacle measured by a ring of level rays;
+- the closest approach to a person, and the time spent in their personal space;
+- angular roughness, a measure of smoothness.
+
+```rust,ignore
+let mut watch = NavMonitor::new(&model, robot.base, goal, 0.05, 0.12).with_people(&people);
+while !watch.update(&model, &mut data) && data.time < 120.0 { /* drive, step */ }
+let r = watch.result();
+println!("SPL {:.2}, {} collisions, clearance {:.2} m", r.spl, r.collisions, r.min_clearance);
+```
+
+## Scoring SLAM
 
 SLAM output is scored against the truth the way the community scores it. These match
 what the `evo` tool computes:
@@ -248,6 +290,8 @@ out/map.yaml, out/map.pgm      ground-truth map
 out/truth.tum, out/odom.tum    trajectories
 out/scans/000000.pcd ...       every scan
 out/imu.csv                    every IMU reading
+out/gnss.csv                   every GNSS fix
+out/rgb, depth, seg/           camera frames (--camera)
 ```
 
 ## What Gazebo has that this does not (yet)
@@ -258,7 +302,8 @@ out/imu.csv                    every IMU reading
 - **Multi-echo returns** and retro-reflectors: one Lambertian return per beam.
 - **Camera effects**: reflections, transparency, textures, motion blur and lens flare.
   Surfaces are matte and coloured by their geom.
-- **Moving people** (Gazebo's actors). Mocap bodies can be moved by hand meanwhile.
+- **Skinned, animated people.** Here they are capsules with swinging legs, and they
+  walk through other people and do not avoid the robot.
 - **SDF worlds.** Worlds come from MJCF, URDF, code or maps.
 - **The robot's other links.** Beams pass through the body the lidar is mounted on
   (`Lidar::exclude` chooses which) but can hit the robot's other links, as on a real

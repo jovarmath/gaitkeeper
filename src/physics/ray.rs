@@ -84,10 +84,15 @@ enum What {
 impl Scene {
     /// Everything at `data`'s positions (after `forward`), except body `exclude`'s shapes.
     pub fn new(model: &Model, data: &Data, exclude: Option<usize>) -> Self {
+        Self::excluding(model, data, exclude.as_slice())
+    }
+
+    /// Everything except these bodies' shapes (a whole robot, say).
+    pub fn excluding(model: &Model, data: &Data, exclude: &[usize]) -> Self {
         let mut items = Vec::new();
         let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
         if let Some(g) = model.ground
-            && exclude != Some(crate::WORLD)
+            && !exclude.contains(&crate::WORLD)
         {
             items.push(Item {
                 what: What::Shape(RayShape::Plane { half: [0.0; 2] }),
@@ -101,7 +106,7 @@ impl Scene {
         let sp = &model.spheres;
         for s in 0..sp.body.len() {
             let b = sp.body[s];
-            if !sp.used_by[s].constraint() || exclude == Some(b) {
+            if !sp.used_by[s].constraint() || exclude.contains(&b) {
                 continue;
             }
             items.push(Item {
@@ -116,7 +121,7 @@ impl Scene {
         let gm = &model.geoms;
         for g in 0..gm.body.len() {
             let b = gm.body[g];
-            if !gm.used_by[g].constraint() || exclude == Some(b) {
+            if !gm.used_by[g].constraint() || exclude.contains(&b) {
                 continue;
             }
             let (what, rbound) = match gm.shape[g] {

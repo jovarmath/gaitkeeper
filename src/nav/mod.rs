@@ -6,13 +6,16 @@
 //! - `gnss`: GNSS (Gazebo's NavSat) on a geodetic origin, with a sky that buildings block.
 //! - `drive`: a differential-drive robot, Gazebo's `DiffDrive` controller, wheel
 //!   odometry, an IMU.
+//! - `actors`: people walking routes, with legs a lidar sees step.
 //! - `map`: occupancy grids (ROS's), worlds from maps and mazes, ground-truth maps, map
 //!   scores, A* paths.
+//! - `scenario`: navigation scores (success, SPL, collisions, clearance, people).
 //! - `trajectory`: ATE and RPE (as `evo`), TUM and KITTI trajectory files.
 //! - `export`: point clouds as PCD, KITTI `.bin` and PLY.
 //!
 //! Every sensor here reads the robot where it is at `data.time`: call them after `step`.
 
+pub mod actors;
 pub mod camera;
 pub mod drive;
 pub mod export;
@@ -20,6 +23,7 @@ pub mod gnss;
 pub mod lidar;
 pub mod map;
 pub mod noise;
+pub mod scenario;
 pub mod trajectory;
 
 use crate::math::{Quat, Vec3};
