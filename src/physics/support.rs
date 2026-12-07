@@ -22,7 +22,15 @@ pub fn mul_mass(model: &Model, data: &Data, v: &[f64]) -> Vec<f64> {
 
 /// **Coming soon.** Add the generalized force of a world force and torque applied at
 /// `point` on `body` into `qfrc` (`mj_applyFT`).
-pub fn apply_ft(model: &Model, data: &Data, force: Vec3, torque: Vec3, point: Vec3, body: usize, qfrc: &mut [f64]) {
+pub fn apply_ft(
+    model: &Model,
+    data: &Data,
+    force: Vec3,
+    torque: Vec3,
+    point: Vec3,
+    body: usize,
+    qfrc: &mut [f64],
+) {
     let _ = (model, data, force, torque, point, body, qfrc);
     crate::planned::not_yet("apply_ft")
 }
@@ -42,7 +50,13 @@ pub fn object_acceleration(model: &Model, data: &Data, frame: Frame, local: bool
 
 /// **Coming soon.** Signed distance between two geoms up to `cutoff`, and the closest
 /// points (`mj_geomDistance`).
-pub fn geom_distance(model: &Model, data: &Data, geom1: usize, geom2: usize, cutoff: f64) -> (f64, [Vec3; 2]) {
+pub fn geom_distance(
+    model: &Model,
+    data: &Data,
+    geom1: usize,
+    geom2: usize,
+    cutoff: f64,
+) -> (f64, [Vec3; 2]) {
     let _ = (model, data, geom1, geom2, cutoff);
     crate::planned::not_yet("geom_distance")
 }
@@ -125,7 +139,14 @@ pub fn compare_fwd_inv(model: &Model, data: &mut Data) -> [f64; 2] {
 
 /// **Coming soon.** Many rays from one point at once, sharing the scene (`mj_multiRay`):
 /// `(distance, geom)` per direction, `None` where nothing is hit within `cutoff`.
-pub fn multi_ray(model: &Model, data: &Data, origin: Vec3, dirs: &[Vec3], exclude_body: Option<usize>, cutoff: f64) -> Vec<Option<(f64, usize)>> {
+pub fn multi_ray(
+    model: &Model,
+    data: &Data,
+    origin: Vec3,
+    dirs: &[Vec3],
+    exclude_body: Option<usize>,
+    cutoff: f64,
+) -> Vec<Option<(f64, usize)>> {
     let _ = (model, data, origin, dirs, exclude_body, cutoff);
     crate::planned::not_yet("multi_ray")
 }

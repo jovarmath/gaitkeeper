@@ -147,11 +147,17 @@ pub enum SensorKind {
     /// **Coming soon.** Where a site appears in a camera's image, in pixels (MuJoCo's
     /// `camprojection`). 2 numbers.
     #[cfg(feature = "planned")]
-    CamProjection { site: usize, camera: usize },
+    CamProjection {
+        site: usize,
+        camera: usize,
+    },
     /// **Coming soon.** 1 if a frame's origin is inside a site's volume, else 0 (MuJoCo's
     /// `insidesite`). 1 number.
     #[cfg(feature = "planned")]
-    InsideSite { frame: Frame, site: usize },
+    InsideSite {
+        frame: Frame,
+        site: usize,
+    },
     /// **Coming soon.** Signed distance between two geoms (or the closest of two bodies'),
     /// up to `cutoff` (MuJoCo's `geomdist`). 1 number.
     #[cfg(feature = "planned")]
@@ -169,13 +175,21 @@ pub enum SensorKind {
     /// **Coming soon.** A tactile skin: contact pressure at the vertices of a mesh on a geom
     /// (MuJoCo's `tactile`).
     #[cfg(feature = "planned")]
-    Tactile { geom: usize, mesh: usize },
+    Tactile {
+        geom: usize,
+        mesh: usize,
+    },
     /// **Coming soon.** A reading written by a plugin (`physics::plugin`). `dim` numbers.
     #[cfg(feature = "planned")]
-    Plugin { plugin: usize, dim: usize },
+    Plugin {
+        plugin: usize,
+        dim: usize,
+    },
     /// **Coming soon.** A reading written by your code (MuJoCo's `user` sensor). `dim` numbers.
     #[cfg(feature = "planned")]
-    User { dim: usize },
+    User {
+        dim: usize,
+    },
 }
 
 /// **Coming soon.** What a distance sensor measures between: geoms or bodies (their

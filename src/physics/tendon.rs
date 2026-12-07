@@ -867,4 +867,3 @@ mod tests {
         assert!((d.ten_length[t] - 0.2).abs() < 0.01, "{}", d.ten_length[t]);
     }
 }
-

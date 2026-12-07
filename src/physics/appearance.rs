@@ -11,9 +11,20 @@ pub enum TextureSource {
     /// An image file (PNG, or six for a cube).
     File(String),
     /// MuJoCo's built-in patterns.
-    Checker { rgb1: [f32; 3], rgb2: [f32; 3], size: [u32; 2] },
-    Gradient { rgb1: [f32; 3], rgb2: [f32; 3], size: [u32; 2] },
-    Flat { rgb1: [f32; 3], size: [u32; 2] },
+    Checker {
+        rgb1: [f32; 3],
+        rgb2: [f32; 3],
+        size: [u32; 2],
+    },
+    Gradient {
+        rgb1: [f32; 3],
+        rgb2: [f32; 3],
+        size: [u32; 2],
+    },
+    Flat {
+        rgb1: [f32; 3],
+        size: [u32; 2],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +70,13 @@ impl Model {
         crate::planned::not_yet("Model::add_material")
     }
     /// **Coming soon.** A skin: `vertices` and `faces`, each vertex moved by bones.
-    pub fn add_skin(&mut self, name: &str, vertices: Vec<[f32; 3]>, faces: Vec<[u32; 3]>, bones: Vec<Bone>) -> usize {
+    pub fn add_skin(
+        &mut self,
+        name: &str,
+        vertices: Vec<[f32; 3]>,
+        faces: Vec<[u32; 3]>,
+        bones: Vec<Bone>,
+    ) -> usize {
         let _ = (name, vertices, faces, bones);
         crate::planned::not_yet("Model::add_skin")
     }

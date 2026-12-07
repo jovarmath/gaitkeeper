@@ -10,8 +10,25 @@ use crate::physics::model::Model;
 /// Shapes a scene can hold (MuJoCo's `mjtGeom`, decorations included).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneShape {
-    Plane, HField, Sphere, Capsule, Ellipsoid, Cylinder, Box, Mesh(usize), Sdf(usize),
-    Arrow, Arrow1, Arrow2, Line, LineBox, Flex(usize), Skin(usize), Label, Triangle, Disc,
+    Plane,
+    HField,
+    Sphere,
+    Capsule,
+    Ellipsoid,
+    Cylinder,
+    Box,
+    Mesh(usize),
+    Sdf(usize),
+    Arrow,
+    Arrow1,
+    Arrow2,
+    Line,
+    LineBox,
+    Flex(usize),
+    Skin(usize),
+    Label,
+    Triangle,
+    Disc,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +73,13 @@ pub fn build_scene(model: &Model, data: &Data, opts: &SceneOptions) -> Vec<Scene
 
 /// **Coming soon.** Which body a ray from `origin` along `dir` hits first in the drawn
 /// scene, and where (MuJoCo's `mjv_select`).
-pub fn select(model: &Model, data: &Data, opts: &SceneOptions, origin: [f64; 3], dir: [f64; 3]) -> Option<(usize, [f64; 3])> {
+pub fn select(
+    model: &Model,
+    data: &Data,
+    opts: &SceneOptions,
+    origin: [f64; 3],
+    dir: [f64; 3],
+) -> Option<(usize, [f64; 3])> {
     let _ = (model, data, opts, origin, dir);
     crate::planned::not_yet("select")
 }

@@ -23,8 +23,21 @@ pub enum Warning {
 /// Pipeline stages MuJoCo times (`mjtTimer`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Timer {
-    Step, Forward, Inverse, Position, Velocity, Actuation, Constraint, Advance,
-    Kinematics, Inertia, Collision, MakeConstraint, Project, Broadphase, Narrowphase,
+    Step,
+    Forward,
+    Inverse,
+    Position,
+    Velocity,
+    Actuation,
+    Constraint,
+    Advance,
+    Kinematics,
+    Inertia,
+    Collision,
+    MakeConstraint,
+    Project,
+    Broadphase,
+    Narrowphase,
 }
 
 /// **Coming soon.** How often each warning happened, and the step of its last time.

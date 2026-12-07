@@ -19,7 +19,11 @@ impl Model {
         crate::planned::not_yet("Model::add_text")
     }
     /// **Coming soon.** A named list of (object kind, object index, number) (`<tuple>`).
-    pub fn add_tuple(&mut self, name: &str, items: Vec<(crate::io::spec::ObjectKind, usize, f64)>) -> usize {
+    pub fn add_tuple(
+        &mut self,
+        name: &str,
+        items: Vec<(crate::io::spec::ObjectKind, usize, f64)>,
+    ) -> usize {
         let _ = (name, items);
         crate::planned::not_yet("Model::add_tuple")
     }

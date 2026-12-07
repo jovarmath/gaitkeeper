@@ -32,23 +32,59 @@ impl StateSpec {
     /// What evolves by itself: time, qpos, qvel, act, history, plugin and plastic state
     /// (MuJoCo's `mjSTATE_FULLPHYSICS`).
     pub const PHYSICS: Self = Self {
-        time: true, qpos: true, qvel: true, act: true, history: true, warmstart: false,
-        ctrl: false, qfrc_applied: false, xfrc_applied: false, eq_active: false,
-        mocap_pos: false, mocap_quat: false, userdata: false, plugin: true, plastic: true,
+        time: true,
+        qpos: true,
+        qvel: true,
+        act: true,
+        history: true,
+        warmstart: false,
+        ctrl: false,
+        qfrc_applied: false,
+        xfrc_applied: false,
+        eq_active: false,
+        mocap_pos: false,
+        mocap_quat: false,
+        userdata: false,
+        plugin: true,
+        plastic: true,
     };
     /// What you set: controls, applied forces, active equalities, mocap poses, user data
     /// (MuJoCo's `mjSTATE_USER`).
     pub const INPUTS: Self = Self {
-        time: false, qpos: false, qvel: false, act: false, history: false, warmstart: false,
-        ctrl: true, qfrc_applied: true, xfrc_applied: true, eq_active: true,
-        mocap_pos: true, mocap_quat: true, userdata: true, plugin: false, plastic: false,
+        time: false,
+        qpos: false,
+        qvel: false,
+        act: false,
+        history: false,
+        warmstart: false,
+        ctrl: true,
+        qfrc_applied: true,
+        xfrc_applied: true,
+        eq_active: true,
+        mocap_pos: true,
+        mocap_quat: true,
+        userdata: true,
+        plugin: false,
+        plastic: false,
     };
     /// Everything `step` reads: the result of a step from it is exactly reproducible
     /// (MuJoCo's `mjSTATE_INTEGRATION`).
     pub const INTEGRATION: Self = Self {
-        time: true, qpos: true, qvel: true, act: true, history: true, warmstart: true,
-        ctrl: true, qfrc_applied: true, xfrc_applied: true, eq_active: true,
-        mocap_pos: true, mocap_quat: true, userdata: true, plugin: true, plastic: true,
+        time: true,
+        qpos: true,
+        qvel: true,
+        act: true,
+        history: true,
+        warmstart: true,
+        ctrl: true,
+        qfrc_applied: true,
+        xfrc_applied: true,
+        eq_active: true,
+        mocap_pos: true,
+        mocap_quat: true,
+        userdata: true,
+        plugin: true,
+        plastic: true,
     };
 }
 

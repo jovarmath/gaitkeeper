@@ -141,7 +141,13 @@ pub struct Intrinsics {
 /// distance along its ray (not along the axis), as MuJoCo 4's camera outputs `normal` and
 /// `dist`.
 #[cfg(feature = "planned")]
-pub fn normal_image(model: &Model, data: &Data, cam: usize, width: usize, height: usize) -> (Vec<[f32; 3]>, Vec<f32>) {
+pub fn normal_image(
+    model: &Model,
+    data: &Data,
+    cam: usize,
+    width: usize,
+    height: usize,
+) -> (Vec<[f32; 3]>, Vec<f32>) {
     let _ = (model, data, cam, width, height);
     crate::planned::not_yet("normal_image")
 }

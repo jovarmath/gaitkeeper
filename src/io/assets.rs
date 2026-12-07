@@ -33,7 +33,11 @@ impl Assets {
 }
 
 /// **Coming soon.** Load MJCF whose referenced files come from `assets` (then disk).
-pub fn load_mjcf_with_assets(xml: &str, assets: &Assets, opts: &MjcfOptions) -> Result<Mjcf, String> {
+pub fn load_mjcf_with_assets(
+    xml: &str,
+    assets: &Assets,
+    opts: &MjcfOptions,
+) -> Result<Mjcf, String> {
     let _ = (xml, assets, opts);
     crate::planned::not_yet("load_mjcf_with_assets")
 }

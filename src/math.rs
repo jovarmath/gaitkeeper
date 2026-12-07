@@ -269,7 +269,12 @@ pub fn sym_eigen(mut a: [[f64; 3]; 3]) -> (Vec3, [[f64; 3]; 3]) {
 /// box-constrained iLQR and MPC. `H` is `n × n` row-major. Returns `x` and the rank of the
 /// free subspace, or `None` if `H` is not positive definite there.
 #[cfg(feature = "planned")]
-pub fn box_qp(h: &[f64], g: &[f64], lower: Option<&[f64]>, upper: Option<&[f64]>) -> Option<(Vec<f64>, usize)> {
+pub fn box_qp(
+    h: &[f64],
+    g: &[f64],
+    lower: Option<&[f64]>,
+    upper: Option<&[f64]>,
+) -> Option<(Vec<f64>, usize)> {
     let _ = (h, g, lower, upper);
     crate::planned::not_yet("box_qp")
 }
@@ -370,4 +375,3 @@ mod tests {
         assert!(r.iter().zip(col0).all(|(a, b)| (a - b).abs() < 1e-10));
     }
 }
-

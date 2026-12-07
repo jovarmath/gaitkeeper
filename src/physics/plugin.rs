@@ -46,11 +46,25 @@ pub trait Plugin: Send + Sync {
     /// velocities are known.
     fn passive(&self, _model: &Model, _data: &Data, _state: &[f64], _qfrc: &mut [f64]) {}
     /// The force of actuator `actuator`, for actuators that name this plugin.
-    fn actuator_force(&self, _model: &Model, _data: &Data, _state: &[f64], _actuator: usize) -> f64 {
+    fn actuator_force(
+        &self,
+        _model: &Model,
+        _data: &Data,
+        _state: &[f64],
+        _actuator: usize,
+    ) -> f64 {
         0.0
     }
     /// Write sensor `sensor`'s reading, for sensors that name this plugin.
-    fn sensor(&self, _model: &Model, _data: &Data, _state: &[f64], _sensor: usize, _out: &mut [f64]) {}
+    fn sensor(
+        &self,
+        _model: &Model,
+        _data: &Data,
+        _state: &[f64],
+        _sensor: usize,
+        _out: &mut [f64],
+    ) {
+    }
     /// Move the state on by one step (after the integrator).
     fn advance(&self, _model: &Model, _data: &Data, _state: &mut [f64]) {}
     /// Set controls inside the step (MuJoCo's `mjcb_control`), after positions and
@@ -68,7 +82,12 @@ pub trait Plugin: Send + Sync {
         0.0
     }
     /// Reject contacts before they are solved (MuJoCo's `mjcb_contactfilter`): false drops it.
-    fn contact_filter(&self, _model: &Model, _data: &Data, _contact: &crate::collision::Contact) -> bool {
+    fn contact_filter(
+        &self,
+        _model: &Model,
+        _data: &Data,
+        _contact: &crate::collision::Contact,
+    ) -> bool {
         true
     }
 }
@@ -99,7 +118,12 @@ pub trait Sdf: Send + Sync {
 #[derive(Default)]
 pub struct PluginRegistry {
     #[allow(clippy::type_complexity)]
-    makers: Vec<(String, Box<dyn Fn(&[(String, String)]) -> Result<std::sync::Arc<dyn Plugin>, String> + Send + Sync>)>,
+    makers: Vec<(
+        String,
+        Box<
+            dyn Fn(&[(String, String)]) -> Result<std::sync::Arc<dyn Plugin>, String> + Send + Sync,
+        >,
+    )>,
 }
 
 impl PluginRegistry {
@@ -107,7 +131,10 @@ impl PluginRegistry {
     pub fn register(
         &mut self,
         name: &str,
-        make: impl Fn(&[(String, String)]) -> Result<std::sync::Arc<dyn Plugin>, String> + Send + Sync + 'static,
+        make: impl Fn(&[(String, String)]) -> Result<std::sync::Arc<dyn Plugin>, String>
+        + Send
+        + Sync
+        + 'static,
     ) {
         let _ = (name, make, &self.makers);
         crate::planned::not_yet("PluginRegistry::register")

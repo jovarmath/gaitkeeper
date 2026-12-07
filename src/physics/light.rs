@@ -38,10 +38,18 @@ pub struct Light {
 impl Default for Light {
     fn default() -> Self {
         Self {
-            kind: LightKind::Spot, pos: [0.0, 0.0, 0.0], dir: [0.0, 0.0, -1.0],
-            diffuse: [0.7; 3], specular: [0.3; 3], ambient: [0.0; 3],
-            attenuation: [1.0, 0.0, 0.0], cutoff: 45.0, exponent: 10.0,
-            cast_shadow: true, range: 0.0, intensity: 0.0,
+            kind: LightKind::Spot,
+            pos: [0.0, 0.0, 0.0],
+            dir: [0.0, 0.0, -1.0],
+            diffuse: [0.7; 3],
+            specular: [0.3; 3],
+            ambient: [0.0; 3],
+            attenuation: [1.0, 0.0, 0.0],
+            cutoff: 45.0,
+            exponent: 10.0,
+            cast_shadow: true,
+            range: 0.0,
+            intensity: 0.0,
         }
     }
 }

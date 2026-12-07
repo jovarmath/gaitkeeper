@@ -33,9 +33,31 @@ use crate::physics::model::Model;
 /// Kinds of things in a model (MuJoCo's `mjtObj`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
-    Body, Frame, Joint, Geom, Site, Camera, Light, Flex, Mesh, Skin, HField, Texture,
-    Material, Pair, Exclude, Equality, Tendon, Actuator, Sensor, Numeric, Text, Tuple, Key,
-    Plugin, Default,
+    Body,
+    Frame,
+    Joint,
+    Geom,
+    Site,
+    Camera,
+    Light,
+    Flex,
+    Mesh,
+    Skin,
+    HField,
+    Texture,
+    Material,
+    Pair,
+    Exclude,
+    Equality,
+    Tendon,
+    Actuator,
+    Sensor,
+    Numeric,
+    Text,
+    Tuple,
+    Key,
+    Plugin,
+    Default,
 }
 
 /// One element of a spec.
@@ -49,16 +71,46 @@ pub struct Element {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ActuatorPreset {
     Motor,
-    Position { kp: f64, kv: f64, dampratio: Option<f64>, timeconst: f64 },
-    IntVelocity { kp: f64, kv: f64 },
-    Velocity { kv: f64 },
-    Damper { kv: f64 },
-    Cylinder { timeconst: f64, bias: [f64; 3], area: f64 },
-    Muscle { timeconst: [f64; 2], range: [f64; 2], force: f64, scale: f64 },
-    Adhesion { gain: f64 },
+    Position {
+        kp: f64,
+        kv: f64,
+        dampratio: Option<f64>,
+        timeconst: f64,
+    },
+    IntVelocity {
+        kp: f64,
+        kv: f64,
+    },
+    Velocity {
+        kv: f64,
+    },
+    Damper {
+        kv: f64,
+    },
+    Cylinder {
+        timeconst: f64,
+        bias: [f64; 3],
+        area: f64,
+    },
+    Muscle {
+        timeconst: [f64; 2],
+        range: [f64; 2],
+        force: f64,
+        scale: f64,
+    },
+    Adhesion {
+        gain: f64,
+    },
     DcMotor,
-    Pid { kp: f64, ki: f64, kd: f64 },
-    Orientation { kp: f64, kv: f64 },
+    Pid {
+        kp: f64,
+        ki: f64,
+        kd: f64,
+    },
+    Orientation {
+        kp: f64,
+        kv: f64,
+    },
 }
 
 /// An editable model.
@@ -105,7 +157,12 @@ impl Spec {
     /// **Coming soon.** Any other element: joints, geoms, sites, cameras, lights and frames
     /// under a body; actuators, sensors, tendons, equalities, pairs, excludes, assets,
     /// custom data, keyframes and defaults at the top (pass `world()`).
-    pub fn add(&mut self, parent: Element, kind: ObjectKind, name: &str) -> Result<Element, String> {
+    pub fn add(
+        &mut self,
+        parent: Element,
+        kind: ObjectKind,
+        name: &str,
+    ) -> Result<Element, String> {
         crate::planned::not_yet("Spec::add")
     }
     /// **Coming soon.** Set an attribute by its MJCF name and text (`mjs_set*`).
@@ -178,7 +235,12 @@ impl Spec {
     }
     /// **Coming soon.** Simulation options (`<option>`, `<size>`, `<visual>`,
     /// `<statistic>`) by section and attribute name.
-    pub fn set_option(&mut self, section: &str, attribute: &str, value: &str) -> Result<(), String> {
+    pub fn set_option(
+        &mut self,
+        section: &str,
+        attribute: &str,
+        value: &str,
+    ) -> Result<(), String> {
         crate::planned::not_yet("Spec::set_option")
     }
 }
