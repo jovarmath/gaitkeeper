@@ -127,93 +127,23 @@ pub fn solve(
     if blocks.is_empty() {
         return jt_force(rows);
     }
-    // Half of M⁻¹: with M = (I+L)ᵀ D (I+L) (`factor_mass_matrix`), M⁻¹ = Bᵀ D⁻¹ B for
-    // B = (I+L)⁻ᵀ. So with Z_r = D^-½ B J_rᵀ, A[r][s] = Z_r · Z_s, and for the
-    // acceleration a0 + M⁻¹ Jᵀ f the residual of row r is J_r a0 − aref_r + Z_r · u,
-    // u = Σ Z_s f_s. B only carries a DOF's value up to its ancestors, so Z_r lives on
-    // the row's DOFs and their ancestors: a chain, not a tree.
-    let qld = &data.qld;
-    let mut z_of: Vec<(usize, usize)> = vec![(0, 0); n];
-    let (mut z_dof, mut z_val): (Vec<usize>, Vec<f64>) = (Vec::new(), Vec::new());
-    let mut x = vec![0.0; nv];
-    let mut mark = vec![false; nv];
     let mut c0 = vec![0.0; n];
-    let mut add_z = |r: usize, z_of: &mut Vec<(usize, usize)>| {
-        let (cols, vals) = rows.jac_row(r);
-        c0[r] = rows.jac_dot(r, a0) - rows.aref[r];
-        let start = z_dof.len();
-        for &c in cols {
-            let mut d = Some(c);
-            while let Some(dd) = d {
-                if mark[dd] {
-                    break;
-                }
-                mark[dd] = true;
-                z_dof.push(dd);
-                d = model.dof_parent[dd];
-            }
-        }
-        let dofs = &mut z_dof[start..];
-        dofs.sort_unstable();
-        for (&c, &v) in cols.iter().zip(vals) {
-            x[c] = v;
-        }
-        for &i in dofs.iter().rev() {
-            if x[i] != 0.0 {
-                let mut j = model.dof_parent[i];
-                while let Some(jj) = j {
-                    x[jj] -= qld[i * nv + jj] * x[i];
-                    j = model.dof_parent[jj];
-                }
-            }
-        }
-        for &d in dofs.iter() {
-            z_val.push(x[d] / qld[d * nv + d].sqrt());
-            x[d] = 0.0;
-            mark[d] = false;
-        }
-        z_of[r] = (start, z_dof.len());
-    };
+    let mut which = Vec::new();
     for b in &blocks {
         match *b {
-            Block::Scalar(r) => add_z(r, &mut z_of),
-            Block::Pair(r) => {
-                add_z(r, &mut z_of);
-                add_z(r + 1, &mut z_of);
-            }
-            Block::Ellipse { start, dim } => {
-                for r in start + 1..start + dim {
-                    add_z(r, &mut z_of);
-                }
-            }
+            Block::Scalar(r) => which.push(r),
+            Block::Pair(r) => which.extend([r, r + 1]),
+            Block::Ellipse { start, dim } => which.extend(start + 1..start + dim),
         }
     }
-    let zrow = |r: usize| {
-        let (a, b) = z_of[r];
-        (&z_dof[a..b], &z_val[a..b])
-    };
-    // Sparse dot of Z_r with a dense vector, and of two Z rows (sorted DOFs).
-    let z_dot = |r: usize, u: &[f64]| {
-        let (d, v) = zrow(r);
-        d.iter().zip(v).map(|(&k, x)| x * u[k]).sum::<f64>()
-    };
-    let a_entry = |r: usize, s: usize| {
-        let ((da, va), (db, vb)) = (zrow(r), zrow(s));
-        let (mut i, mut j, mut sum) = (0, 0, 0.0);
-        while i < da.len() && j < db.len() {
-            match da[i].cmp(&db[j]) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    sum += va[i] * vb[j];
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        sum
-    };
+    for &r in &which {
+        c0[r] = rows.jac_dot(r, a0) - rows.aref[r];
+    }
+    let z = HalfInverse::new(model, data, rows, which);
+    let z_dot = |r: usize, u: &[f64]| z.dot(r, u);
+    let a_entry = |r: usize, s: usize| z.entry(r, s);
     // u = D^-½ B Jᵀ f
+    let qld = &data.qld;
     let mut u = jt_force(rows);
     for i in (0..nv).rev() {
         if u[i] != 0.0 {
@@ -358,6 +288,7 @@ pub fn solve(
                             let mut v = [0.0; 5];
                             let active = match dim {
                                 3 => qcqp2(&mut v, ac, &bc, &mu, normal),
+                                4 => qcqp3(&mut v, ac, &bc, &mu, normal),
                                 _ => qcqp(&mut v[..m], ac, &bc, &mu, normal),
                             };
                             if active {
@@ -372,7 +303,7 @@ pub fn solve(
                 for j in 0..m {
                     let d = force[r0 + j] - old[j];
                     if d != 0.0 {
-                        let (zd, zv) = zrow(r0 + j);
+                        let (zd, zv) = z.row(r0 + j);
                         for (&q, v) in zd.iter().zip(zv) {
                             u[q] += d * v;
                         }
@@ -386,6 +317,101 @@ pub fn solve(
     }
     rows.force = force;
     jt_force(rows)
+}
+
+/// Rows of `D^-½ B Jᵀ`, the half of `M⁻¹` with `A = J M⁻¹ Jᵀ = Z Zᵀ`: with
+/// `M = (I+L)ᵀ D (I+L)` (`factor_mass_matrix`, in `data.qld`), `M⁻¹ = Bᵀ D⁻¹ B` for
+/// `B = (I+L)⁻ᵀ`. `B` only carries a DOF's value up to its ancestors, so `Z_r` lives on the
+/// row's DOFs and their ancestors: a chain, not a tree. Sparse, DOFs sorted.
+pub(crate) struct HalfInverse {
+    of: Vec<(usize, usize)>,
+    dof: Vec<usize>,
+    val: Vec<f64>,
+}
+
+impl HalfInverse {
+    /// `Z_r` for the rows `which` (others are left empty).
+    pub(crate) fn new(
+        model: &Model,
+        data: &Data,
+        rows: &Rows,
+        which: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let nv = model.nv();
+        let qld = &data.qld;
+        let mut z = Self {
+            of: vec![(0, 0); rows.len()],
+            dof: Vec::new(),
+            val: Vec::new(),
+        };
+        let mut x = vec![0.0; nv];
+        let mut mark = vec![false; nv];
+        for r in which {
+            let (cols, vals) = rows.jac_row(r);
+            let start = z.dof.len();
+            for &c in cols {
+                let mut d = Some(c);
+                while let Some(dd) = d {
+                    if mark[dd] {
+                        break;
+                    }
+                    mark[dd] = true;
+                    z.dof.push(dd);
+                    d = model.dof_parent[dd];
+                }
+            }
+            let dofs = &mut z.dof[start..];
+            dofs.sort_unstable();
+            for (&c, &v) in cols.iter().zip(vals) {
+                x[c] = v;
+            }
+            for &i in dofs.iter().rev() {
+                if x[i] != 0.0 {
+                    let mut j = model.dof_parent[i];
+                    while let Some(jj) = j {
+                        x[jj] -= qld[i * nv + jj] * x[i];
+                        j = model.dof_parent[jj];
+                    }
+                }
+            }
+            for &d in dofs.iter() {
+                z.val.push(x[d] / qld[d * nv + d].sqrt());
+                x[d] = 0.0;
+                mark[d] = false;
+            }
+            z.of[r] = (start, z.dof.len());
+        }
+        z
+    }
+
+    pub(crate) fn row(&self, r: usize) -> (&[usize], &[f64]) {
+        let (a, b) = self.of[r];
+        (&self.dof[a..b], &self.val[a..b])
+    }
+
+    /// `Z_r · u`.
+    pub(crate) fn dot(&self, r: usize, u: &[f64]) -> f64 {
+        let (d, v) = self.row(r);
+        d.iter().zip(v).map(|(&k, x)| x * u[k]).sum()
+    }
+
+    /// `A[r][s] = Z_r · Z_s`.
+    pub(crate) fn entry(&self, r: usize, s: usize) -> f64 {
+        let ((da, va), (db, vb)) = (self.row(r), self.row(s));
+        let (mut i, mut j, mut sum) = (0, 0, 0.0);
+        while i < da.len() && j < db.len() {
+            match da[i].cmp(&db[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    sum += va[i] * vb[j];
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        sum
+    }
 }
 
 /// `½ δᵀ A δ + δ · res` for `δ = f − old`; a rise (beyond 1e-10) is undone and counts 0.
@@ -409,7 +435,7 @@ fn cost_change(a: &[f64], f: &mut [f64], old: &[f64], res: &[f64]) -> f64 {
 }
 
 /// Scale `v` onto the ellipse `Σ (v_j / μ_j)² = r²`.
-fn project_ellipsoid(v: &mut [f64], r: f64, mu: &[f64; 5]) {
+pub(crate) fn project_ellipsoid(v: &mut [f64], r: f64, mu: &[f64; 5]) {
     let s: f64 = v.iter().zip(mu).map(|(x, m)| x * x / (m * m)).sum();
     let scl = (r * r / s.max(MINVAL)).sqrt();
     for x in v {
@@ -420,7 +446,7 @@ fn project_ellipsoid(v: &mut [f64], r: f64, mu: &[f64; 5]) {
 /// `min ½ xᵀAx + xᵀb` subject to `Σ (x_j/d_j)² ≤ r²`, in two dimensions (MuJoCo's
 /// `mju_QCQP2`): Newton on the multiplier `λ` of `(A + λ) x = −b`. True if the
 /// constraint is active.
-fn qcqp2(res: &mut [f64], a: &[f64], b: &[f64], d: &[f64; 5], r: f64) -> bool {
+pub(crate) fn qcqp2(res: &mut [f64], a: &[f64], b: &[f64], d: &[f64; 5], r: f64) -> bool {
     let (b1, b2) = (b[0] * d[0], b[1] * d[1]);
     let a11 = a[0] * d[0] * d[0];
     let a22 = a[3] * d[1] * d[1];
@@ -453,9 +479,59 @@ fn qcqp2(res: &mut [f64], a: &[f64], b: &[f64], d: &[f64; 5], r: f64) -> bool {
     la != 0.0
 }
 
+/// As `qcqp2`, in three dimensions, with the inverse in closed form (MuJoCo's `mju_QCQP3`).
+pub(crate) fn qcqp3(res: &mut [f64], a: &[f64], b: &[f64], d: &[f64; 5], r: f64) -> bool {
+    let (b1, b2, b3) = (b[0] * d[0], b[1] * d[1], b[2] * d[2]);
+    let a11 = a[0] * d[0] * d[0];
+    let a22 = a[4] * d[1] * d[1];
+    let a33 = a[8] * d[2] * d[2];
+    let a12 = a[1] * d[0] * d[1];
+    let a13 = a[2] * d[0] * d[2];
+    let a23 = a[5] * d[1] * d[2];
+    let (mut la, mut v1, mut v2, mut v3) = (0.0, 0.0, 0.0, 0.0);
+    for _ in 0..20 {
+        let mut p11 = (a22 + la) * (a33 + la) - a23 * a23;
+        let mut p22 = (a11 + la) * (a33 + la) - a13 * a13;
+        let mut p33 = (a11 + la) * (a22 + la) - a12 * a12;
+        let mut p12 = a13 * a23 - a12 * (a33 + la);
+        let mut p13 = a12 * a23 - a13 * (a22 + la);
+        let mut p23 = a12 * a13 - a23 * (a11 + la);
+        let det = (a11 + la) * p11 + a12 * p12 + a13 * p13;
+        if det < 1e-10 {
+            res[..3].fill(0.0);
+            return false;
+        }
+        let di = 1.0 / det;
+        p11 *= di;
+        p22 *= di;
+        p33 *= di;
+        p12 *= di;
+        p13 *= di;
+        p23 *= di;
+        v1 = -p11 * b1 - p12 * b2 - p13 * b3;
+        v2 = -p12 * b1 - p22 * b2 - p23 * b3;
+        v3 = -p13 * b1 - p23 * b2 - p33 * b3;
+        let val = v1 * v1 + v2 * v2 + v3 * v3 - r * r;
+        if val < 1e-10 {
+            break;
+        }
+        let deriv = -2.0 * (p11 * v1 * v1 + p22 * v2 * v2 + p33 * v3 * v3)
+            - 4.0 * (p12 * v1 * v2 + p13 * v1 * v3 + p23 * v2 * v3);
+        let delta = -val / deriv;
+        if delta < 1e-10 {
+            break;
+        }
+        la += delta;
+    }
+    res[0] = v1 * d[0];
+    res[1] = v2 * d[1];
+    res[2] = v3 * d[2];
+    la != 0.0
+}
+
 /// As `qcqp2`, in `res.len()` (up to 5) dimensions, with a Cholesky solve (MuJoCo's
 /// `mju_QCQP`).
-fn qcqp(res: &mut [f64], a: &[f64], b: &[f64], d: &[f64; 5], r: f64) -> bool {
+pub(crate) fn qcqp(res: &mut [f64], a: &[f64], b: &[f64], d: &[f64; 5], r: f64) -> bool {
     let n = res.len();
     let bs: Vec<f64> = (0..n).map(|i| b[i] * d[i]).collect();
     let mut asc = vec![0.0; n * n];

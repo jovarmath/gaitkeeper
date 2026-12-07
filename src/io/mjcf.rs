@@ -258,6 +258,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
         match o.attribute("solver") {
             None | Some("Newton") => {}
             Some("CG") => copts.method = crate::physics::constraint::Method::CG,
+            Some("PGS") => copts.method = crate::physics::constraint::Method::PGS,
             Some(s) => option_warnings.push(format!(
                 "solver {s} is not supported: using Newton (same solution, other iterations)"
             )),

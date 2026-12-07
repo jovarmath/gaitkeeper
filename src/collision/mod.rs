@@ -457,6 +457,22 @@ pub fn shape_contacts(model: &Model, data: &Data, out: &mut Vec<Contact>) {
             collide_shapes(model, data, a, b, p.margin, p.gap, Some(k), &mut pre, out);
         }
     }
+    // MuJoCo's order (it matters to PGS, which sweeps the constraints in order): by body
+    // pair (lower, higher body), its explicit pairs first, then the shapes in the order
+    // they were added (MJCF: geom order). A pair's own contacts keep theirs.
+    let order = |c: Collider| match c {
+        Collider::Ground => 0,
+        Collider::Sphere(s) => 1 + model.spheres.order[s],
+        Collider::Geom(g) => 1 + model.geoms.order[g],
+    };
+    out.sort_by_key(|c| {
+        let lo = usize::from(c.body[0] > c.body[1]);
+        let pair = (c.body[lo], c.body[1 - lo]);
+        match c.explicit {
+            Some(k) => (pair, 0, k, 0),
+            None => (pair, 1, order(c.pair[lo]), order(c.pair[1 - lo])),
+        }
+    });
 }
 
 /// The shape pairs that may collide, as far as the model alone decides (bodies, welds,

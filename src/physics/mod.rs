@@ -15,6 +15,7 @@ pub mod fluid;
 pub mod kinematics;
 pub mod model;
 pub mod noslip;
+pub mod pgs;
 pub mod ray;
 pub mod sensor;
 pub mod tendon;

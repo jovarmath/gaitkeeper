@@ -65,7 +65,7 @@ pub struct ConstraintOptions {
     /// Friction is this many times harder to violate than the normal direction (elliptic
     /// cones; 1 = equal). Large values stop feet from creeping.
     pub impratio: f64,
-    /// Newton iterations at most (usually 1–5 are needed).
+    /// Iterations at most (Newton usually needs 1–5, CG tens, PGS sweeps tens to hundreds).
     pub iterations: usize,
     /// Stop once a Newton step would improve the cost, or the gradient is, below this,
     /// relative to the mass matrix's trace (MuJoCo's `tolerance`). 0: run to convergence.
@@ -110,6 +110,9 @@ pub enum Method {
     /// Conjugate gradients preconditioned by `M`: cheap iterations, more of them. For
     /// many constraints on few DOFs.
     CG,
+    /// Projected Gauss-Seidel on the forces (`physics::pgs`): many cheap sweeps, one
+    /// constraint at a time.
+    PGS,
 }
 
 /// What a constraint row is.
@@ -1672,6 +1675,7 @@ const SPARSE_NV: usize = 60;
 /// Solve for the constraint forces: fills `rows.force` and `rows.iterations`, and returns
 /// the joint forces `Jᵀ f`. `a0` is the unconstrained acceleration, `M` is `data.qm`.
 ///
+/// `opts.method` picks the algorithm (PGS: see `physics::pgs`). Newton and CG:
 /// Newton's method on the convex cost (MuJoCo's `mj_solNewton`): starts from `warm` (the
 /// last step's acceleration) when that costs less than `a0`, and stops with MuJoCo's
 /// criteria at `opts.tolerance`: small improvement, gradient or Newton decrement, all
@@ -1684,6 +1688,9 @@ pub fn solve(
     warm: Option<&[f64]>,
     opts: &ConstraintOptions,
 ) -> Vec<f64> {
+    if opts.method == Method::PGS {
+        return crate::physics::pgs::solve(model, data, rows, a0, warm, opts);
+    }
     let sparse = model.nv() >= SPARSE_NV;
     solve_with(model, data, rows, a0, warm, opts, sparse)
 }
@@ -3114,6 +3121,17 @@ mod tests {
 
     #[test]
     fn cg_and_newton_find_the_same_forces_on_a_pile() {
+        same_forces_on_a_pile(Method::CG, 5000, 1e-5);
+    }
+
+    #[test]
+    fn pgs_and_newton_find_the_same_forces_on_a_pile() {
+        same_forces_on_a_pile(Method::PGS, 20000, 1e-7);
+    }
+
+    /// Run to convergence, `method` finds Newton's forces (to `tol`, relative), taking more
+    /// iterations.
+    fn same_forces_on_a_pile(method: Method, iterations: usize, tol: f64) {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/scenes/pile.xml");
         let m = crate::io::mjcf::load_mjcf_file(path, &Default::default())
             .unwrap()
@@ -3122,11 +3140,8 @@ mod tests {
             panic!()
         };
         opts.tolerance = 1e-14;
-        opts.iterations = 5000;
-        let cg = ConstraintOptions {
-            method: Method::CG,
-            ..opts
-        };
+        opts.iterations = iterations;
+        let other = ConstraintOptions { method, ..opts };
         let mut d = Data::new(&m);
         for k in 0..300 {
             step(&m, &mut d);
@@ -3137,7 +3152,7 @@ mod tests {
             let a0 = d.qacc_smooth.clone();
             let mut rows2 = rows.clone();
             let fnewton = solve(&m, &d, &mut rows, &a0, None, &opts);
-            let fcg = solve(&m, &d, &mut rows2, &a0, None, &cg);
+            let fcg = solve(&m, &d, &mut rows2, &a0, None, &other);
             let scale = fnewton.iter().fold(1.0f64, |s, x| s.max(x.abs()));
             let err = fcg
                 .iter()
@@ -3145,9 +3160,12 @@ mod tests {
                 .fold(0.0f64, |e, (a, b)| e.max((a - b).abs()));
             assert!(
                 rows2.iterations > rows.iterations,
-                "CG: more, cheaper iterations"
+                "{method:?}: more, cheaper iterations"
             );
-            assert!(err <= 1e-5 * scale, "step {k}: {err} (of {scale})");
+            assert!(
+                err <= tol * scale,
+                "{method:?}, step {k}: {err} (of {scale})"
+            );
         }
     }
 }

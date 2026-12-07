@@ -903,3 +903,12 @@ fn rays_hit_tilted_planes_as_mujoco() {
 fn cg_solver_matches_mujoco() {
     check_contact_until("cg_go2_floor", 1e-10, 100);
 }
+
+/// The PGS solver held to 20 sweeps: the Go2 on the floor, elliptic cones with impratio
+/// 100 (the same shuffle and momentum as MuJoCo, so the same unconverged forces).
+#[test]
+fn pgs_solver_matches_mujoco() {
+    check_contact("pgs_go2_floor", 1e-10);
+    check_contact("pgs_elliptic", 1e-10);
+    check_contact("pgs_pyramidal", 1e-10);
+}

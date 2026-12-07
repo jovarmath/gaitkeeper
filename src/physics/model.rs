@@ -223,6 +223,9 @@ pub struct Spheres {
     /// How the sphere touches things with the constraint solver (see `Surface`).
     pub surface: Vec<Surface>,
     pub used_by: Vec<UsedBy>,
+    /// When it was added, counting spheres and geoms together (from MJCF: MuJoCo's geom
+    /// order, which orders contacts).
+    pub order: Vec<usize>,
 }
 
 /// How contacts and joint limits push back.
@@ -571,6 +574,8 @@ pub struct Geoms {
     /// How it touches things with the constraint solver.
     pub surface: Vec<Surface>,
     pub used_by: Vec<UsedBy>,
+    /// When it was added, counting spheres and geoms together (see `Spheres::order`).
+    pub order: Vec<usize>,
 }
 
 /// What a visual looks like. Visuals are only drawn, never simulated.
@@ -1313,7 +1318,9 @@ impl Model {
         shape: GeomShape,
         rgba: [f32; 4],
     ) -> usize {
+        let order = self.spheres.body.len() + self.geoms.body.len();
         let g = &mut self.geoms;
+        g.order.push(order);
         g.body.push(body);
         g.pos.push(pos);
         g.quat.push(normalize(quat));
@@ -1468,6 +1475,8 @@ impl Model {
         self.spheres.radius.push(radius);
         self.spheres.surface.push(Surface::default());
         self.spheres.used_by.push(UsedBy::Both);
+        let order = self.spheres.body.len() + self.geoms.body.len() - 1;
+        self.spheres.order.push(order);
         self.spheres.body.len() - 1
     }
 
