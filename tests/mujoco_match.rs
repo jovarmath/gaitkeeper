@@ -987,3 +987,143 @@ fn cameras_match_mujoco() {
         "{render_off} of {rendered} rendered pixels differ"
     );
 }
+
+/// Jacobians (`scripts/jacobian_reference.py`): MuJoCo's `mj_jac`, `mj_jacBody`,
+/// `mj_jacBodyCom`, `mj_jacSubtreeCom`, `mj_jacPointAxis`, `mj_jacDot`, `mj_angmomMat`,
+/// `mj_jacSite`, `mj_jacGeom`, `mj_mulJacVec` and `mj_mulJacTVec`, at states along a
+/// trajectory: every joint kind, sites, mocap bodies, contacts.
+#[test]
+fn jacobians_match_mujoco() {
+    use gaitkeeper::physics::jacobian::*;
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    for name in ["features", "go2_floor", "ball_limits", "sensors", "mocap"] {
+        let model = load_mjcf_file(format!("{dir}{name}.xml"), &MjcfOptions::default())
+            .unwrap()
+            .model;
+        let refs: Value = serde_json::from_str(
+            &std::fs::read_to_string(format!("{dir}jacobian_{name}.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(model.nv(), refs["nv"].as_u64().unwrap() as usize);
+        assert_eq!(model.nbody(), refs["nbody"].as_u64().unwrap() as usize);
+        let mut data = Data::new(&model);
+        let mut worst = std::collections::BTreeMap::<&str, f64>::new();
+        let mut note = |what: &'static str, ours: &[f64], theirs: &Value| {
+            let e = rel_err(ours, &vec(theirs));
+            let w = worst.entry(what).or_insert(0.0);
+            *w = w.max(e);
+        };
+        let v3 = |v: &Value| {
+            let x = vec(v);
+            [x[0], x[1], x[2]]
+        };
+        for s in refs["samples"].as_array().unwrap() {
+            data.qpos.copy_from_slice(&vec(&s["qpos"]));
+            data.qvel.copy_from_slice(&vec(&s["qvel"]));
+            data.ctrl.copy_from_slice(&vec(&s["ctrl"]));
+            data.act.copy_from_slice(&vec(&s["act"]));
+            let (mp, mq) = (vec(&s["mocap_pos"]), vec(&s["mocap_quat"]));
+            for k in 0..data.mocap_pos.len() {
+                data.mocap_pos[k] = [mp[3 * k], mp[3 * k + 1], mp[3 * k + 2]];
+                data.mocap_quat[k] = [mq[4 * k], mq[4 * k + 1], mq[4 * k + 2], mq[4 * k + 3]];
+            }
+            forward(&model, &mut data);
+            for (b, r) in s["bodies"].as_array().unwrap().iter().enumerate() {
+                let (point, axis) = (v3(&r["point"]), v3(&r["axis"]));
+                let pair =
+                    |what: [&'static str; 2],
+                     j: Jacobian,
+                     theirs: &Value,
+                     note: &mut dyn FnMut(&'static str, &[f64], &Value)| {
+                        note(what[0], &j.0, &theirs[0]);
+                        note(what[1], &j.1, &theirs[1]);
+                    };
+                pair(
+                    ["jac p", "jac r"],
+                    jac_point(&model, &data, point, b),
+                    &r["jac"],
+                    &mut note,
+                );
+                pair(
+                    ["body p", "body r"],
+                    jac_body(&model, &data, b),
+                    &r["body"],
+                    &mut note,
+                );
+                pair(
+                    ["body_com p", "body_com r"],
+                    jac_body_com(&model, &data, b),
+                    &r["body_com"],
+                    &mut note,
+                );
+                pair(
+                    ["point_axis p", "point_axis axis"],
+                    jac_point_axis(&model, &data, point, axis, b),
+                    &r["point_axis"],
+                    &mut note,
+                );
+                pair(
+                    ["dot p", "dot r"],
+                    jac_dot(&model, &data, point, b),
+                    &r["dot"],
+                    &mut note,
+                );
+                note(
+                    "subtree_com",
+                    &jac_subtree_com(&model, &data, b),
+                    &r["subtree_com"],
+                );
+                note("angmom", &angmom_mat(&model, &data, b), &r["angmom"]);
+            }
+            for (k, r) in s["sites"].as_array().unwrap().iter().enumerate() {
+                let j = jac_site(&model, &data, k);
+                note("site p", &j.0, &r[0]);
+                note("site r", &j.1, &r[1]);
+            }
+            // Our geoms are MuJoCo's colliding ones: found by body and position.
+            let gx = vec(&s["geom_xpos"]);
+            let theirs = s["geoms"].as_array().unwrap();
+            for g in 0..model.geoms.body.len() {
+                let (p, _) = gaitkeeper::collision::geom_pose(&model, &data, g);
+                let k = (0..theirs.len())
+                    .min_by(|&a, &b| {
+                        let d =
+                            |i: usize| (0..3).map(|c| (gx[3 * i + c] - p[c]).powi(2)).sum::<f64>();
+                        d(a).total_cmp(&d(b))
+                    })
+                    .unwrap();
+                let j = jac_geom(&model, &data, g);
+                note("geom p", &j.0, &theirs[k][0]);
+                note("geom r", &j.1, &theirs[k][1]);
+            }
+            if data.efc.len() == s["jv"].as_array().unwrap().len() {
+                note(
+                    "mul_jac_vec",
+                    &mul_jac_vec(&model, &data, &vec(&s["v"])),
+                    &s["jv"],
+                );
+                note(
+                    "mul_jac_t_vec",
+                    &mul_jac_t_vec(&model, &data, &vec(&s["f"])),
+                    &s["jtf"],
+                );
+            } else {
+                panic!(
+                    "{name}: {} rows, MuJoCo {}",
+                    data.efc.len(),
+                    s["jv"].as_array().unwrap().len()
+                );
+            }
+        }
+        println!(
+            "{name}: {:?}",
+            worst
+                .iter()
+                .map(|(k, v)| format!("{k} {v:.1e}"))
+                .collect::<Vec<_>>()
+        );
+        for (what, e) in worst {
+            assert!(e < 1e-12, "{name}: {what} differs by {e:.1e}");
+        }
+    }
+}

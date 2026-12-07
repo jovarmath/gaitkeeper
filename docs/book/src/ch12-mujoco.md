@@ -37,6 +37,7 @@ numbers in a different order would differ.
 | noslip | `noslip*.xml` | 1e-10 |
 | meshes, heightfields, tilted planes | `mesh.xml`, `hfield.xml`, `planes.xml` | 2e-13 |
 | inverse dynamics | seven fixtures | 1e-12 |
+| Jacobians: points, bodies, sites, geoms, subtrees, `J̇`, angular momentum | five fixtures, every joint kind | 1e-14 |
 | transition derivatives | seven fixtures | 1e-8 (finite differences) |
 | cameras | `cameras.xml` | poses 1e-16, ray depth 6e-8 |
 

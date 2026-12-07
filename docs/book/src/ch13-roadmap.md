@@ -43,7 +43,7 @@ planning and tools need.
 
 | Feature | MuJoCo | gaitkeeper (planned) |
 |---|---|---|
-| Jacobians of points, bodies, sites, subtrees; `J̇`; angular momentum matrix | `mj_jac*`, `mj_angmomMat` | `physics::jacobian` |
+| ~~Jacobians of points, bodies, sites, subtrees; `J̇`; angular momentum matrix~~ **done** (chapter 10) | `mj_jac*`, `mj_angmomMat` | `physics::jacobian` |
 | The mass matrix whole, `M·v`; applied forces; object velocities and accelerations | `mj_fullM`, `mj_mulM`, `mj_applyFT`, `mj_object*` | `physics::support` |
 | Distances between geoms, point in site, total mass, length ranges, `setConst` | `mj_geomDistance`, `mj_insideSite`, `mj_*Totalmass`, `mj_setLengthRange`, `mj_setConst` | `physics::support` |
 | The split step, partial pipelines, forward/inverse check | `mj_step1/2`, `mj_*Skip`, `mj_compareFwdInv` | `physics::support` |
@@ -121,29 +121,8 @@ something else until it is implemented. Don't build models with planned variants
 
 ### A first look at phase A
 
-Inverse kinematics with `jac_site`: one damped least-squares step moving a site towards a
-target.
-
-```rust,no_run
-use gaitkeeper::prelude::*;
-use gaitkeeper::physics::jacobian::jac_site;
-
-# let model = gaitkeeper::models::pendulum_chain(3, 1e-3);
-# let mut data = Data::new(&model);
-# let tip = 0;
-let target = [0.5, 0.0, 0.8];
-forward(&model, &mut data);
-let (jacp, _) = jac_site(&model, &data, tip);
-let (_, p, _) = gaitkeeper::physics::sensor::frame_pose(
-    &model, &data, gaitkeeper::physics::sensor::Frame::Site(tip));
-let err = [target[0] - p[0], target[1] - p[1], target[2] - p[2]];
-let nv = model.nv();
-// dq = Jᵀ (J Jᵀ + λ I)⁻¹ e, here with a plain transpose step for brevity.
-let dq: Vec<f64> = (0..nv)
-    .map(|c| (0..3).map(|r| jacp[r * nv + c] * err[r]).sum::<f64>() * 0.5)
-    .collect();
-gaitkeeper::physics::dynamics::integrate_pos(&model, &mut data.qpos, &dq, 1.0);
-```
+Jacobians are done (chapter 10, "Jacobians: how joints move a point"). The rest of phase A
+next, in the same way.
 
 Saving and restoring part of the state, for a planner's rollouts:
 
@@ -370,7 +349,7 @@ The checklist, against MuJoCo 4.1:
 
 | What | Items | Done today | Listed in |
 |---|---:|---|---|
-| API functions (`mujoco.h`) | 550 | 76, and 238 the Rust way | appendix "The MuJoCo API in gaitkeeper" |
+| API functions (`mujoco.h`) | 550 | 87, and 238 the Rust way | appendix "The MuJoCo API in gaitkeeper" |
 | MJCF attributes (MuJoCo's schema, without `<default>`) | 1518 | 504, measured; 10 not needed | appendix "MuJoCo's model in gaitkeeper" |
 | `mjModel` fields | 561 | 168; 147 not needed (counts, addresses, buffers) | the same appendix |
 
