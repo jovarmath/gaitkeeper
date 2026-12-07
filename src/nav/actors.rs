@@ -203,7 +203,12 @@ impl Person {
 
     /// Put the person where they are at `data.time`: call before every step.
     pub fn apply(&self, data: &mut Data) {
-        let ([x, y], yaw, walked) = self.walk(data.time);
+        self.apply_at(data, data.time);
+    }
+
+    /// Put the person where they are at time `t` on their own clock (see `Yielding`).
+    pub fn apply_at(&self, data: &mut Data, t: f64) {
+        let ([x, y], yaw, walked) = self.walk(t);
         let turn = quat_from_axis_angle([0.0, 0.0, 1.0], yaw);
         data.mocap_pos[self.mocap[0]] = [x, y, 0.0];
         data.mocap_quat[self.mocap[0]] = turn;
@@ -228,6 +233,77 @@ impl Person {
 pub fn apply_all(people: &[Person], data: &mut Data) {
     for p in people {
         p.apply(data);
+    }
+}
+
+/// People who stop for what is in their way (as people do for a robot), instead of
+/// walking through it: each keeps their own clock, which stands still while something is
+/// ahead of them, closer than `look` and within `width` of their line. Routes stay the same;
+/// they are only late. Runs are still repeatable.
+///
+/// ```
+/// # use gaitkeeper::prelude::*;
+/// use gaitkeeper::nav::actors::{Person, PersonDesc, Yielding};
+/// # let mut model = Model::new(0.002);
+/// let people = vec![Person::add(&mut model, "p", PersonDesc::new(vec![[0.0, 0.0], [4.0, 0.0]]))];
+/// let mut data = Data::new(&model);
+/// let mut crowd = Yielding::new(&people);
+/// for _ in 0..1000 {
+///     crowd.apply(&people, &mut data, &[[1.5, 0.1]]); // a robot standing in the way
+///     step(&model, &mut data);
+/// }
+/// let ([x, _], _) = people[0].at(crowd.clocks[0]);
+/// assert!(x < 1.5 - crowd.look + 0.01 && crowd.waiting[0]);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct Yielding {
+    /// Each person's own time, and whether they are waiting now.
+    pub clocks: Vec<f64>,
+    pub waiting: Vec<bool>,
+    /// How far ahead they look (m, from their centre) and how wide their path is (m,
+    /// either side of their line).
+    pub look: f64,
+    pub width: f64,
+    last: Option<f64>,
+}
+
+impl Yielding {
+    /// Looking 1 m ahead along a path 0.45 m either side.
+    pub fn new(people: &[Person]) -> Self {
+        Self {
+            clocks: vec![0.0; people.len()],
+            waiting: vec![false; people.len()],
+            look: 1.0,
+            width: 0.45,
+            last: None,
+        }
+    }
+
+    /// Move everyone on, unless one of `obstacles` (points on the ground: robots' centres)
+    /// is in their way. Call before every step.
+    pub fn apply(&mut self, people: &[Person], data: &mut Data, obstacles: &[[f64; 2]]) {
+        let dt = match self.last {
+            Some(t) if data.time > t => data.time - t,
+            Some(_) => 0.0,
+            None => data.time,
+        };
+        self.last = Some(data.time);
+        for (k, p) in people.iter().enumerate() {
+            // Where they would be a moment from now: what is ahead of that.
+            let ([x, y], yaw, _) = p.walk(self.clocks[k] + dt);
+            let (s, c) = yaw.sin_cos();
+            let blocked = p.desc.speed > 0.0
+                && obstacles.iter().any(|o| {
+                    let (dx, dy) = (o[0] - x, o[1] - y);
+                    let along = c * dx + s * dy;
+                    along > 0.0 && along < self.look && (c * dy - s * dx).abs() < self.width
+                });
+            self.waiting[k] = blocked;
+            if !blocked {
+                self.clocks[k] += dt;
+            }
+            p.apply_at(data, self.clocks[k]);
+        }
     }
 }
 

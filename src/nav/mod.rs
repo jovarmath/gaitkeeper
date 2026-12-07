@@ -7,10 +7,12 @@
 //! - `drive`: a differential-drive robot, Gazebo's `DiffDrive` controller, wheel
 //!   odometry, an IMU.
 //! - `actors`: people walking routes, with legs a lidar sees step.
+//! - `legged`: four-legged robots walking to velocity commands, with leg odometry.
 //! - `map`: occupancy grids (ROS's), worlds from maps and mazes, ground-truth maps, map
 //!   scores, A* paths.
 //! - `scenario`: navigation scores (success, SPL, collisions, clearance, people).
 //! - `mapping`: occupancy mapping from scans (log odds), true or estimated poses.
+//! - `office`: offices of rooms, doors, furniture and clutter, for indoor navigation.
 //! - `trajectory`: ATE and RPE (as `evo`), TUM and KITTI trajectory files.
 //! - `rays`: where sensors cast rays: all CPU cores, or the GPU (`gpu`, feature `gpu`).
 //! - `export`: point clouds as PCD, KITTI `.bin` and PLY.
@@ -24,10 +26,12 @@ pub mod export;
 pub mod gnss;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod legged;
 pub mod lidar;
 pub mod map;
 pub mod mapping;
 pub mod noise;
+pub mod office;
 pub mod rays;
 pub mod scenario;
 pub mod trajectory;
