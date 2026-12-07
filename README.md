@@ -434,6 +434,7 @@ If it falls over, type `upright` to put it back on its feet where it lies (or Re
 ```
 cargo run --release --example nav_maze -- out/ --3d --camera --people 3   # drive a maze, record, score
 cargo run --release --example quad_office -- out/ --people 4              # a Go2 tours an office
+cargo run --release --example quad_office_viz --features studio -- --people 3   # ... and watch it
 ```
 
 See the book's chapter "Lidar, SLAM and navigation".

@@ -386,10 +386,30 @@ time:
 | map at true poses | precision 1.00, recall 0.78 |
 | map at odometry poses | precision 0.66, recall 0.63 |
 
-With 8 people it still reaches every room, with SPL 0.87, 5 brushes with people and
-46 s inside someone's personal space. Those are the numbers a better planner should
-improve. Besides `nav_maze`'s files, it writes `joints.csv` (joint angles and which feet
-are down, for your own leg odometry).
+With 8 people it reaches 8 of the 9 goals (one leg times out in the crowd), with SPL 0.68,
+5 brushes with people and 57 s inside someone's personal space. Those are the numbers a
+better planner should improve. Besides `nav_maze`'s files, it writes `joints.csv` (joint
+angles and which feet are down, for your own leg odometry).
+
+**Watching it.** `quad_office_viz` runs the same tour in a window:
+
+```text
+cargo run --release --example quad_office_viz --features studio -- --people 3
+```
+
+- **Middle:** the robot in 3D, with the last lidar scan's points coloured by height, the
+  planned path and goal, the true track (blue), the leg odometry's track (orange), and a
+  see-through box where the odometry believes the robot is.
+- **Right:** the occupancy map as it is built, and the nose camera (RGB, depth or
+  segmentation). The map can be the truth, the map from scans at the true poses (what a
+  perfect SLAM builds) or the map at the odometry's poses (no SLAM: watch it smear). The
+  truth's walls show faintly beneath.
+- **Left:** pause and speed; "steer on leg odometry", which drives on the drifting
+  estimate as a robot with no SLAM would; a new office (seed, rooms, people, a 2D
+  lidar); layers; and live scores for the odometry, the maps and the drive.
+
+Click the map to send the robot anywhere. `--still NAME --at SECONDS` opens no window: it
+runs to that time and saves the 3D view, the maps and the camera's picture as PNGs.
 
 ## Recording for other tools
 
