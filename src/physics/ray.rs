@@ -54,70 +54,146 @@ pub fn cast(
     vec: Vec3,
     exclude: Option<usize>,
 ) -> Option<RayHit> {
-    let mut best: Option<RayHit> = None;
-    let mut consider = |dist: f64, body: usize| {
-        if dist >= 0.0 && best.is_none_or(|b| dist < b.dist) {
-            best = Some(RayHit { dist, body });
+    Scene::new(model, data, exclude).cast(model, pnt, vec)
+}
+
+/// The shapes rays can hit, posed once: for casting many rays at one moment (camera
+/// images, height scans). Gives the same hits as `cast`.
+pub struct Scene {
+    items: Vec<Item>,
+}
+
+struct Item {
+    what: What,
+    pos: Vec3,
+    mat: [f64; 9],
+    body: usize,
+    /// Bounding sphere radius around `pos` (infinite: always tested).
+    rbound: f64,
+}
+
+#[derive(Clone, Copy)]
+enum What {
+    Shape(RayShape),
+    Mesh(usize),
+    HField(usize),
+}
+
+impl Scene {
+    /// Everything at `data`'s positions (after `forward`), except body `exclude`'s shapes.
+    pub fn new(model: &Model, data: &Data, exclude: Option<usize>) -> Self {
+        let mut items = Vec::new();
+        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        if let Some(g) = model.ground
+            && exclude != Some(crate::WORLD)
+        {
+            items.push(Item {
+                what: What::Shape(RayShape::Plane { half: [0.0; 2] }),
+                pos: [0.0, 0.0, g.height],
+                mat: identity,
+                body: crate::WORLD,
+                rbound: f64::INFINITY,
+            });
         }
-    };
-    let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    if let Some(g) = model.ground
-        && exclude != Some(crate::WORLD)
-    {
-        let shape = RayShape::Plane { half: [0.0; 2] };
-        consider(
-            ray_shape([0.0, 0.0, g.height], &identity, shape, pnt, vec),
-            crate::WORLD,
-        );
-    }
-    let sp = &model.spheres;
-    for s in 0..sp.body.len() {
-        let b = sp.body[s];
-        if !sp.used_by[s].constraint() || exclude == Some(b) {
-            continue;
-        }
-        let c = add(data.xpos[b], quat_rotate(data.xquat[b], sp.pos[s]));
-        consider(
-            ray_shape(c, &identity, RayShape::Sphere(sp.radius[s]), pnt, vec),
-            b,
-        );
-    }
-    let gm = &model.geoms;
-    for g in 0..gm.body.len() {
-        let b = gm.body[g];
-        if !gm.used_by[g].constraint() || exclude == Some(b) {
-            continue;
-        }
-        let shape = match gm.shape[g] {
-            GeomShape::Box { half } => RayShape::Box(half),
-            // Finite where its size says so, as MuJoCo's ray casting.
-            GeomShape::Plane { half } => RayShape::Plane { half },
-            GeomShape::Sphere { radius } => RayShape::Sphere(radius),
-            GeomShape::Capsule {
-                radius,
-                half_length,
-            } => RayShape::Capsule(radius, half_length),
-            GeomShape::Cylinder {
-                radius,
-                half_length,
-            } => RayShape::Cylinder(radius, half_length),
-            GeomShape::Ellipsoid { radii } => RayShape::Ellipsoid(radii),
-            GeomShape::Mesh(ref m) => {
-                let (pos, quat) = geom_pose(model, data, g);
-                consider(ray_mesh(pos, &quat_to_mat(quat), m, pnt, vec), b);
+        let sp = &model.spheres;
+        for s in 0..sp.body.len() {
+            let b = sp.body[s];
+            if !sp.used_by[s].constraint() || exclude == Some(b) {
                 continue;
             }
-            GeomShape::HField(ref h) => {
-                let (pos, quat) = geom_pose(model, data, g);
-                consider(ray_hfield(pos, &quat_to_mat(quat), h, pnt, vec), b);
+            items.push(Item {
+                what: What::Shape(RayShape::Sphere(sp.radius[s])),
+                pos: add(data.xpos[b], quat_rotate(data.xquat[b], sp.pos[s])),
+                mat: identity,
+                body: b,
+                rbound: sp.radius[s],
+            });
+        }
+        let gm = &model.geoms;
+        for g in 0..gm.body.len() {
+            let b = gm.body[g];
+            if !gm.used_by[g].constraint() || exclude == Some(b) {
                 continue;
             }
-            _ => continue,
-        };
-        let (pos, quat) = geom_pose(model, data, g);
-        consider(ray_shape(pos, &quat_to_mat(quat), shape, pnt, vec), b);
+            let (what, rbound) = match gm.shape[g] {
+                GeomShape::Box { half } => (What::Shape(RayShape::Box(half)), norm(half)),
+                // Finite where its size says so, as MuJoCo's ray casting.
+                GeomShape::Plane { half } => (What::Shape(RayShape::Plane { half }), f64::INFINITY),
+                GeomShape::Sphere { radius } => (What::Shape(RayShape::Sphere(radius)), radius),
+                GeomShape::Capsule {
+                    radius,
+                    half_length,
+                } => (
+                    What::Shape(RayShape::Capsule(radius, half_length)),
+                    radius + half_length,
+                ),
+                GeomShape::Cylinder {
+                    radius,
+                    half_length,
+                } => (
+                    What::Shape(RayShape::Cylinder(radius, half_length)),
+                    (radius * radius + half_length * half_length).sqrt(),
+                ),
+                GeomShape::Ellipsoid { radii } => (
+                    What::Shape(RayShape::Ellipsoid(radii)),
+                    radii[0].max(radii[1]).max(radii[2]),
+                ),
+                GeomShape::Mesh(_) => (What::Mesh(g), f64::INFINITY),
+                GeomShape::HField(_) => (What::HField(g), f64::INFINITY),
+                _ => continue,
+            };
+            let (pos, quat) = geom_pose(model, data, g);
+            items.push(Item {
+                what,
+                pos,
+                mat: quat_to_mat(quat),
+                body: b,
+                rbound,
+            });
+        }
+        Self { items }
     }
-    best
+
+    /// The first hit of the ray from `pnt` along `vec` (`model` as given to `new`).
+    pub fn cast(&self, model: &Model, pnt: Vec3, vec: Vec3) -> Option<RayHit> {
+        let mut best: Option<RayHit> = None;
+        let vv = dot(vec, vec);
+        for it in &self.items {
+            // Skip shapes the ray surely misses: its line passes outside their bounding
+            // sphere (with room for rounding), or they lie behind the start.
+            if it.rbound.is_finite() && vv > 0.0 {
+                let d = sub(it.pos, pnt);
+                let t = dot(d, vec) / vv;
+                let r = it.rbound * (1.0 + 1e-9) + 1e-12;
+                let closest = sub(d, scale(vec, t));
+                if dot(closest, closest) > r * r || (t < 0.0 && dot(d, d) > r * r) {
+                    continue;
+                }
+            }
+            let dist = match it.what {
+                What::Shape(shape) => ray_shape(it.pos, &it.mat, shape, pnt, vec),
+                What::Mesh(g) => match &model.geoms.shape[g] {
+                    GeomShape::Mesh(m) => ray_mesh(it.pos, &it.mat, m, pnt, vec),
+                    _ => unreachable!(),
+                },
+                What::HField(g) => match &model.geoms.shape[g] {
+                    GeomShape::HField(h) => ray_hfield(it.pos, &it.mat, h, pnt, vec),
+                    _ => unreachable!(),
+                },
+            };
+            if dist >= 0.0 && best.is_none_or(|b| dist < b.dist) {
+                best = Some(RayHit {
+                    dist,
+                    body: it.body,
+                });
+            }
+        }
+        best
+    }
+}
+
+fn norm(v: Vec3) -> f64 {
+    dot(v, v).sqrt()
 }
 
 /// Where the ray `pnt + x·vec` (x ≥ 0) first meets a shape at `pos` with orientation `mat`

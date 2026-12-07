@@ -349,6 +349,7 @@ pub fn load_mjcf(xml: &str, dir: Option<&Path>, opts: &MjcfOptions) -> Result<Mj
                 "body" => b.body(&mut model, node, WORLD, [0.0; 3], &class, false)?,
                 "geom" => b.world_geom(&mut model, node, &class)?,
                 "site" => b.site(&mut model, WORLD, node, &class, [0.0; 3])?,
+                "camera" => b.camera(&mut model, WORLD, node, &class, [0.0; 3])?,
                 "replicate" | "attach" => {
                     b.warn(format!("<{}> is not supported", node.tag_name().name()))
                 }
@@ -1264,6 +1265,7 @@ impl<'a> Builder<'a, '_> {
             match c.tag_name().name() {
                 "body" => self.body(model, *c, body, shift, cl, moves)?,
                 "site" => self.site(model, body, *c, cl, shift)?,
+                "camera" => self.camera(model, body, *c, cl, shift)?,
                 "replicate" | "attach" => {
                     self.warn(format!("<{}> is not supported", c.tag_name().name()))
                 }
@@ -1924,6 +1926,40 @@ impl<'a> Builder<'a, '_> {
         };
         let size = self.params(el, class, "size", [0.005, 0.005, 0.005])?;
         model.add_site(&name, body, pos, quat, shape, size);
+        Ok(())
+    }
+
+    /// A `<camera>`: a fixed camera on its body (`mode="fixed"`; other modes are
+    /// warned and treated as fixed).
+    fn camera(
+        &mut self,
+        model: &mut Model,
+        body: usize,
+        el: Node<'a, 'a>,
+        class: &str,
+        shift: Vec3,
+    ) -> Result<()> {
+        let name = el
+            .attribute("name")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("camera{}", model.cameras.len()));
+        let (pos, quat) = self.placed(
+            self.vec(el, class, "pos", [0.0; 3])?,
+            self.orientation(el, class)?,
+        );
+        let pos = sub(pos, shift);
+        let fovy = match self.get(el, class, "fovy") {
+            Some(f) => parse_num(f)?,
+            None => 45.0,
+        };
+        if let Some(m) = self.get(el, class, "mode")
+            && m != "fixed"
+        {
+            self.warn(format!(
+                "camera '{name}': mode {m} is not supported (fixed)"
+            ));
+        }
+        model.add_camera(&name, body, pos, quat, fovy);
         Ok(())
     }
 
@@ -2718,7 +2754,7 @@ impl<'a> Builder<'a, '_> {
     }
 
     /// The frame named by a sensor's `objtype`/`objname` (or `reftype`/`refname`). A geom
-    /// gets a site at its pose; cameras are not supported (`None`, warned).
+    /// gets a site at its pose, a camera is its site.
     fn sensor_frame(
         &mut self,
         model: &mut Model,
@@ -2733,6 +2769,7 @@ impl<'a> Builder<'a, '_> {
         let unknown = || MjcfError(format!("sensor '{name}': unknown {ty} '{n}'"));
         Ok(Some(match ty {
             "site" => Frame::Site(model.site_id(n).ok_or_else(unknown)?),
+            "camera" => Frame::Site(model.cameras.site[model.camera_id(n).ok_or_else(unknown)?]),
             "body" => Frame::Inertial(model.body_id(n).ok_or_else(unknown)?),
             "xbody" => Frame::Body(model.body_id(n).ok_or_else(unknown)?),
             "geom" => {

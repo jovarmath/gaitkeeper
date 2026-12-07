@@ -685,6 +685,8 @@ pub struct Model {
     pub visuals: Visuals,
     /// Named frames on bodies, for sensors (see `sensor`).
     pub sites: crate::physics::sensor::Sites,
+    /// Cameras, each on a site (see `camera`).
+    pub cameras: crate::physics::camera::Cameras,
     /// What gets measured into `Data::sensordata` (see `sensor`).
     pub sensors: crate::physics::sensor::Sensors,
     /// Constraints that hold bodies or joints together: closed loops, welded parts, coupled
@@ -747,6 +749,7 @@ impl Model {
             geoms: Geoms::default(),
             visuals: Visuals::default(),
             sites: Default::default(),
+            cameras: Default::default(),
             sensors: Default::default(),
             equalities: Equalities::default(),
             tendons: Default::default(),

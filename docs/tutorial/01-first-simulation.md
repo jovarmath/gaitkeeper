@@ -127,6 +127,33 @@ assert!((tip_pos[0] + 1.0).abs() < 1e-9); // 1 m out, towards −x
 A positive hinge angle turns by the right-hand rule about its axis: about +y, it carries
 the tip from −z towards −x. Readings are exact; chapter 6 makes them realistic.
 
+### Cameras
+
+A camera sits on a body and looks along its −z axis (+y is up in the picture), as in
+MuJoCo; MJCF `<camera>` elements become cameras too. `depth_image` casts a ray through
+each pixel: depth along the optical axis and the body each pixel sees, with no GPU, so it
+works inside training. Colour pictures need the `studio` feature
+(`ui::camera::ColorCamera`).
+
+```rust
+use gaitkeeper::prelude::*;
+use gaitkeeper::physics::camera::depth_image;
+
+let mut model = Model::new(0.002);
+model.ground = Some(Default::default());
+// 2 m up, looking straight down, 60° field of view.
+let cam = model.add_camera("top", WORLD, [0.0, 0.0, 2.0], [1.0, 0.0, 0.0, 0.0], 60.0);
+let mut data = Data::new(&model);
+forward(&model, &mut data);
+
+let img = depth_image(&model, &data, cam, 64, 48);
+assert!((img.at(32, 24) - 2.0).abs() < 1e-6); // the floor, 2 m below
+```
+
+A 64 × 48 depth image from a camera on the Go2 takes about 0.4 ms on one core (a physics
+step takes 0.02 ms): read at a policy's 50 Hz it roughly doubles the cost of simulating,
+so keep images small.
+
 ## Integrators and solvers
 
 `model.integrator` picks how a step is taken: `Integrator::ImplicitFast` (the default,

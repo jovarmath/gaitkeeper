@@ -912,3 +912,78 @@ fn pgs_solver_matches_mujoco() {
     check_contact("pgs_elliptic", 1e-10);
     check_contact("pgs_pyramidal", 1e-10);
 }
+
+/// Cameras from MJCF (on the world and on moving bodies; pos, xyaxes, euler) sit where
+/// MuJoCo puts them, and every depth pixel is what MuJoCo's own `mj_ray` finds through that
+/// pixel's centre (scripts/camera_reference.py). Against MuJoCo's OpenGL rendering, the
+/// camera looking straight down agrees where the render is exact (flat faces; it draws
+/// curved shapes as triangles); tilted cameras' renders differ by a few percent (an offset
+/// in MuJoCo's GL projection we have not pinned down), so they are compared by rays.
+#[test]
+fn cameras_match_mujoco() {
+    use gaitkeeper::physics::camera::{camera_pose, depth_image};
+    let (model, _) = fixture_model("cameras");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+    let refs: Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}cameras.json")).unwrap())
+            .unwrap();
+    let (w, h) = (
+        refs["width"].as_u64().unwrap() as usize,
+        refs["height"].as_u64().unwrap() as usize,
+    );
+    assert_eq!(model.cameras.len(), 3);
+    let mut data = Data::new(&model);
+    let (mut worst_pose, mut worst_ray, mut rendered, mut render_off) = (0.0f64, 0.0f64, 0, 0);
+    for s in refs["states"].as_array().unwrap() {
+        data.qpos.copy_from_slice(&vec(&s["qpos"]));
+        forward(&model, &mut data);
+        for c in 0..model.cameras.len() {
+            let (pos, quat) = camera_pose(&model, &data, c);
+            worst_pose = worst_pose.max(rel_err(&pos, &vec(&s["cam_xpos"][c])));
+            let m = gaitkeeper::collision::narrowphase::quat_to_mat(quat);
+            worst_pose = worst_pose.max(rel_err(&m, &vec(&s["cam_xmat"][c])));
+            let img = depth_image(&model, &data, c, w, h);
+            for (y, row) in s["ray_depth"][c].as_array().unwrap().iter().enumerate() {
+                for (x, theirs) in vec(row).into_iter().enumerate() {
+                    let ours = img.at(x, y) as f64;
+                    if theirs < 0.0 {
+                        assert!(
+                            ours.is_infinite(),
+                            "camera {c} ({x}, {y}): {ours} vs nothing"
+                        );
+                    } else {
+                        worst_ray = worst_ray.max((ours - theirs).abs() / theirs);
+                    }
+                }
+            }
+            // The rendered depth of the camera looking straight down.
+            if c == 0
+                && let Some(depth) = s.get("depth")
+            {
+                for (y, row) in depth[c].as_array().unwrap().iter().enumerate() {
+                    for (x, theirs) in vec(row).into_iter().enumerate() {
+                        rendered += 1;
+                        if (img.at(x, y) as f64 - theirs).abs() > 1e-3 * theirs {
+                            render_off += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "camera poses {worst_pose:.0e}; depth vs mj_ray {worst_ray:.0e}; vs MuJoCo's render \
+         (looking down) {} of {rendered} pixels within 0.1%",
+        rendered - render_off
+    );
+    assert!(worst_pose < 1e-12, "camera poses differ by {worst_pose:e}");
+    // f32 depth: about 1e-7 relative.
+    assert!(
+        worst_ray < 1e-6,
+        "depth differs from mj_ray by {worst_ray:e}"
+    );
+    assert!(
+        render_off * 10 < rendered,
+        "{render_off} of {rendered} rendered pixels differ"
+    );
+}

@@ -416,6 +416,15 @@ If it falls over, type `upright` to put it back on its feet where it lies (or Re
 Readings are exact and CPU only; for training, `VecEnv::realism` adds noise, bias, delay and dropouts (tutorial chapter 6). The robot example adds
 an IMU on the base (`imu_quat`, `imu_gyro`, `imu_vel`).
 
+### Cameras
+
+`model.add_camera(name, body, pos, quat, fovy)` or MJCF `<camera>` (fixed mode) puts a
+camera on a body, looking along its −z axis as MuJoCo's. `physics::camera::depth_image`
+gives depth along the optical axis and per-pixel body ids by casting a ray per pixel (no
+GPU; each pixel equals MuJoCo's `mj_ray` through it to 6e-8, poses to 2e-16).
+`ui::camera::ColorCamera` (feature `studio`) renders colour pictures off screen with the
+app's renderer. Sensors can be measured in a camera's frame (`reftype="camera"`).
+
 ## Scenes: describing an environment in text
 
 One item per line, `kind key=value ...`; sizes in metres, angles in degrees, `#` comments.

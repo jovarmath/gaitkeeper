@@ -7,6 +7,7 @@
 //! `sensor` and `ray` read the result; `derivative` linearizes a step.
 
 pub mod actuator;
+pub mod camera;
 pub mod constraint;
 pub mod data;
 pub mod derivative;

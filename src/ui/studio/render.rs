@@ -96,6 +96,8 @@ pub struct Draw {
 pub struct View {
     pub eye: [f32; 3],
     pub target: [f32; 3],
+    /// Up on the screen (the world's +z for the orbit camera).
+    pub up: [f32; 3],
     /// Vertical field of view, radians.
     pub fovy: f32,
     /// Height of the checkered floor, if there is one.
@@ -718,7 +720,7 @@ impl Renderer {
         let near = (dist * 0.01).clamp(0.005, 0.1);
         let far = (dist * 50.0).max(100.0);
         (
-            look_at(view.eye, view.target, [0.0, 0.0, 1.0]),
+            look_at(view.eye, view.target, view.up),
             perspective(view.fovy, aspect, near, far),
         )
     }

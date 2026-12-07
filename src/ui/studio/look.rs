@@ -462,6 +462,7 @@ impl Camera {
         View {
             eye: self.eye(),
             target: self.target,
+            up: [0.0, 0.0, 1.0],
             fovy: self.fovy,
             floor,
             shadows,
